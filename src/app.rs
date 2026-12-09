@@ -40,6 +40,7 @@ enum Msg {
     BackupDone(String, Result<String>),                               // "export"|"restore", summary
     MigrateSearch(String, String, Result<Vec<MangaEntry>>),           // source id, query, hits
     MigrateChapters(i64, Vec<Chapter>, Result<Vec<ChapterEntry>>),    // new manga id, old chapters snapshot, fetched chapters
+    UpdateChecked(Result<Option<crate::updates::ReleaseInfo>>),       // Some(release) = newer available
     Stores(Result<Vec<StoreInfo>>),
     StoreDone(Result<()>),
 }
@@ -267,6 +268,8 @@ pub struct App {
     migrate_query: String,
     migrate_hits: Vec<MangaEntry>,
     migrate_loading: bool,
+    update_checking: bool,
+    update_info: Option<crate::updates::ReleaseInfo>,
     // sidebar (nav_order: sidebar order; nav_hidden: tabs hidden from the sidebar)
     nav_order: Vec<Tab>,
     nav_hidden: HashSet<Tab>,
@@ -363,6 +366,7 @@ impl App {
             stores: vec![], store_input: String::new(), src_lang,
             tracker_tokens, tracker_service: crate::trackers::ANILIST.to_string(), tracker_open: false, tracker_manga_id: 0, tracker_query: String::new(), tracker_hits: vec![], tracker_loading: false, tracker_status: HashMap::new(),
             migrate_open: false, migrate_from: 0, migrate_source: "mangadex".into(), migrate_query: String::new(), migrate_hits: vec![], migrate_loading: false,
+            update_checking: false, update_info: None,
             nav_order, nav_hidden,
             dl_dir, import_progress: None, dl_cbz, auto_download, auto_dl_unread_only, dl_queue: vec![], dl_running: false, dl_paused: false, dl_next_id: 0, downloaded: HashSet::new(),
         };
@@ -763,6 +767,17 @@ impl App {
                     self.refresh_lib();
                     if self.manga.as_ref().map(|m| m.id) == Some(self.migrate_from) || self.migrate_from != new_id {
                         self.open_manga(new_id, Screen::Main);
+                    }
+                }
+                Msg::UpdateChecked(r) => {
+                    self.update_checking = false;
+                    match r {
+                        Ok(Some(rel)) => {
+                            self.update_info = Some(rel.clone());
+                            self.toast = format!("TachiPi {} is available (you have {}) — see Settings → About", rel.version, crate::updates::current_version());
+                        }
+                        Ok(None) => self.toast = format!("You're up to date (TachiPi {})", crate::updates::current_version()),
+                        Err(e) => self.toast = format!("Update check failed: {e}"),
                     }
                 }
                 Msg::Stores(r) => {
@@ -2629,6 +2644,38 @@ impl App {
             ui.weak(covers::dir().display().to_string());
         });
         ui.add_space(12.0);
+        ui.label(RichText::new("About").strong());
+        ui.horizontal(|ui| {
+            ui.label(format!("TachiPi {}", crate::updates::current_version()));
+            if ui.add_enabled(!self.update_checking, egui::Button::new(if self.update_checking { "Checking…" } else { "Check for updates" }))
+                .on_hover_text("Asks GitHub for the newest release")
+                .clicked() {
+                self.update_checking = true;
+                self.spawn(move || {
+                    let r = crate::updates::fetch_latest().map(|rel| {
+                        if crate::updates::is_newer(&rel.tag, crate::updates::current_version()) { Some(rel) } else { None }
+                    });
+                    Msg::UpdateChecked(r)
+                });
+            }
+            if ui.link("Releases page").clicked() {
+                let _ = open_url(crate::updates::RELEASES_URL);
+            }
+        });
+        if let Some(rel) = &self.update_info {
+            ui.colored_label(Color32::from_rgb(90, 200, 120), format!("TachiPi {} is available! You have {}.", rel.version, crate::updates::current_version()));
+            ui.label(format!("Released {}", &rel.published_at[..rel.published_at.len().min(10)]));
+            if ui.button("Open the release page").clicked() {
+                let _ = open_url(&rel.url.clone());
+            }
+            if let Some(asset) = &rel.asset_url {
+                ui.weak(format!("Download: {asset}"));
+            }
+            if !rel.body.trim().is_empty() {
+                egui::ScrollArea::vertical().id_source("relnotes").max_height(140.0).show(ui, |ui| ui.label(rel.body.trim()));
+            }
+        }
+        ui.add_space(12.0);
         ui.label(RichText::new("Reader defaults").strong());
         ui.weak("Changing the reader mode inside a series is remembered for that series only.");
         let (m0, r0, d0) = (self.default_mode, self.default_rtl, self.default_dual);
@@ -2769,6 +2816,22 @@ fn displayed_chapters(chapters: &[Chapter], bookmarked_only: bool) -> Vec<(usize
         .filter(|(_, c)| !bookmarked_only || c.bookmark)
         .map(|(i, c)| (i, c.clone()))
         .collect()
+}
+
+/// Opens a URL in the default browser (best effort; failure is silent).
+fn open_url(url: &str) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn().map(|_| ())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(url).spawn().map(|_| ())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open").arg(url).spawn().map(|_| ())
+    }
 }
 
 /// Which pages are shown together. `cur` is the first page in reading order; a second page is

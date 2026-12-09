@@ -9,6 +9,7 @@ mod server;
 mod source;
 mod backup;
 mod trackers;
+mod updates;
 
 fn main() -> eframe::Result<()> {
     // Without a console, panics would vanish silently; keep them in a file instead.
