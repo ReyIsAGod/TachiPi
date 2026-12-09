@@ -4,13 +4,16 @@ A native desktop (Windows / macOS / Linux) manga reader written in Rust, modelle
 [TachiyomiJ2K](https://github.com/Jays2Kings/tachiyomiJ2K). UI: egui/eframe. Storage: SQLite.
 
 ## Features
-- **Library** – cover grid, unread badges, search, sort (title / unread / last read / date added), unread-only filter, "Update library".
+- **Library** – cover grid, unread badges, search, sort (title / unread / last read / date added), unread-only filter, "Update library", and **categories** (shelves): filter by shelf, and manage shelves (create / rename / reorder / delete) from the Library or any series page. Deleting a shelf moves its series back to "Uncategorised" — nothing leaves the library.
 - **History** – recently read series.
-- **Manga page** – details, add/remove from library, chapter list, read/unread marks, chapter **bookmarks** (🔖 toggle per chapter, plus a "Bookmarked only" filter), Resume button.
+- **Manga page** – details, add/remove from library, category picker, chapter list, read/unread marks, chapter **bookmarks** (🔖 toggle per chapter, plus a "Bookmarked only" filter), Resume button, **Migrate…** (move the series to another source, carrying library membership, category, read progress, bookmarks, reader settings and tracker links over), and **Trackers** (link AniList / MyAnimeList — see below).
 - **Reader** – paged with two pages side by side (LTR/RTL; one page per turn; wide double-page spreads are shown alone; click zones + arrow keys/space) and webtoon (continuous scroll) modes, prefetching, per-page progress saved, auto-advance to next/previous chapter. Press **B** (or the toolbar button) to bookmark the current chapter.
-- **Downloads** – per-chapter, bulk (next 1/5/10 unread, all unread, all) and queue screen with progress, pause/resume, cancel, retry. Downloaded chapters read offline.
-- **Browse** – Sources (Popular / Latest / Search, paginated) and Extensions (install / update / uninstall).
+- **Downloads** – per-chapter, bulk (next 1/5/10 unread, all unread, all) and queue screen with progress, pause/resume, cancel, retry. Downloaded chapters read offline. **Auto-download**: opt a series in (series page) and enable it in Settings → Downloads; during "Update library", chapters first seen since the last update are queued — turning it on never downloads the existing backlog (optional "unread only").
+- **Browse** – Sources (Popular / Latest / Search, paginated) and Extensions (install / update / uninstall), plus **extension repository management** right there (list / add by URL / remove / refresh) — the same widget also lives in Settings.
 - **Sidebar** – Settings → **Sidebar** reorders the sidebar entries (↑/↓) and shows/hides each one (Settings always stays, so hidden entries can be re-enabled); the choice is remembered across restarts.
+- **Trackers** – Settings → Trackers holds an AniList and/or MyAnimeList access token (created at the service's developer settings; the app never sees your password). Link a series from its page (search the service, pick the entry) and finishing a chapter reports progress there — never lowering the remote count.
+- **Backup** – Settings → Backup exports the whole library (series, chapters with progress, categories, reader settings, tracker links, settings and the cover cache) to one `.zip`, and restores it elsewhere. Downloaded chapter files are not included (sync the downloads folder separately). Restore matches existing series instead of duplicating, and never downgrades read progress. Backup files contain tracker tokens — keep them private.
+- **Updates** – Settings → About shows the running version; **Check for updates** asks GitHub for the newest release and shows it (with notes and download link) when one exists. Manual only.
 
 ## Per-series reader settings
 Mode (paged/webtoon), right-to-left and two-page are remembered per series as soon as you change them in the reader; a **Reset** button returns the series to the defaults set in Settings.
@@ -55,13 +58,17 @@ Adding another native source = implement `Source` and register it in `App::sourc
 Data lives in the OS data dir under `TachiPi/library.db`.
 
 ## Releases
-Pushing a `v*` tag (e.g. `v0.2.0`) builds the Windows release binary and publishes it as a
-GitHub Release asset (`TachiPi-<version>-windows-x64.zip`, containing `TachiPi.exe`).
-The version comes from `Cargo.toml`, so bump it there before tagging.
+Releases stay in the `0.x` line. To cut one, open **Actions → Release → Run workflow** and
+pick a bump (patch/minor) or type an explicit `0.x.y` version: it bumps `Cargo.toml` +
+`Cargo.lock`, commits, tags `vX.Y.Z`, builds the Windows binary, and publishes the
+GitHub Release (`TachiPi-<version>-windows-x64.zip`, containing `TachiPi.exe`).
+Pushing a `v*` tag manually also works — the workflow verifies the tag matches `Cargo.toml`
+first (which holds a single `version = "..."` line, bumped by the automation).
 
 ## Tests
     cargo test
     tools/live_test.sh     # optional: real Suwayomi tests (download ~330 MB, need network)
 
 ## Not ported (yet)
-Categories, auto-download of new chapters, trackers, backups, migration, per-series reader settings, extension repo management UI.
+Nothing — categories, auto-download, trackers, backups, migration, per-series reader
+settings and extension repository management are all covered above.
