@@ -75,7 +75,7 @@ jobs:
           git add Cargo.toml Cargo.lock
           git commit -m "Release $TAG" || { echo "Nothing to commit (version already at $ver)"; }
           git tag "$TAG"
-          git push origin HEAD:main
+          git push origin HEAD:master
           git push origin "$TAG"
 
   release:

@@ -12,7 +12,7 @@ impl Db {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(
             "PRAGMA foreign_keys=ON;
-             CREATE TABLE manga(id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, description TEXT DEFAULT '', author TEXT DEFAULT '', artist TEXT DEFAULT '', genres TEXT DEFAULT '', status TEXT DEFAULT '', favorite INTEGER DEFAULT 0, added_at INTEGER DEFAULT 0, category_id INTEGER DEFAULT 0, auto_download INTEGER DEFAULT 0, UNIQUE(source,key));
+             CREATE TABLE manga(id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, description TEXT DEFAULT '', author TEXT DEFAULT '', artist TEXT DEFAULT '', genres TEXT DEFAULT '', status TEXT DEFAULT '', favorite INTEGER DEFAULT 0, added_at INTEGER DEFAULT 0, category_id INTEGER DEFAULT 0, auto_download INTEGER DEFAULT 0, hidden INTEGER DEFAULT 0, UNIQUE(source,key));
              CREATE TABLE chapter(id INTEGER PRIMARY KEY, manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, key TEXT NOT NULL, name TEXT NOT NULL, number REAL DEFAULT -1, scanlator TEXT DEFAULT '', date INTEGER DEFAULT 0, ord INTEGER DEFAULT 0, read INTEGER DEFAULT 0, last_page INTEGER DEFAULT 0, read_at INTEGER DEFAULT 0, bookmark INTEGER DEFAULT 0, first_seen INTEGER DEFAULT 0, UNIQUE(manga_id,key));
              CREATE TABLE category(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, sort_order INTEGER DEFAULT 0);
              CREATE TABLE settings(k TEXT PRIMARY KEY, v TEXT);
@@ -43,6 +43,7 @@ pub struct Manga {
     pub genres: String,
     pub status: String,
     pub favorite: bool,
+    pub hidden: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -78,6 +79,19 @@ pub struct HistoryRow {
     pub cover: Option<String>,
     pub chapter: String,
     pub read_at: i64,
+}
+
+/// Salted PIN digest for the Hidden section (FNV-1a over salt+pin, iterated).
+/// Deliberately dependency-free; the stored form also carries a per-PIN salt.
+fn pin_digest(salt: &str, pin: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for _ in 0..4096 {
+        for b in salt.bytes().chain(pin.bytes()).chain([0u8]) {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    format!("{h:016x}")
 }
 
 pub fn now() -> i64 {
@@ -216,6 +230,15 @@ impl Db {
         if !has_first_seen {
             c.execute("ALTER TABLE chapter ADD COLUMN first_seen INTEGER DEFAULT 0", [])?;
         }
+        // hidden series (the locked Hidden section): flag only — folders/paths unchanged
+        let has_hidden: bool = c
+            .prepare("PRAGMA table_info(manga)")
+            .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(1)).map(|it| it.filter_map(|r| r.ok()).collect::<Vec<_>>()))
+            .map(|names| names.iter().any(|n| n == "hidden"))
+            .unwrap_or(false);
+        if !has_hidden {
+            c.execute("ALTER TABLE manga ADD COLUMN hidden INTEGER DEFAULT 0", [])?;
+        }
         let db = Self(c);
         // Collapse any series that was stored twice under different source keys
         // (Suwayomi hands out a new internal id on each uncached fetch).
@@ -231,21 +254,33 @@ impl Db {
     }
 
     /// Remember source names/languages: they decide the download folder name ("Name (LANG)").
-    /// Maps a manga row (id,source,key,title,cover,description,author,artist,genres,status,favorite).
+    /// Maps a manga row (id,source,key,title,cover,description,author,artist,genres,status,favorite,hidden?).
+    /// Column 11 is read tolerantly: minimal test schemas may lack `hidden`.
     fn manga_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Manga> {
         Ok(Manga {
             id: r.get(0)?, source: r.get(1)?, key: r.get(2)?, title: r.get(3)?, cover: r.get(4)?,
             description: r.get(5)?, author: r.get(6)?, artist: r.get(7)?, genres: r.get(8)?,
             status: r.get(9)?, favorite: r.get::<_, i64>(10)? != 0,
+            hidden: r.get::<_, i64>(11).unwrap_or(0) != 0,
         })
     }
 
     /// Every known series (library or not), oldest first. Used by the downloads import:
     /// a series can only be matched to its folder by source + title.
+    /// Does this database have the `hidden` column? (Real DBs are migrated in
+    /// `Db::open`; minimal test schemas may not be.)
+    fn has_hidden_column(&self) -> bool {
+        self.0
+            .prepare("PRAGMA table_info(manga)")
+            .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(1)).map(|it| it.filter_map(|r| r.ok()).collect::<Vec<_>>()))
+            .map(|names| names.iter().any(|n| n == "hidden"))
+            .unwrap_or(false)
+    }
+
     pub fn all_manga(&self) -> Vec<Manga> {
-        let mut st = match self.0.prepare(
-            "SELECT id,source,key,title,cover,description,author,artist,genres,status,favorite FROM manga ORDER BY id ASC",
-        ) {
+        let hidden_expr = if self.has_hidden_column() { "hidden" } else { "0 AS hidden" };
+        let sql = format!("SELECT id,source,key,title,cover,description,author,artist,genres,status,favorite,{hidden_expr} FROM manga ORDER BY id ASC");
+        let mut st = match self.0.prepare(&sql) {
             Ok(s) => s,
             Err(_) => return vec![],
         };
@@ -305,9 +340,58 @@ impl Db {
     pub fn library_keys(&self) -> HashSet<(String, String)> {
         self.all_manga()
             .into_iter()
-            .filter(|m| m.favorite)
+            .filter(|m| m.favorite && !m.hidden)
             .map(|m| canonical_key(&m.source, &m.title))
             .collect()
+    }
+
+    /// Canonical identities of hidden series — browsing must never badge or
+    /// surface these (they must look exactly like any other non-library result).
+    pub fn hidden_keys(&self) -> HashSet<(String, String)> {
+        self.all_manga()
+            .into_iter()
+            .filter(|m| m.hidden)
+            .map(|m| canonical_key(&m.source, &m.title))
+            .collect()
+    }
+
+    pub fn manga_hidden(&self, manga_id: i64) -> bool {
+        self.manga(manga_id).map(|m| m.hidden).unwrap_or(false)
+    }
+
+    /// Hide/unhide a series. This flips only the `hidden` flag: the series keeps
+    /// its library membership and progress, and nothing on disk (download folders,
+    /// filenames) is touched.
+    pub fn set_hidden(&self, manga_id: i64, hidden: bool) {
+        let _ = self.0.execute("UPDATE manga SET hidden=? WHERE id=?", params![hidden as i64, manga_id]);
+    }
+
+    /// Hidden favourites, like `library()` but for the Hidden section only.
+    pub fn hidden_library(&self) -> Vec<LibManga> {
+        self.library().into_iter().filter(|m| self.manga_hidden(m.id)).collect()
+    }
+
+    // ---------- hidden-section PIN ----------
+
+    pub fn has_hidden_pin(&self) -> bool {
+        self.setting("hidden_pin").map(|v| !v.trim().is_empty()).unwrap_or(false)
+    }
+
+    /// Stores `pin` salted+hashed (never in plain text): `v2:<salt_hex>:<digest>`.
+    pub fn set_hidden_pin(&self, pin: &str) {
+        let salt = format!("{:x}{:x}", now(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+        self.set_setting("hidden_pin", &format!("v2:{salt}:{}", pin_digest(&salt, pin)));
+    }
+
+    pub fn clear_hidden_pin(&self) {
+        let _ = self.0.execute("DELETE FROM settings WHERE k='hidden_pin'", []);
+    }
+
+    pub fn verify_hidden_pin(&self, pin: &str) -> bool {
+        let Some(stored) = self.setting("hidden_pin") else { return false };
+        let Some(rest) = stored.strip_prefix("v2:") else { return false };
+        let Some((salt, digest)) = rest.split_once(':') else { return false };
+        pin_digest(salt, pin) == digest
     }
 
     /// The id of the existing row for this series (same source + normalised title), if any.
@@ -356,9 +440,11 @@ impl Db {
     }
 
     pub fn manga(&self, id: i64) -> Option<Manga> {
+        let hidden_expr = if self.has_hidden_column() { "hidden" } else { "0 AS hidden" };
+        let sql = format!("SELECT id,source,key,title,cover,description,author,artist,genres,status,favorite,{hidden_expr} FROM manga WHERE id=?");
         self.0
             .query_row(
-                "SELECT id,source,key,title,cover,description,author,artist,genres,status,favorite FROM manga WHERE id=?",
+                &sql,
                 [id],
                 Self::manga_row,
             )
@@ -591,7 +677,7 @@ impl Db {
     pub fn history(&self) -> Vec<HistoryRow> {
         let mut st = match self.0.prepare(
             "SELECT m.id,m.title,m.cover,c.name,c.read_at FROM chapter c JOIN manga m ON m.id=c.manga_id
-             WHERE c.read_at>0 AND c.id=(SELECT id FROM chapter c2 WHERE c2.manga_id=m.id ORDER BY c2.read_at DESC LIMIT 1)
+             WHERE c.read_at>0 AND COALESCE(m.hidden,0)=0 AND c.id=(SELECT id FROM chapter c2 WHERE c2.manga_id=m.id ORDER BY c2.read_at DESC LIMIT 1)
              ORDER BY c.read_at DESC LIMIT 100",
         ) {
             Ok(s) => s,
@@ -849,6 +935,9 @@ mod tests {
         db.set_progress(list[0].id, 4, true);
         db.save_chapters(id, &chs).unwrap(); // refresh must preserve read state
         assert_eq!(db.library()[0].unread, 2);
+        // history() filters on m.hidden; this legacy schema has no such column, so
+        // add it before asserting (production DBs get it from Db::open's migration).
+        db.0.execute("ALTER TABLE manga ADD COLUMN hidden INTEGER DEFAULT 0", []).unwrap();
         assert_eq!(db.history().len(), 1);
         db.0.execute_batch("CREATE TABLE manga_reader(manga_id INTEGER PRIMARY KEY REFERENCES manga(id) ON DELETE CASCADE, mode TEXT NOT NULL, rtl INTEGER NOT NULL, dual INTEGER NOT NULL);").unwrap();
         assert!(db.manga_reader(id).is_none());
@@ -963,7 +1052,7 @@ mod tests {
     fn test_db() -> Db {
         let db = Db(Connection::open_in_memory().unwrap());
         db.0.execute_batch("PRAGMA foreign_keys=ON;
-          CREATE TABLE manga(id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, description TEXT DEFAULT '', author TEXT DEFAULT '', artist TEXT DEFAULT '', genres TEXT DEFAULT '', status TEXT DEFAULT '', favorite INTEGER DEFAULT 0, added_at INTEGER DEFAULT 0, category_id INTEGER DEFAULT 0, auto_download INTEGER DEFAULT 0, UNIQUE(source,key));
+          CREATE TABLE manga(id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, description TEXT DEFAULT '', author TEXT DEFAULT '', artist TEXT DEFAULT '', genres TEXT DEFAULT '', status TEXT DEFAULT '', favorite INTEGER DEFAULT 0, added_at INTEGER DEFAULT 0, category_id INTEGER DEFAULT 0, auto_download INTEGER DEFAULT 0, hidden INTEGER DEFAULT 0, UNIQUE(source,key));
           CREATE TABLE chapter(id INTEGER PRIMARY KEY, manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, key TEXT NOT NULL, name TEXT NOT NULL, number REAL DEFAULT -1, scanlator TEXT DEFAULT '', date INTEGER DEFAULT 0, ord INTEGER DEFAULT 0, read INTEGER DEFAULT 0, last_page INTEGER DEFAULT 0, read_at INTEGER DEFAULT 0, bookmark INTEGER DEFAULT 0, first_seen INTEGER DEFAULT 0, UNIQUE(manga_id,key));
           CREATE TABLE category(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, sort_order INTEGER DEFAULT 0);
           CREATE TABLE settings(k TEXT PRIMARY KEY, v TEXT);
@@ -1061,6 +1150,56 @@ mod tests {
         // normalisation matches the browse side (case + filename chars + whitespace)
         assert!(keys.contains(&canonical_key("S", "  a  ")));
         assert!(!keys.contains(&canonical_key("s", "A:"))); // ':' -> '_' on disk, so "A:" != "A"
+    }
+
+    #[test]
+    fn hidden_series_are_excluded_everywhere_except_hidden_section() {
+        let db = test_db();
+        let (a, b, _) = seed_two_library_series(&db);
+        assert!(!db.manga_hidden(a));
+        assert_eq!(db.library().len(), 2);
+        assert_eq!(db.hidden_library().len(), 0);
+        assert!(db.library_keys().contains(&canonical_key("s", &db.manga(a).unwrap().title)));
+
+        db.set_hidden(a, true);
+        assert!(db.manga_hidden(a));
+        assert!(db.manga(a).unwrap().favorite); // membership untouched
+        assert!(db.manga(a).unwrap().hidden);
+        // library() itself stays "all favourites" (shared with hidden_library());
+        // the app filters hidden rows out of the visible library. History excludes them in SQL.
+        assert_eq!(db.library().len(), 2);
+        let visible: Vec<_> = db.library().into_iter().filter(|m| !db.manga_hidden(m.id)).collect();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, b);
+        db.save_chapters(a, &[ChapterEntry { key: "h1".into(), name: "hc1".into(), ..Default::default() }]).unwrap();
+        let hc = db.chapters(a);
+        db.set_progress(hc[0].id, 1, true);
+        assert!(db.history().iter().all(|h| h.manga_id != a));
+        assert_eq!(db.hidden_library().len(), 1);
+        assert_eq!(db.hidden_library()[0].id, a);
+        assert!(!db.library_keys().contains(&canonical_key("s", &db.manga(a).unwrap().title)));
+        assert!(db.library_keys().contains(&canonical_key("s", &db.manga(b).unwrap().title)));
+        assert!(db.hidden_keys().contains(&canonical_key("s", &db.manga(a).unwrap().title)));
+
+        db.set_hidden(a, false);
+        assert_eq!(db.library().len(), 2);
+        assert_eq!(db.hidden_library().len(), 0);
+
+        // PIN: stored salted+hashed, verifies, wrong PINs/tampering fail
+        assert!(!db.has_hidden_pin());
+        db.set_hidden_pin("1234");
+        assert!(db.has_hidden_pin());
+        let stored = db.setting("hidden_pin").unwrap();
+        assert!(stored.starts_with("v2:") && !stored.contains("1234"));
+        assert!(db.verify_hidden_pin("1234"));
+        assert!(!db.verify_hidden_pin("1235"));
+        assert!(!db.verify_hidden_pin(""));
+        db.set_hidden_pin("new-pass");
+        assert!(db.verify_hidden_pin("new-pass"));
+        assert!(!db.verify_hidden_pin("1234"));
+        db.clear_hidden_pin();
+        assert!(!db.has_hidden_pin());
+        assert!(!db.verify_hidden_pin("new-pass"));
     }
 
     #[test]

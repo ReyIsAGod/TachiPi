@@ -52,10 +52,10 @@ enum Img {
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
-enum Tab { Library, History, Browse, Downloads, Settings }
+enum Tab { Library, History, Browse, Downloads, Settings, Hidden }
 
 impl Tab {
-    const ALL: [Tab; 5] = [Tab::Library, Tab::History, Tab::Browse, Tab::Downloads, Tab::Settings];
+    const ALL: [Tab; 6] = [Tab::Library, Tab::History, Tab::Browse, Tab::Downloads, Tab::Hidden, Tab::Settings];
 
     /// Stable key used in the persisted `nav_order`/`nav_hidden` settings.
     fn key(self) -> &'static str {
@@ -65,6 +65,7 @@ impl Tab {
             Tab::Browse => "browse",
             Tab::Downloads => "downloads",
             Tab::Settings => "settings",
+            Tab::Hidden => "hidden",
         }
     }
 
@@ -80,12 +81,13 @@ impl Tab {
             Tab::Browse => "🧭 Browse",
             Tab::Downloads => "⬇ Downloads",
             Tab::Settings => "⚙ Settings",
+            Tab::Hidden => "🔒 Hidden",
         }
     }
 
     /// Settings can never be hidden: it is the only way back to re-enable the others.
     fn hideable(self) -> bool {
-        self != Tab::Settings
+        self != Tab::Settings && self != Tab::Hidden
     }
 }
 
@@ -272,6 +274,16 @@ pub struct App {
     update_info: Option<crate::updates::ReleaseInfo>,
     // meta search prompt: term clicked from the manga page's author/artist/genres
     meta_search: Option<(String, String)>, // (term, source id of the open manga)
+    // hidden section: unlocked is memory-only, so closing the app re-locks it every time
+    hidden_unlocked: bool,
+    hidden_pin_input: String,
+    hidden_confirm: String,
+    hidden_error: String,
+    hidden_items: Vec<LibManga>,
+    hidden_pin_current: String,
+    hidden_pin_new: String,
+    hidden_pin_confirm: String,
+    hidden_pin_msg: String,
     // sidebar (nav_order: sidebar order; nav_hidden: tabs hidden from the sidebar)
     nav_order: Vec<Tab>,
     nav_hidden: HashSet<Tab>,
@@ -369,11 +381,18 @@ impl App {
             tracker_tokens, tracker_service: crate::trackers::ANILIST.to_string(), tracker_open: false, tracker_manga_id: 0, tracker_query: String::new(), tracker_hits: vec![], tracker_loading: false, tracker_status: HashMap::new(),
             migrate_open: false, migrate_from: 0, migrate_source: "mangadex".into(), migrate_query: String::new(), migrate_hits: vec![], migrate_loading: false,
             update_checking: false, update_info: None, meta_search: None,
+            hidden_unlocked: false, hidden_pin_input: String::new(), hidden_confirm: String::new(), hidden_error: String::new(), hidden_items: vec![], hidden_pin_current: String::new(), hidden_pin_new: String::new(), hidden_pin_confirm: String::new(), hidden_pin_msg: String::new(),
             nav_order, nav_hidden,
             dl_dir, import_progress: None, dl_cbz, auto_download, auto_dl_unread_only, dl_queue: vec![], dl_running: false, dl_paused: false, dl_next_id: 0, downloaded: HashSet::new(),
         };
         // Start on the first visible tab (usually Library, unless the user hid it).
+        // The Hidden section always starts locked, so never land on it at startup.
         app.tab = first_visible_tab(&app.nav_order, &app.nav_hidden);
+        if app.tab == Tab::Hidden {
+            app.tab = Tab::Library;
+        }
+        // Visible library/state loads must already exclude hidden series.
+        app.refresh_lib();
         if app.manage_server && app.srv.installed() {
             app.srv.start();
         }
@@ -456,7 +475,9 @@ impl App {
     }
 
     fn refresh_lib(&mut self) {
-        self.lib = self.db.library();
+        // Visible library only: hidden series never appear here (they live in the
+        // locked Hidden section, while library() itself still returns everything).
+        self.lib = self.db.library().into_iter().filter(|m| !self.db.manga_hidden(m.id)).collect();
         self.cats = self.db.categories();
         // a deleted shelf must not stay selected
         if self.lib_cat > 0 && !self.cats.iter().any(|c| c.id == self.lib_cat) {
@@ -601,7 +622,10 @@ impl App {
                     match r {
                         Ok((items, next)) => {
                             self.list_err = None;
-                            self.results.extend(items);
+                            // Hidden series must not appear when browsing either.
+                            let hidden = self.db.hidden_keys();
+                            let sid = self.cur_source.as_ref().map(|s| s.id.clone()).unwrap_or_default();
+                            self.results.extend(items.into_iter().filter(|m| !hidden.contains(&canonical_key(&sid, &m.title))));
                             self.has_next = next;
                         }
                         Err(e) => self.list_err = Some(e.to_string()),
@@ -897,6 +921,9 @@ impl App {
             .db
             .all_manga()
             .into_iter()
+            // Hidden series are invisible to the import too: it must not re-favourite
+            // (un-hide) them just because their downloaded folder exists.
+            .filter(|m| !m.hidden)
             .map(|m| (m.source.clone(), downloads::valid_filename(&m.title).to_lowercase(), m.favorite, m.title.clone()))
             .collect();
         let saved_map: Vec<(String, String)> = self
@@ -1204,6 +1231,12 @@ impl App {
     }
 
     fn open_manga(&mut self, id: i64, from: Screen) {
+        // Defence in depth: a hidden series can only be opened from the (unlocked)
+        // Hidden section. Every other entry point is filtered out already.
+        if self.db.manga_hidden(id) && !self.hidden_unlocked {
+            self.toast = "That series is hidden. Unlock the Hidden section to open it.".into();
+            return;
+        }
         self.manga = self.db.manga(id);
         self.mchapters = self.db.chapters(id);
         self.scan_downloaded();
@@ -1521,7 +1554,7 @@ impl App {
         let mut items: Vec<LibManga> = self
             .lib
             .iter()
-            .filter(|m| (self.lib_cat == -1 || self.db.manga_category(m.id) == self.lib_cat) && lib_matches(m, &q) && (!self.only_unread || m.unread > 0))
+            .filter(|m| !self.db.manga_hidden(m.id) && (self.lib_cat == -1 || self.db.manga_category(m.id) == self.lib_cat) && lib_matches(m, &q) && (!self.only_unread || m.unread > 0))
             .cloned()
             .collect();
         match self.sort {
@@ -1791,6 +1824,120 @@ impl App {
         } else if glob {
             self.meta_search = None;
             self.search_source_term(&sid, &term);
+        }
+    }
+
+    fn refresh_hidden(&mut self) {
+        self.hidden_items = if self.hidden_unlocked { self.db.hidden_library() } else { vec![] };
+    }
+
+    /// Re-locks the Hidden section and drops everything it revealed. Closing the app
+    /// locks it again too — the unlocked state is memory-only and never persisted.
+    fn lock_hidden(&mut self) {
+        self.hidden_unlocked = false;
+        self.hidden_pin_input.clear();
+        self.hidden_confirm.clear();
+        self.hidden_error.clear();
+        self.hidden_items.clear();
+        if self.tab == Tab::Hidden {
+            self.tab = Tab::Library;
+        }
+        let viewing_hidden = self.manga.as_ref().map(|m| m.hidden).unwrap_or(false);
+        if viewing_hidden && self.screen != Screen::Main {
+            self.reader = None;
+            self.screen = Screen::Main;
+            self.tab = Tab::Library;
+        }
+        self.refresh_lib();
+    }
+
+    fn ui_hidden(&mut self, ui: &mut egui::Ui) {
+        if !self.db.has_hidden_pin() {
+            // First use: choose a PIN.
+            ui.heading("Hidden");
+            ui.separator();
+            ui.label("This section stores series you've hidden — they disappear from the Library, History and Browse, but nothing on disk changes (download folders and filenames stay exactly as they are).");
+            ui.label("Set a PIN/passphrase to lock it. You'll enter it every time you open Hidden, and closing the app locks it again.");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label("PIN:");
+                ui.add(egui::TextEdit::singleline(&mut self.hidden_pin_input).password(true).desired_width(220.0));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Again:");
+                ui.add(egui::TextEdit::singleline(&mut self.hidden_confirm).password(true).desired_width(220.0));
+            });
+            if !self.hidden_error.is_empty() {
+                ui.colored_label(Color32::LIGHT_RED, &self.hidden_error);
+            }
+            if ui.button("Set PIN and unlock").clicked() {
+                if self.hidden_pin_input.trim().is_empty() {
+                    self.hidden_error = "PIN must not be empty.".into();
+                } else if self.hidden_pin_input != self.hidden_confirm {
+                    self.hidden_error = "PINs don't match.".into();
+                } else {
+                    self.db.set_hidden_pin(self.hidden_pin_input.trim());
+                    self.hidden_unlocked = true;
+                    self.hidden_pin_input.clear();
+                    self.hidden_confirm.clear();
+                    self.hidden_error.clear();
+                    self.refresh_hidden();
+                    self.toast = "Hidden section unlocked".into();
+                }
+            }
+            ui.weak("If you forget this PIN there is no recovery — hidden series stay hidden. Choose something you'll remember.");
+            return;
+        }
+        if !self.hidden_unlocked {
+            ui.heading("Hidden");
+            ui.separator();
+            ui.label("Locked. Enter your PIN to view hidden series.");
+            let mut unlock = false;
+            ui.horizontal(|ui| {
+                ui.label("PIN:");
+                let r = ui.add(egui::TextEdit::singleline(&mut self.hidden_pin_input).password(true).desired_width(220.0));
+                if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    unlock = true;
+                }
+                if ui.button("Unlock").clicked() {
+                    unlock = true;
+                }
+            });
+            if unlock {
+                if self.db.verify_hidden_pin(self.hidden_pin_input.trim()) {
+                    self.hidden_unlocked = true;
+                    self.hidden_pin_input.clear();
+                    self.hidden_error.clear();
+                    self.refresh_hidden();
+                } else {
+                    self.hidden_error = "Wrong PIN.".into();
+                }
+            }
+            if !self.hidden_error.is_empty() {
+                ui.colored_label(Color32::LIGHT_RED, &self.hidden_error);
+            }
+            ui.weak("Closing the app locks this section again. There is no PIN recovery.");
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.heading("Hidden");
+            if ui.button("🔒 Lock").on_hover_text("Lock now (closing the app locks it too)").clicked() {
+                self.lock_hidden();
+                return;
+            }
+        });
+        ui.separator();
+        if self.hidden_items.is_empty() {
+            ui.label("Nothing hidden yet. Open a series and press 🙈 Hide to put it here.");
+            return;
+        }
+        ui.label(format!("{} hidden series", self.hidden_items.len()));
+        let cells: Vec<_> = self.hidden_items.iter().map(|m| (m.cover.clone(), m.title.clone(), m.unread, false)).collect();
+        let mut hit = None;
+        egui::ScrollArea::vertical().show(ui, |ui| hit = self.grid(ui, &cells));
+        if let Some(i) = hit {
+            let id = self.hidden_items[i].id;
+            self.open_manga(id, Screen::Main);
         }
     }
 
@@ -2095,7 +2242,7 @@ impl App {
                     });
                 }
                 ui.horizontal(|ui| {
-                    let label = if m.favorite { "★ In library" } else { "☆ Add to library" };
+                    let label = if m.hidden { "🙈 Hidden" } else if m.favorite { "★ In library" } else { "☆ Add to library" };
                     if ui.button(label).clicked() {
                         self.db.set_favorite(m.id, !m.favorite);
                         self.manga = self.db.manga(m.id);
@@ -2125,6 +2272,31 @@ impl App {
                         self.db.mark_all(m.id, true);
                         self.mchapters = self.db.chapters(m.id);
                         self.refresh_lib();
+                    }
+                    // Hide/unhide: flag-only — downloads on disk are never touched.
+                    if m.hidden {
+                        if ui.button("🙈 Unhide").on_hover_text("Move this series back to the Library (downloads unchanged)").clicked() {
+                            self.db.set_hidden(m.id, false);
+                            self.manga = self.db.manga(m.id);
+                            self.refresh_lib();
+                            self.refresh_hidden();
+                            self.toast = "Series unhidden — back in your Library".into();
+                        }
+                    } else {
+                        let tip = if self.db.has_hidden_pin() {
+                            "Hide this series in the locked Hidden section (it vanishes from Library, History and Browse; downloads are never touched)"
+                        } else {
+                            "Hide this series (set a PIN in the Hidden tab first — hiding without one would lock it away with no way back)"
+                        };
+                        if ui.add_enabled(self.db.has_hidden_pin(), egui::Button::new("🙈 Hide")).on_hover_text(tip).clicked() {
+                            self.db.set_hidden(m.id, true);
+                            self.refresh_lib();
+                            self.refresh_hidden();
+                            self.toast = "Series hidden — find it in the Hidden section (downloads unchanged)".into();
+                            self.screen = Screen::Main;
+                            self.tab = if self.hidden_unlocked { Tab::Hidden } else { Tab::Library };
+                            return;
+                        }
                     }
                 });
                 egui::ScrollArea::vertical().id_source("desc").max_height(130.0).show(ui, |ui| ui.label(&m.description));
@@ -2730,6 +2902,58 @@ impl App {
             }
         });
         ui.add_space(12.0);
+        ui.label(RichText::new("Hidden section").strong());
+        ui.label("Series hidden with 🙈 Hide move to the locked Hidden tab and vanish from the Library, History and Browse — nothing on disk changes. The section locks again whenever the app closes.");
+        if self.db.has_hidden_pin() {
+            ui.label("A PIN is set. Change it, or remove it (removing unhides nothing by itself; hidden series stay hidden but the section can then be opened without a PIN until you set a new one).");
+            ui.horizontal(|ui| {
+                ui.label("Current:");
+                ui.add(egui::TextEdit::singleline(&mut self.hidden_pin_current).password(true).desired_width(180.0));
+            });
+            ui.horizontal(|ui| {
+                ui.label("New:");
+                ui.add(egui::TextEdit::singleline(&mut self.hidden_pin_new).password(true).desired_width(180.0));
+                ui.label("Again:");
+                ui.add(egui::TextEdit::singleline(&mut self.hidden_pin_confirm).password(true).desired_width(180.0));
+            });
+            if ui.button("Change PIN").clicked() {
+                if !self.db.verify_hidden_pin(self.hidden_pin_current.trim()) {
+                    self.hidden_pin_msg = "Current PIN is wrong.".into();
+                } else if self.hidden_pin_new.trim().is_empty() {
+                    self.hidden_pin_msg = "New PIN must not be empty.".into();
+                } else if self.hidden_pin_new != self.hidden_pin_confirm {
+                    self.hidden_pin_msg = "New PINs don't match.".into();
+                } else {
+                    self.db.set_hidden_pin(self.hidden_pin_new.trim());
+                    self.hidden_pin_current.clear();
+                    self.hidden_pin_new.clear();
+                    self.hidden_pin_confirm.clear();
+                    self.hidden_pin_msg = "PIN changed.".into();
+                }
+            }
+            if ui.small_button("Remove PIN").on_hover_text("Requires the current PIN above").clicked() {
+                if self.db.verify_hidden_pin(self.hidden_pin_current.trim()) {
+                    self.db.clear_hidden_pin();
+                    self.lock_hidden();
+                    self.hidden_pin_current.clear();
+                    self.hidden_pin_msg = "PIN removed — the Hidden section is now open until you set a new PIN.".into();
+                } else {
+                    self.hidden_pin_msg = "Current PIN is wrong.".into();
+                }
+            }
+        } else {
+            ui.label("No PIN set yet. Open the Hidden tab to choose one.");
+            ui.horizontal(|ui| {
+                if ui.button("Open Hidden tab").clicked() {
+                    self.screen = Screen::Main;
+                    self.tab = Tab::Hidden;
+                }
+            });
+        }
+        if !self.hidden_pin_msg.is_empty() {
+            ui.label(&self.hidden_pin_msg);
+        }
+        ui.add_space(12.0);
         ui.label(RichText::new("Cover cache").strong());
         ui.label(format!("Covers are saved on this computer so they still show without internet. Size: {:.1} MB", covers::size() as f64 / 1_048_576.0));
         ui.horizontal(|ui| {
@@ -2791,6 +3015,7 @@ impl App {
 
 impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.lock_hidden(); // closing the app locks the Hidden section again
         self.srv.stop(); // only stops a server this app started
     }
 
@@ -2816,10 +3041,17 @@ impl eframe::App for App {
                 ui.add_space(8.0);
                 // Shown in the order/visibility chosen in Settings; Settings is always present.
                 let tabs = visible_tabs(&self.nav_order, &self.nav_hidden);
+                let hidden_count = self.db.hidden_library().len();
                 for t in tabs {
-                    if ui.selectable_label(self.tab == t, RichText::new(t.label()).size(15.0)).clicked() {
+                    let label = if t == Tab::Hidden && hidden_count > 0 {
+                        format!("🔒 Hidden ({hidden_count})")
+                    } else {
+                        t.label().to_string()
+                    };
+                    if ui.selectable_label(self.tab == t, RichText::new(label).size(15.0)).clicked() {
                         self.tab = t;
                         if t == Tab::Library || t == Tab::History { self.refresh_lib(); }
+                        if t == Tab::Hidden && self.hidden_unlocked { self.refresh_hidden(); }
                     }
                     ui.add_space(4.0);
                 }
@@ -2851,6 +3083,7 @@ impl eframe::App for App {
                 Tab::History => self.ui_history(ui),
                 Tab::Browse => self.ui_browse(ui),
                 Tab::Downloads => self.ui_downloads(ui),
+                Tab::Hidden => self.ui_hidden(ui),
                 Tab::Settings => self.ui_settings(ui),
             },
             Screen::Manga => self.ui_manga(ui),
@@ -3141,20 +3374,21 @@ mod tests {
             Some("browse, library ,browse,,bogus,settings"),
             Some("settings,downloads,history,bogus, downloads"),
         );
-        assert_eq!(order, vec![Tab::Browse, Tab::Library, Tab::Settings, Tab::History, Tab::Downloads]);
+        assert_eq!(order, vec![Tab::Browse, Tab::Library, Tab::Settings, Tab::History, Tab::Downloads, Tab::Hidden]);
         assert_eq!(hidden, HashSet::from([Tab::Downloads, Tab::History]));
         assert!(!hidden.contains(&Tab::Settings));
-        assert_eq!(visible_tabs(&order, &hidden), vec![Tab::Browse, Tab::Library, Tab::Settings]);
+        assert!(!hidden.contains(&Tab::Hidden)); // Hidden can never be sidebar-hidden either
+        assert_eq!(visible_tabs(&order, &hidden), vec![Tab::Browse, Tab::Library, Tab::Settings, Tab::Hidden]);
         // encoding round-trips
         assert_eq!(parse_nav_order(Some(&encode_nav_order(&order)), Some(&encode_nav_hidden(&hidden))), (order.clone(), hidden.clone()));
     }
 
     #[test]
     fn nav_fallback_is_a_visible_tab() {
-        // everything except Settings hidden: sidebar shows only Settings
+        // everything hideable hidden: only Settings and Hidden remain (both un-hideable)
         let hidden: HashSet<Tab> = Tab::ALL.iter().copied().filter(|t| t.hideable()).collect();
-        assert_eq!(visible_tabs(&Tab::ALL, &hidden), vec![Tab::Settings]);
-        assert_eq!(first_visible_tab(&Tab::ALL, &hidden), Tab::Settings);
+        assert_eq!(visible_tabs(&Tab::ALL, &hidden), vec![Tab::Hidden, Tab::Settings]);
+        assert_eq!(first_visible_tab(&Tab::ALL, &hidden), Tab::Hidden);
         // first tab hidden at startup -> start on the next visible one
         let hidden2: HashSet<Tab> = HashSet::from([Tab::Library]);
         assert_eq!(first_visible_tab(&Tab::ALL, &hidden2), Tab::History);
