@@ -146,6 +146,25 @@ impl Db {
         if !has_category_id {
             c.execute("ALTER TABLE manga ADD COLUMN category_id INTEGER DEFAULT 0", [])?;
         }
+        let has_auto_download: bool = c
+            .prepare("PRAGMA table_info(manga)")
+            .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(1)).map(|it| it.filter_map(|r| r.ok()).collect::<Vec<_>>()))
+            .map(|names| names.iter().any(|n| n == "auto_download"))
+            .unwrap_or(false);
+        if !has_auto_download {
+            c.execute("ALTER TABLE manga ADD COLUMN auto_download INTEGER DEFAULT 0", [])?;
+        }
+        // chapters.first_seen: when this build first saw the chapter row (0 = unknown,
+        // e.g. backfilled old rows). Auto-download only queues chapters whose first_seen
+        // is newer than the last library update, so enabling it never dumps the backlog.
+        let has_first_seen: bool = c
+            .prepare("PRAGMA table_info(chapter)")
+            .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(1)).map(|it| it.filter_map(|r| r.ok()).collect::<Vec<_>>()))
+            .map(|names| names.iter().any(|n| n == "first_seen"))
+            .unwrap_or(false);
+        if !has_first_seen {
+            c.execute("ALTER TABLE chapter ADD COLUMN first_seen INTEGER DEFAULT 0", [])?;
+        }
         let db = Self(c);
         // Collapse any series that was stored twice under different source keys
         // (Suwayomi hands out a new internal id on each uncached fetch).
@@ -398,17 +417,65 @@ impl Db {
     }
 
     pub fn save_chapters(&self, manga_id: i64, chs: &[ChapterEntry]) -> Result<()> {
+        // Real databases get `first_seen` from `Db::open`'s migration; minimal test
+        // schemas may not have it — write without the column in that case.
+        let stamp_seen = self
+            .0
+            .prepare("PRAGMA table_info(chapter)")
+            .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(1)).map(|it| it.filter_map(|r| r.ok()).collect::<Vec<_>>()))
+            .map(|names| names.iter().any(|n| n == "first_seen"))
+            .unwrap_or(false);
         let tx = self.0.unchecked_transaction()?;
+        let t = now();
         for (i, c) in chs.iter().enumerate() {
-            tx.execute(
-                "INSERT INTO chapter(manga_id,key,name,number,scanlator,date,ord) VALUES(?,?,?,?,?,?,?)
-                 ON CONFLICT(manga_id,key) DO UPDATE SET name=excluded.name, number=excluded.number,
-                   scanlator=excluded.scanlator, date=excluded.date, ord=excluded.ord",
-                params![manga_id, c.key, c.name, c.number, c.scanlator, c.date, i as i64],
-            )?;
+            if stamp_seen {
+                tx.execute(
+                    "INSERT INTO chapter(manga_id,key,name,number,scanlator,date,ord,first_seen) VALUES(?,?,?,?,?,?,?,?)
+                     ON CONFLICT(manga_id,key) DO UPDATE SET name=excluded.name, number=excluded.number,
+                       scanlator=excluded.scanlator, date=excluded.date, ord=excluded.ord",
+                    params![manga_id, c.key, c.name, c.number, c.scanlator, c.date, i as i64, t],
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT INTO chapter(manga_id,key,name,number,scanlator,date,ord) VALUES(?,?,?,?,?,?,?)
+                     ON CONFLICT(manga_id,key) DO UPDATE SET name=excluded.name, number=excluded.number,
+                       scanlator=excluded.scanlator, date=excluded.date, ord=excluded.ord",
+                    params![manga_id, c.key, c.name, c.number, c.scanlator, c.date, i as i64],
+                )?;
+            }
         }
         tx.commit()?;
+        if stamp_seen {
+            // Old rows (0) were backfilled by the migration above: stamp them so only
+            // chapters first seen from now on can ever look "new".
+            let _ = self.0.execute("UPDATE chapter SET first_seen=? WHERE first_seen=0", [t]);
+        }
         Ok(())
+    }
+
+    /// Chapter rows first seen after `since` (unix seconds), oldest last-seen first.
+    /// Used by auto-download: a chapter counts as *new* only when this build saw it
+    /// for the first time after the previous library update ran.
+    pub fn new_chapters_since(&self, manga_id: i64, since: i64) -> Vec<Chapter> {
+        let mut st = match self.0.prepare(
+            "SELECT id,key,name,scanlator,date,read,last_page,bookmark FROM chapter
+             WHERE manga_id=? AND first_seen>? ORDER BY ord ASC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return vec![],
+        };
+        st.query_map(params![manga_id, since], |r| Ok(Chapter {
+            id: r.get(0)?,
+            key: r.get(1)?,
+            name: r.get(2)?,
+            scanlator: r.get(3)?,
+            date: r.get(4)?,
+            read: r.get::<_, i64>(5)? != 0,
+            last_page: r.get(6)?,
+            bookmark: r.get::<_, i64>(7)? != 0,
+        }))
+        .map(|it| it.filter_map(|x| x.ok()).collect())
+        .unwrap_or_default()
     }
 
     pub fn chapters(&self, manga_id: i64) -> Vec<Chapter> {
@@ -545,6 +612,22 @@ impl Db {
         let _ = self
             .0
             .execute("UPDATE manga SET category_id=? WHERE id=?", params![category_id, manga_id]);
+    }
+
+    // ---------- auto-download ----------
+
+    /// Per-series auto-download toggle (Tachiyomi: "Auto-download new chapters").
+    pub fn manga_auto_download(&self, manga_id: i64) -> bool {
+        self.0
+            .query_row("SELECT auto_download FROM manga WHERE id=?", [manga_id], |r| r.get::<_, i64>(0))
+            .map(|v| v != 0)
+            .unwrap_or(false)
+    }
+
+    pub fn set_manga_auto_download(&self, manga_id: i64, on: bool) {
+        let _ = self
+            .0
+            .execute("UPDATE manga SET auto_download=? WHERE id=?", params![on as i64, manga_id]);
     }
 
     /// Favourites in one shelf (0 = "Uncategorised") with chapter counts, like `library()`.
@@ -687,8 +770,8 @@ mod tests {
     fn test_db() -> Db {
         let db = Db(Connection::open_in_memory().unwrap());
         db.0.execute_batch("PRAGMA foreign_keys=ON;
-          CREATE TABLE manga(id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, description TEXT DEFAULT '', author TEXT DEFAULT '', artist TEXT DEFAULT '', genres TEXT DEFAULT '', status TEXT DEFAULT '', favorite INTEGER DEFAULT 0, added_at INTEGER DEFAULT 0, category_id INTEGER DEFAULT 0, UNIQUE(source,key));
-          CREATE TABLE chapter(id INTEGER PRIMARY KEY, manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, key TEXT NOT NULL, name TEXT NOT NULL, number REAL DEFAULT -1, scanlator TEXT DEFAULT '', date INTEGER DEFAULT 0, ord INTEGER DEFAULT 0, read INTEGER DEFAULT 0, last_page INTEGER DEFAULT 0, read_at INTEGER DEFAULT 0, bookmark INTEGER DEFAULT 0, UNIQUE(manga_id,key));
+          CREATE TABLE manga(id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, description TEXT DEFAULT '', author TEXT DEFAULT '', artist TEXT DEFAULT '', genres TEXT DEFAULT '', status TEXT DEFAULT '', favorite INTEGER DEFAULT 0, added_at INTEGER DEFAULT 0, category_id INTEGER DEFAULT 0, auto_download INTEGER DEFAULT 0, UNIQUE(source,key));
+          CREATE TABLE chapter(id INTEGER PRIMARY KEY, manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, key TEXT NOT NULL, name TEXT NOT NULL, number REAL DEFAULT -1, scanlator TEXT DEFAULT '', date INTEGER DEFAULT 0, ord INTEGER DEFAULT 0, read INTEGER DEFAULT 0, last_page INTEGER DEFAULT 0, read_at INTEGER DEFAULT 0, bookmark INTEGER DEFAULT 0, first_seen INTEGER DEFAULT 0, UNIQUE(manga_id,key));
           CREATE TABLE category(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, sort_order INTEGER DEFAULT 0);").unwrap();
         db
     }
@@ -733,6 +816,36 @@ mod tests {
         assert_eq!(db.manga_category(a), 0);
         assert_eq!(db.library_in_category(0).len(), 2);
         assert_eq!(db.library().len(), 2);
+    }
+
+    #[test]
+    fn auto_download_only_queues_chapters_seen_since_last_update() {
+        let db = test_db();
+        let (a, b, _) = seed_two_library_series(&db);
+        db.set_manga_auto_download(a, true);
+        assert!(db.manga_auto_download(a));
+        assert!(!db.manga_auto_download(b));
+
+        let chs: Vec<ChapterEntry> = (0..3)
+            .rev()
+            .map(|i| ChapterEntry { key: i.to_string(), name: format!("c{i}"), ..Default::default() })
+            .collect();
+        db.save_chapters(a, &chs).unwrap();
+        // backfill stamp: everything seen so far counts as old for a `since` of now()
+        assert!(db.new_chapters_since(a, crate::db::now()).is_empty());
+        assert_eq!(db.new_chapters_since(a, 0).len(), 3);
+
+        // a chapter that appears later is "new" relative to an earlier watermark
+        let mut chs2 = chs.clone();
+        chs2.insert(0, ChapterEntry { key: "3".into(), name: "c3".into(), ..Default::default() });
+        let t0 = crate::db::now();
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        db.save_chapters(a, &chs2).unwrap();
+        let news = db.new_chapters_since(a, t0);
+        assert_eq!(news.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["c3"]);
+
+        db.set_manga_auto_download(a, false);
+        assert!(!db.manga_auto_download(a));
     }
 
     #[test]
