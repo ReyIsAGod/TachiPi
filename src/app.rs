@@ -1,6 +1,6 @@
 use crate::covers;
 use crate::downloads::{self, Progress};
-use crate::db::{Chapter, Db, HistoryRow, LibManga, Manga};
+use crate::db::{Category, Chapter, Db, HistoryRow, LibManga, Manga};
 use crate::source::mangadex::MangaDex;
 use crate::server::{self, ServerManager, Status as SrvStatus};
 use crate::source::suwayomi::{self, ExtInfo, StoreInfo, Suwayomi};
@@ -188,6 +188,12 @@ pub struct App {
     toast: String,
     // library
     lib: Vec<LibManga>,
+    cats: Vec<Category>,
+    lib_cat: i64, // shelf filter: -1 = all shelves, 0 = Uncategorised, >0 = category id
+    new_cat: String,
+    show_cats: bool,
+    cat_rename: Option<(i64, String)>,
+    cat_confirm_delete: Option<i64>,
     lib_query: String,
     sort: Sort,
     only_unread: bool,
@@ -310,7 +316,7 @@ impl App {
         let dl_cbz = db.setting("dl_cbz").as_deref() == Some("1");
         let (nav_order, nav_hidden) = parse_nav_order(db.setting("nav_order").as_deref(), db.setting("nav_hidden").as_deref());
         let mut app = Self {
-            lib: db.library(), history: db.history(), db, tx, rx, ctx: cc.egui_ctx.clone(), cover_retry_after: HashMap::new(), heal_started: false,
+            lib: db.library(), cats: db.categories(), lib_cat: -1, new_cat: String::new(), show_cats: false, cat_rename: None, cat_confirm_delete: None, history: db.history(), db, tx, rx, ctx: cc.egui_ctx.clone(), cover_retry_after: HashMap::new(), heal_started: false,
             tab: Tab::Library, screen: Screen::Main, toast: String::new(),
             lib_query: String::new(), sort: Sort::Title, only_unread: false, updating: 0,
             browse_tab: BrowseTab::Sources, sources: vec![], sources_loading: false, source_filter: String::new(),
@@ -411,7 +417,20 @@ impl App {
 
     fn refresh_lib(&mut self) {
         self.lib = self.db.library();
+        self.cats = self.db.categories();
+        // a deleted shelf must not stay selected
+        if self.lib_cat > 0 && !self.cats.iter().any(|c| c.id == self.lib_cat) {
+            self.lib_cat = -1;
+        }
         self.history = self.db.history();
+    }
+
+    fn category_label(&self, id: i64) -> String {
+        if id == 0 {
+            "Uncategorised".to_string()
+        } else {
+            self.cats.iter().find(|c| c.id == id).map(|c| c.name.clone()).unwrap_or_else(|| "Uncategorised".to_string())
+        }
     }
 
     /// Persists the sidebar order/visibility and, if the tab being shown was just
@@ -1232,9 +1251,34 @@ impl App {
             }
             self.ui_import_progress(ui);
         });
+        ui.horizontal(|ui| {
+            ui.label("Shelf:");
+            let sel = if self.lib_cat == -1 {
+                "All shelves".to_string()
+            } else {
+                format!("{} ({})", self.category_label(self.lib_cat), self.lib_count(self.lib_cat))
+            };
+            egui::ComboBox::from_id_source("libcat").selected_text(sel).show_ui(ui, |ui| {
+                if ui.selectable_label(self.lib_cat == -1, format!("All shelves ({})", self.lib.len())).clicked() { self.lib_cat = -1; }
+                if ui.selectable_label(self.lib_cat == 0, format!("Uncategorised ({})", self.lib_count(0))).clicked() { self.lib_cat = 0; }
+                for c in self.cats.clone() {
+                    if ui.selectable_label(self.lib_cat == c.id, format!("{} ({})", c.name, self.lib_count(c.id))).clicked() {
+                        self.lib_cat = c.id;
+                    }
+                }
+            });
+            if ui.button("🏷 Manage…").on_hover_text("Create, rename, reorder or delete categories").clicked() {
+                self.show_cats = true;
+            }
+        });
         ui.separator();
         let q = self.lib_query.to_lowercase();
-        let mut items: Vec<LibManga> = self.lib.iter().filter(|m| (q.is_empty() || m.title.to_lowercase().contains(&q)) && (!self.only_unread || m.unread > 0)).cloned().collect();
+        let mut items: Vec<LibManga> = self
+            .lib
+            .iter()
+            .filter(|m| (self.lib_cat == -1 || self.db.manga_category(m.id) == self.lib_cat) && (q.is_empty() || m.title.to_lowercase().contains(&q)) && (!self.only_unread || m.unread > 0))
+            .cloned()
+            .collect();
         match self.sort {
             Sort::Title => items.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase())),
             Sort::Unread => items.sort_by(|a, b| b.unread.cmp(&a.unread)),
@@ -1246,11 +1290,95 @@ impl App {
             ui.vertical_centered(|ui| ui.label("Your library is empty. Use Browse to find a series and add it."));
             return;
         }
+        if items.is_empty() {
+            ui.add_space(40.0);
+            ui.vertical_centered(|ui| ui.label("No series on this shelf (yet)."));
+            return;
+        }
         let cells: Vec<_> = items.iter().map(|m| (m.cover.clone(), m.title.clone(), m.unread)).collect();
         let mut hit = None;
         egui::ScrollArea::vertical().show(ui, |ui| hit = self.grid(ui, &cells));
         if let Some(i) = hit {
             self.open_manga(items[i].id, Screen::Main);
+        }
+    }
+
+    fn lib_count(&self, cat: i64) -> usize {
+        self.lib.iter().filter(|m| self.db.manga_category(m.id) == cat).count()
+    }
+
+    /// Category manager window: create / rename / reorder / delete shelves.
+    fn ui_categories(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_cats;
+        let mut delete_req: Option<i64> = None;
+        let mut rename_req: Option<i64> = None;
+        let mut move_req: Option<(i64, i64)> = None;
+        egui::Window::new("Categories").open(&mut open).show(ctx, |ui| {
+            ui.label("Series keep exactly one shelf. \"Uncategorised\" is built in and can hold series without a custom shelf.");
+            ui.add_space(4.0);
+            let cats = self.cats.clone();
+            for (i, c) in cats.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(i > 0, egui::Button::new("↑")).on_hover_text("Move up").clicked() { move_req = Some((c.id, -1)); }
+                    if ui.add_enabled(i + 1 < cats.len(), egui::Button::new("↓")).on_hover_text("Move down").clicked() { move_req = Some((c.id, 1)); }
+                    if self.cat_rename.as_ref().map(|(id, _)| *id) == Some(c.id) {
+                        let mut text = self.cat_rename.as_ref().unwrap().1.clone();
+                        let r = ui.add(egui::TextEdit::singleline(&mut text).desired_width(180.0));
+                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        self.cat_rename = Some((c.id, text.clone()));
+                        if ui.button("Save").clicked() || enter {
+                            rename_req = Some(c.id);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.cat_rename = None;
+                        }
+                    } else {
+                        ui.label(format!("{} ({})", c.name, self.lib_count(c.id)));
+                        if ui.small_button("Rename").clicked() {
+                            self.cat_rename = Some((c.id, c.name.clone()));
+                        }
+                        if self.cat_confirm_delete == Some(c.id) {
+                            ui.label(RichText::new("Delete? Series move to Uncategorised.").color(Color32::LIGHT_RED));
+                            if ui.small_button("Delete").clicked() { delete_req = Some(c.id); }
+                            if ui.small_button("Keep").clicked() { self.cat_confirm_delete = None; }
+                        } else if ui.small_button("Delete").clicked() {
+                            self.cat_confirm_delete = Some(c.id);
+                        }
+                    }
+                });
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.new_cat).hint_text("New category name…").desired_width(220.0));
+                if ui.button("Create").clicked() && !self.new_cat.trim().is_empty() {
+                    match self.db.create_category(&self.new_cat) {
+                        Ok(_) => {
+                            self.new_cat.clear();
+                            self.refresh_lib();
+                        }
+                        Err(e) => self.toast = format!("Could not create category: {e}"),
+                    }
+                }
+            });
+        });
+        self.show_cats = open;
+        if let Some(id) = rename_req {
+            let name = self.cat_rename.as_ref().map(|(_, t)| t.clone()).unwrap_or_default();
+            self.cat_rename = None;
+            if let Err(e) = self.db.rename_category(id, &name) {
+                self.toast = format!("Could not rename category: {e}");
+            }
+            self.refresh_lib();
+        }
+        if let Some(id) = delete_req {
+            self.cat_confirm_delete = None;
+            self.db.delete_category(id);
+            self.refresh_lib();
+            self.toast = "Category deleted — its series moved to Uncategorised.".into();
+        }
+        if let Some((id, delta)) = move_req {
+            self.db.move_category(id, delta);
+            self.refresh_lib();
         }
     }
 
@@ -1515,6 +1643,26 @@ impl App {
                     }
                 });
                 egui::ScrollArea::vertical().id_source("desc").max_height(130.0).show(ui, |ui| ui.label(&m.description));
+                ui.horizontal(|ui| {
+                    ui.label("Category:");
+                    let cur = self.db.manga_category(m.id);
+                    let mut pick = None;
+                    egui::ComboBox::from_id_source("mangacat")
+                        .selected_text(self.category_label(cur))
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_label(cur == 0, "Uncategorised").clicked() { pick = Some(0); }
+                            for c in self.cats.clone() {
+                                if ui.selectable_label(cur == c.id, &c.name).clicked() { pick = Some(c.id); }
+                            }
+                        });
+                    if let Some(nc) = pick {
+                        self.db.set_manga_category(m.id, nc);
+                        self.refresh_lib();
+                    }
+                    if ui.small_button("Manage…").on_hover_text("Create, rename, reorder or delete categories").clicked() {
+                        self.show_cats = true;
+                    }
+                });
             });
         });
         ui.separator();
@@ -2071,6 +2219,9 @@ impl eframe::App for App {
                     if ui.small_button("✕").clicked() { self.toast.clear(); }
                 });
             });
+        }
+        if self.show_cats {
+            self.ui_categories(ctx);
         }
         egui::CentralPanel::default().show(ctx, |ui| match self.screen {
             Screen::Main => match self.tab {

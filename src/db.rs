@@ -75,6 +75,26 @@ pub fn canonical_key(source: &str, title: &str) -> (String, String) {
     (source.trim().to_lowercase(), crate::downloads::valid_filename(title.trim()).to_lowercase())
 }
 
+/// A library category (user shelf): every favourite belongs to exactly one
+/// (`manga.category_id`, 0 = the built-in "Uncategorised" shelf) — Tachiyomi semantics.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Category {
+    pub id: i64,
+    pub name: String,
+    pub sort_order: i64,
+}
+
+pub fn normalize_category_name(s: &str) -> Result<String> {
+    let name = s.trim().trim_matches(|c| c == '.' || c == ' ').to_string();
+    if name.is_empty() {
+        return Err(anyhow::anyhow!("category name must not be empty"));
+    }
+    if name.len() > 120 {
+        return Err(anyhow::anyhow!("category name is too long"));
+    }
+    Ok(name)
+}
+
 /// The app's data folder (`<os data>/TachiPi`): library.db, covers, managed Suwayomi, logs.
 pub fn data_dir() -> PathBuf {
     dirs::data_dir().unwrap_or_else(|| ".".into()).join("TachiPi")
@@ -101,7 +121,9 @@ impl Db {
              CREATE TABLE IF NOT EXISTS manga_reader(
                manga_id INTEGER PRIMARY KEY REFERENCES manga(id) ON DELETE CASCADE,
                mode TEXT NOT NULL, rtl INTEGER NOT NULL, dual INTEGER NOT NULL);
-             CREATE TABLE IF NOT EXISTS sources(id TEXT PRIMARY KEY, name TEXT NOT NULL, lang TEXT NOT NULL);",
+             CREATE TABLE IF NOT EXISTS sources(id TEXT PRIMARY KEY, name TEXT NOT NULL, lang TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS category(
+               id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, sort_order INTEGER DEFAULT 0);",
         )?;
         // `CREATE TABLE IF NOT EXISTS` won't add columns to a chapter table created by an
         // older build, so bring existing databases up to date (bookmark is the first).
@@ -112,6 +134,17 @@ impl Db {
             .any(|n| n == "bookmark");
         if !has_bookmark {
             c.execute("ALTER TABLE chapter ADD COLUMN bookmark INTEGER DEFAULT 0", [])?;
+        }
+        // library categories: manga.category_id (0 = "Uncategorised", the built-in shelf)
+        let has_category_id: bool = c
+            .prepare("PRAGMA table_info(manga)")
+            .and_then(|mut s| {
+                s.query_map([], |r| r.get::<_, String>(1)).map(|it| it.filter_map(|r| r.ok()).collect::<Vec<_>>())
+            })
+            .map(|names| names.iter().any(|n| n == "category_id"))
+            .unwrap_or(false);
+        if !has_category_id {
+            c.execute("ALTER TABLE manga ADD COLUMN category_id INTEGER DEFAULT 0", [])?;
         }
         let db = Self(c);
         // Collapse any series that was stored twice under different source keys
@@ -439,6 +472,85 @@ impl Db {
             .map(|it| it.filter_map(|x| x.ok()).collect())
             .unwrap_or_default()
     }
+
+    // ---------- categories ----------
+    /// Creates a user category. Returns Err on a blank/duplicate name.
+    pub fn create_category(&self, name: &str) -> Result<i64> {
+        let name = normalize_category_name(name)?;
+        let next = self
+            .0
+            .query_row("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM category", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0);
+        Ok(self
+            .0
+            .query_row(
+                "INSERT INTO category(name, sort_order) VALUES(?,?) RETURNING id",
+                params![name, next],
+                |r| r.get(0),
+            )
+            .map_err(|e| anyhow::anyhow!("category \"{name}\" already exists or could not be created: {e}"))?)
+    }
+
+    pub fn categories(&self) -> Vec<Category> {
+        let mut st = match self.0.prepare("SELECT id,name,sort_order FROM category ORDER BY sort_order ASC, id ASC") {
+            Ok(s) => s,
+            Err(_) => return vec![],
+        };
+        st.query_map([], |r| Ok(Category { id: r.get(0)?, name: r.get(1)?, sort_order: r.get(2)? }))
+            .map(|it| it.filter_map(|x| x.ok()).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn rename_category(&self, id: i64, name: &str) -> Result<()> {
+        let name = normalize_category_name(name)?;
+        self.0
+            .execute("UPDATE category SET name=? WHERE id=?", params![name, id])
+            .map_err(|e| anyhow::anyhow!("could not rename category: {e}"))?;
+        Ok(())
+    }
+
+    /// Deletes a category. Its series move back to "Uncategorised" (Tachiyomi behaviour);
+    /// nothing is removed from the library.
+    pub fn delete_category(&self, id: i64) {
+        if let Ok(tx) = self.0.unchecked_transaction() {
+            let _ = tx.execute("UPDATE manga SET category_id=0 WHERE category_id=?", [id]);
+            let _ = tx.execute("DELETE FROM category WHERE id=?", [id]);
+            let _ = tx.commit();
+        }
+    }
+
+    /// Moves a category in shelf order. Display only — it never changes a series' contents.
+    pub fn move_category(&self, id: i64, delta: i64) {
+        let list = self.categories();
+        let Some(pos) = list.iter().position(|c| c.id == id) else { return };
+        let target = (pos as i64 + delta).clamp(0, list.len() as i64 - 1) as usize;
+        if pos == target {
+            return;
+        }
+        let other = list[target].id;
+        let (a, b) = (list[pos].sort_order, list[target].sort_order);
+        let _ = self.0.execute("UPDATE category SET sort_order=? WHERE id=?", params![b, id]);
+        let _ = self.0.execute("UPDATE category SET sort_order=? WHERE id=?", params![a, other]);
+    }
+
+    /// Shelf a series belongs to (0 = "Uncategorised"). Unknown series report 0.
+    pub fn manga_category(&self, manga_id: i64) -> i64 {
+        self.0
+            .query_row("SELECT category_id FROM manga WHERE id=?", [manga_id], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+    }
+
+    /// Moves a series to a category (0 = "Uncategorised").
+    pub fn set_manga_category(&self, manga_id: i64, category_id: i64) {
+        let _ = self
+            .0
+            .execute("UPDATE manga SET category_id=? WHERE id=?", params![category_id, manga_id]);
+    }
+
+    /// Favourites in one shelf (0 = "Uncategorised") with chapter counts, like `library()`.
+    pub fn library_in_category(&self, category_id: i64) -> Vec<LibManga> {
+        self.library().into_iter().filter(|m| self.manga_category(m.id) == category_id).collect()
+    }
 }
 
 #[cfg(test)]
@@ -570,6 +682,57 @@ mod tests {
         assert!(c147.read && c147.last_page == 3);
         assert!(chs.iter().find(|c| c.key == "146").unwrap().bookmark);
         assert_eq!(db.manga_reader(a), Some(("webtoon".to_string(), true, false))); // borrowed from twin
+    }
+
+    fn test_db() -> Db {
+        let db = Db(Connection::open_in_memory().unwrap());
+        db.0.execute_batch("PRAGMA foreign_keys=ON;
+          CREATE TABLE manga(id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, description TEXT DEFAULT '', author TEXT DEFAULT '', artist TEXT DEFAULT '', genres TEXT DEFAULT '', status TEXT DEFAULT '', favorite INTEGER DEFAULT 0, added_at INTEGER DEFAULT 0, category_id INTEGER DEFAULT 0, UNIQUE(source,key));
+          CREATE TABLE chapter(id INTEGER PRIMARY KEY, manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, key TEXT NOT NULL, name TEXT NOT NULL, number REAL DEFAULT -1, scanlator TEXT DEFAULT '', date INTEGER DEFAULT 0, ord INTEGER DEFAULT 0, read INTEGER DEFAULT 0, last_page INTEGER DEFAULT 0, read_at INTEGER DEFAULT 0, bookmark INTEGER DEFAULT 0, UNIQUE(manga_id,key));
+          CREATE TABLE category(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, sort_order INTEGER DEFAULT 0);").unwrap();
+        db
+    }
+
+    fn seed_two_library_series(db: &Db) -> (i64, i64, i64) {
+        let a = db.upsert_manga("s", &MangaEntry { key: "a".into(), title: "A".into(), ..Default::default() }).unwrap();
+        let b = db.upsert_manga("s", &MangaEntry { key: "b".into(), title: "B".into(), ..Default::default() }).unwrap();
+        db.set_favorite(a, true);
+        db.set_favorite(b, true);
+        (a, b, 0)
+    }
+
+    #[test]
+    fn categories_are_shelves() {
+        let db = test_db();
+        let (a, _, _) = seed_two_library_series(&db);
+        assert_eq!(db.manga_category(a), 0);
+        assert_eq!(db.library_in_category(0).len(), 2);
+
+        let id = db.create_category("  Reading  ").unwrap();
+        assert_eq!(db.categories(), vec![Category { id, name: "Reading".into(), sort_order: 0 }]);
+        assert!(db.create_category("reading ").is_err());
+        assert!(db.create_category("   ").is_err());
+        assert!(db.create_category(&"x".repeat(121)).is_err());
+        db.set_manga_category(a, id);
+        assert_eq!(db.manga_category(a), id);
+        assert_eq!(db.library_in_category(id).len(), 1);
+        assert_eq!(db.library_in_category(0).len(), 1);
+
+        db.rename_category(id, "In progress").unwrap();
+        assert_eq!(db.categories()[0].name, "In progress");
+        assert!(db.rename_category(id, "  ").is_err());
+
+        let id2 = db.create_category("Finished").unwrap();
+        db.move_category(id2, -1);
+        assert_eq!(db.categories().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["Finished", "In progress"]);
+        db.move_category(id2, 5);
+        assert_eq!(db.categories().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["In progress", "Finished"]);
+
+        db.delete_category(id);
+        assert!(db.categories().iter().all(|c| c.id != id));
+        assert_eq!(db.manga_category(a), 0);
+        assert_eq!(db.library_in_category(0).len(), 2);
+        assert_eq!(db.library().len(), 2);
     }
 
     #[test]
