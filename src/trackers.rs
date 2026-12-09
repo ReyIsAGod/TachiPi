@@ -14,9 +14,22 @@ use std::sync::OnceLock;
 
 pub const ANILIST: &str = "anilist";
 pub const MAL: &str = "mal";
+pub const KITSU: &str = "kitsu";
 
-pub fn services() -> [(&'static str, &'static str); 2] {
-    [(ANILIST, "AniList"), (MAL, "MyAnimeList")]
+pub fn services() -> [(&'static str, &'static str); 3] {
+    [(ANILIST, "AniList"), (MAL, "MyAnimeList"), (KITSU, "Kitsu")]
+}
+
+/// Kitsu JSON:API helper (Bearer token).
+fn kitsu(token: &str, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value> {
+    let mut req = http()
+        .request(method, format!("https://kitsu.io/api/edge{path}"))
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Accept", "application/vnd.api+json");
+    if let Some(b) = body {
+        req = req.json(&b);
+    }
+    Ok(req.send()?.error_for_status()?.json()?)
 }
 
 /// A tracker search hit.
@@ -138,6 +151,26 @@ pub fn search(service: &str, token: &str, query: &str) -> Result<Vec<Hit>> {
                 })
                 .collect())
         }
+        KITSU => {
+            let d = kitsu(token, reqwest::Method::GET, &format!("/manga?filter[text]={}&page[limit]=20", urlenc(query)), None)?;
+            Ok(d["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|m| {
+                    let a = &m["attributes"];
+                    Hit {
+                        id: jstr(&m["id"]),
+                        title: {
+                            let en = jstr(&a["titles"]["en"]);
+                            if !en.is_empty() { en } else { let r = jstr(&a["titles"]["en_jp"]); if !r.is_empty() { r } else { jstr(&a["canonicalTitle"]) } }
+                        },
+                        cover: a["posterImage"]["small"].as_str().filter(|s| !s.is_empty()).map(String::from),
+                        chapters: a["chapterCount"].as_i64().unwrap_or(0),
+                    }
+                })
+                .collect())
+        }
         other => Err(anyhow!("unknown tracker {other}")),
     }
 }
@@ -165,6 +198,26 @@ pub fn read_progress(service: &str, token: &str, remote_id: &str) -> Result<Prog
                 remote_title: jstr(&d["title"]),
             })
         }
+        KITSU => {
+            // Search stores the *manga* id; progress lives on a library entry.
+            // Resolve (user, manga) -> entry id, defaulting to "not on list yet".
+            let me = kitsu(token, reqwest::Method::GET, "/users", None)?;
+            let uid = jstr(&me["data"][0]["id"]);
+            if uid.is_empty() { return Ok(Progress::default()); }
+            let d = kitsu(token, reqwest::Method::GET, &format!("/library-entries?filter[user_id]={uid}&filter[media_id]={remote_id}&page[limit]=1"), None)?;
+            match d["data"].as_array().and_then(|a| a.first()) {
+                Some(e) => {
+                    let a = &e["attributes"];
+                    Ok(Progress {
+                        chapters_read: a["progress"].as_i64().unwrap_or(0),
+                        score: a["score"].as_i64().unwrap_or(0),
+                        status: jstr(&a["status"]),
+                        remote_title: String::new(),
+                    })
+                }
+                None => Ok(Progress::default()),
+            }
+        }
         other => Err(anyhow!("unknown tracker {other}")),
     }
 }
@@ -187,6 +240,27 @@ pub fn push_progress(service: &str, token: &str, remote_id: &str, chapters_read:
             mal(token, reqwest::Method::PUT, &format!("/manga/{remote_id}/my_list_status"), Some(body))?;
             Ok(())
         }
+        KITSU => {
+            // remote_id is the manga id (what search stores). Find or create the
+            // user's library entry for it, then set progress on that entry.
+            let me = kitsu(token, reqwest::Method::GET, "/users", None)?;
+            let uid = jstr(&me["data"][0]["id"]);
+            if uid.is_empty() { return Err(anyhow!("Kitsu: could not resolve user")); }
+            let existing = kitsu(token, reqwest::Method::GET, &format!("/library-entries?filter[user_id]={uid}&filter[media_id]={remote_id}&page[limit]=1"), None)?;
+            let attrs = json!({ "progress": chapters_read, "status": if status.is_empty() { "current" } else { status } });
+            match existing["data"].as_array().and_then(|a| a.first()).map(|e| jstr(&e["id"])) {
+                Some(entry_id) if !entry_id.is_empty() => {
+                    let body = json!({ "data": { "type": "libraryEntries", "id": entry_id, "attributes": attrs } });
+                    kitsu(token, reqwest::Method::PATCH, &format!("/library-entries/{entry_id}"), Some(body))?;
+                }
+                _ => {
+                    let body = json!({ "data": { "type": "libraryEntries", "attributes": attrs,
+                        "relationships": { "user": { "data": { "type": "users", "id": uid } }, "media": { "data": { "type": "manga", "id": remote_id } } } } });
+                    kitsu(token, reqwest::Method::POST, "/library-entries", Some(body))?;
+                }
+            }
+            Ok(())
+        }
         other => Err(anyhow!("unknown tracker {other}")),
     }
 }
@@ -201,6 +275,10 @@ pub fn whoami(service: &str, token: &str) -> Result<String> {
         MAL => {
             let d = mal(token, reqwest::Method::GET, "/users/@me", None)?;
             Ok(jstr(&d["name"]))
+        }
+        KITSU => {
+            let d = kitsu(token, reqwest::Method::GET, "/users", None)?;
+            Ok(jstr(&d["data"][0]["attributes"]["name"]))
         }
         other => Err(anyhow!("unknown tracker {other}")),
     }

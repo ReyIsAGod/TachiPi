@@ -72,6 +72,30 @@ pub struct Chapter {
     pub bookmark: bool,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct LibStats {
+    pub series: i64,
+    pub chapters_read: i64,
+    pub chapters_total: i64,
+    pub bookmarks: i64,
+    pub unread: i64,
+    pub downloaded_chapters: i64,
+    pub categories: i64,
+    pub trackers_linked: i64,
+}
+
+/// One row on the Recents page: a series with a new chapters / a recently added
+/// series / a series to continue. `kind` says which section it belongs to.
+#[derive(Clone, Debug)]
+pub struct RecentRow {
+    pub manga_id: i64,
+    pub title: String,
+    pub cover: Option<String>,
+    pub kind: String, // "new" | "added" | "continue"
+    pub label: String,
+    pub when: i64,
+}
+
 #[derive(Clone, Debug)]
 pub struct HistoryRow {
     pub manga_id: i64,
@@ -674,6 +698,55 @@ impl Db {
         let _ = self.0.execute("UPDATE chapter SET bookmark=? WHERE id=?", params![bookmark as i64, chapter_id]);
     }
 
+    /// Aggregate counts for the Stats page (visible library only — hidden excluded).
+    pub fn stats(&self) -> LibStats {
+        let vis = "m.favorite=1 AND COALESCE(m.hidden,0)=0";
+        let q = |sql: &str| -> i64 { self.0.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0) };
+        LibStats {
+            series: q(&format!("SELECT COUNT(*) FROM manga m WHERE {vis}")),
+            chapters_read: q(&format!("SELECT COUNT(*) FROM chapter c JOIN manga m ON m.id=c.manga_id WHERE {vis} AND c.read=1")),
+            chapters_total: q(&format!("SELECT COUNT(*) FROM chapter c JOIN manga m ON m.id=c.manga_id WHERE {vis}")),
+            bookmarks: q(&format!("SELECT COUNT(*) FROM chapter c JOIN manga m ON m.id=c.manga_id WHERE {vis} AND c.bookmark=1")),
+            unread: q(&format!("SELECT COUNT(*) FROM chapter c JOIN manga m ON m.id=c.manga_id WHERE {vis} AND c.read=0")),
+            downloaded_chapters: 0, // filled by the app (needs the downloads folder)
+            categories: q("SELECT COUNT(*) FROM category"),
+            trackers_linked: q("SELECT COUNT(*) FROM tracker_link"),
+        }
+    }
+
+    /// Recents rows: newest chapters first-seen since `since`, most recently added
+    /// series, and series with recent reading progress. Hidden series excluded.
+    pub fn recents(&self, since: i64) -> Vec<RecentRow> {
+        let mut out: Vec<RecentRow> = vec![];
+        // Only the "new chapters" query binds `since`; the others take no params
+        // (rusqlite rejects extra bindings, so bind per-query).
+        let push = |sql: &str, kind: &str, binds_since: bool, out: &mut Vec<RecentRow>| {
+            if let Ok(mut st) = self.0.prepare(sql) {
+                let map = |r: &rusqlite::Row<'_>| -> rusqlite::Result<RecentRow> {
+                    Ok(RecentRow { manga_id: r.get(0)?, title: r.get(1)?, cover: r.get(2)?, kind: kind.to_string(), label: r.get(3)?, when: r.get(4)? })
+                };
+                if binds_since {
+                    if let Ok(rows) = st.query_map(params![since], map) {
+                        out.extend(rows.filter_map(|r| r.ok()));
+                    }
+                } else if let Ok(rows) = st.query_map([], map) {
+                    out.extend(rows.filter_map(|r| r.ok()));
+                }
+            }
+        };
+        push("SELECT m.id,m.title,m.cover,c.name,c.first_seen FROM chapter c JOIN manga m ON m.id=c.manga_id
+              WHERE m.favorite=1 AND COALESCE(m.hidden,0)=0 AND c.first_seen>? AND c.read=0
+              ORDER BY c.first_seen DESC LIMIT 50", "new", true, &mut out);
+        push("SELECT id,title,cover,('Added ' || date(added_at,'unixepoch')) ,added_at FROM manga
+              WHERE favorite=1 AND COALESCE(hidden,0)=0 AND added_at>0 ORDER BY added_at DESC LIMIT 50", "added", false, &mut out);
+        push("SELECT m.id,m.title,m.cover,c.name,c.read_at FROM chapter c JOIN manga m ON m.id=c.manga_id
+              WHERE m.favorite=1 AND COALESCE(m.hidden,0)=0 AND c.read_at>0
+              AND c.id=(SELECT id FROM chapter c2 WHERE c2.manga_id=m.id ORDER BY c2.read_at DESC LIMIT 1)
+              ORDER BY c.read_at DESC LIMIT 50", "continue", false, &mut out);
+        out.sort_by(|a, b| b.when.cmp(&a.when));
+        out
+    }
+
     pub fn history(&self) -> Vec<HistoryRow> {
         let mut st = match self.0.prepare(
             "SELECT m.id,m.title,m.cover,c.name,c.read_at FROM chapter c JOIN manga m ON m.id=c.manga_id
@@ -1200,6 +1273,31 @@ mod tests {
         db.clear_hidden_pin();
         assert!(!db.has_hidden_pin());
         assert!(!db.verify_hidden_pin("new-pass"));
+    }
+
+    #[test]
+    fn stats_and_recents_exclude_hidden() {
+        let db = test_db();
+        let (a, b, _) = seed_two_library_series(&db);
+        db.save_chapters(a, &[ChapterEntry { key: "1".into(), name: "c1".into(), ..Default::default() }, ChapterEntry { key: "2".into(), name: "c2".into(), ..Default::default() }]).unwrap();
+        let chs = db.chapters(a);
+        db.set_progress(chs[0].id, 1, true);
+        db.set_bookmark(chs[1].id, true);
+        let s = db.stats();
+        assert_eq!(s.series, 2);
+        assert_eq!(s.chapters_read, 1);
+        assert_eq!(s.chapters_total, 2);
+        assert_eq!(s.bookmarks, 1);
+        assert_eq!(s.unread, 1);
+        let rec = db.recents(0);
+        assert!(rec.iter().any(|r| r.kind == "continue" && r.manga_id == a));
+        assert!(rec.iter().any(|r| r.kind == "added"));
+
+        db.set_hidden(a, true);
+        let s2 = db.stats();
+        assert_eq!(s2.series, 1);
+        assert_eq!(s2.chapters_read, 0);
+        assert!(db.recents(0).iter().all(|r| r.manga_id != a));
     }
 
     #[test]

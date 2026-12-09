@@ -41,6 +41,7 @@ enum Msg {
     MigrateSearch(String, String, Result<Vec<MangaEntry>>),           // source id, query, hits
     MigrateChapters(i64, Vec<Chapter>, Result<Vec<ChapterEntry>>),    // new manga id, old chapters snapshot, fetched chapters
     UpdateChecked(Result<Option<crate::updates::ReleaseInfo>>),       // Some(release) = newer available
+    GlobalSearchHit(String, Vec<MangaEntry>),                         // (source name, entries) from one source
     Stores(Result<Vec<StoreInfo>>),
     StoreDone(Result<()>),
 }
@@ -52,10 +53,13 @@ enum Img {
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
-enum Tab { Library, History, Browse, Downloads, Settings, Hidden }
+enum ThemePref { System, Dark, Light }
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
+enum Tab { Library, History, Browse, Downloads, Settings, Hidden, Recents, Stats }
 
 impl Tab {
-    const ALL: [Tab; 6] = [Tab::Library, Tab::History, Tab::Browse, Tab::Downloads, Tab::Hidden, Tab::Settings];
+    const ALL: [Tab; 8] = [Tab::Library, Tab::Recents, Tab::History, Tab::Browse, Tab::Downloads, Tab::Stats, Tab::Hidden, Tab::Settings];
 
     /// Stable key used in the persisted `nav_order`/`nav_hidden` settings.
     fn key(self) -> &'static str {
@@ -66,6 +70,8 @@ impl Tab {
             Tab::Downloads => "downloads",
             Tab::Settings => "settings",
             Tab::Hidden => "hidden",
+            Tab::Recents => "recents",
+            Tab::Stats => "stats",
         }
     }
 
@@ -82,6 +88,8 @@ impl Tab {
             Tab::Downloads => "⬇ Downloads",
             Tab::Settings => "⚙ Settings",
             Tab::Hidden => "🔒 Hidden",
+            Tab::Recents => "🕐 Recents",
+            Tab::Stats => "📊 Stats",
         }
     }
 
@@ -284,6 +292,17 @@ pub struct App {
     hidden_pin_new: String,
     hidden_pin_confirm: String,
     hidden_pin_msg: String,
+    theme: ThemePref,
+    schedule_hours: i64, // 0 = off; library auto-update interval
+    last_auto_update: i64,
+    last_update_check: i64,
+    check_updates_on_start: bool,
+    undo_remove: Option<(i64, bool)>, // (manga id, delete_downloads_was_chosen)
+    global_search_open: bool,
+    global_query: String,
+    global_results: Vec<(String, MangaEntry)>, // (source name, entry)
+    global_loading: bool,
+    global_pending: usize,
     // sidebar (nav_order: sidebar order; nav_hidden: tabs hidden from the sidebar)
     nav_order: Vec<Tab>,
     nav_hidden: HashSet<Tab>,
@@ -345,6 +364,7 @@ fn setup_fonts(ctx: &egui::Context) {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_fonts(&cc.egui_ctx);
+        crate::apply_theme(&cc.egui_ctx, &Db::open().map(|db| db.setting("theme")).ok().flatten().unwrap_or_default());
         let db = Db::open().expect("open database");
         let (tx, rx) = channel();
         let server = db.setting("server").unwrap_or_else(|| "http://127.0.0.1:4567".into());
@@ -358,6 +378,15 @@ impl App {
         let auto_download = db.setting("auto_download").as_deref() == Some("1");
         let auto_dl_unread_only = db.setting("auto_dl_unread_only").as_deref() == Some("1");
         let (nav_order, nav_hidden) = parse_nav_order(db.setting("nav_order").as_deref(), db.setting("nav_hidden").as_deref());
+        let theme = match db.setting("theme").as_deref() {
+            Some("dark") => ThemePref::Dark,
+            Some("light") => ThemePref::Light,
+            _ => ThemePref::System,
+        };
+        let schedule_hours: i64 = db.setting("schedule_hours").and_then(|s| s.parse().ok()).unwrap_or(0);
+        let last_auto_update: i64 = db.setting("last_auto_update").and_then(|s| s.parse().ok()).unwrap_or(0);
+        let last_update_check: i64 = db.setting("last_update_check").and_then(|s| s.parse().ok()).unwrap_or(0);
+        let check_updates_on_start = db.setting("check_updates_on_start").as_deref() == Some("1");
         let mut tracker_tokens: HashMap<String, String> = HashMap::new();
         for (svc, _) in crate::trackers::services() {
             if let Some(t) = db.tracker_token(svc) {
@@ -382,6 +411,8 @@ impl App {
             migrate_open: false, migrate_from: 0, migrate_source: "mangadex".into(), migrate_query: String::new(), migrate_hits: vec![], migrate_loading: false,
             update_checking: false, update_info: None, meta_search: None,
             hidden_unlocked: false, hidden_pin_input: String::new(), hidden_confirm: String::new(), hidden_error: String::new(), hidden_items: vec![], hidden_pin_current: String::new(), hidden_pin_new: String::new(), hidden_pin_confirm: String::new(), hidden_pin_msg: String::new(),
+            theme, schedule_hours, last_auto_update, last_update_check, check_updates_on_start,
+            undo_remove: None, global_search_open: false, global_query: String::new(), global_results: vec![], global_loading: false, global_pending: 0,
             nav_order, nav_hidden,
             dl_dir, import_progress: None, dl_cbz, auto_download, auto_dl_unread_only, dl_queue: vec![], dl_running: false, dl_paused: false, dl_next_id: 0, downloaded: HashSet::new(),
         };
@@ -804,6 +835,15 @@ impl App {
                         }
                         Ok(None) => self.toast = format!("You're up to date (TachiPi {})", crate::updates::current_version()),
                         Err(e) => self.toast = format!("Update check failed: {e}"),
+                    }
+                }
+                Msg::GlobalSearchHit(src_name, items) => {
+                    self.global_pending = self.global_pending.saturating_sub(1);
+                    if self.global_pending == 0 { self.global_loading = false; }
+                    let hidden = self.db.hidden_keys();
+                    for e in items {
+                        if hidden.contains(&canonical_key(&src_name, &e.title)) { continue; }
+                        self.global_results.push((src_name.clone(), e));
                     }
                 }
                 Msg::Stores(r) => {
@@ -1941,6 +1981,123 @@ impl App {
         }
     }
 
+    fn ui_recents(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Recents");
+        ui.separator();
+        let since = self.db.setting("last_library_update").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+        let rows = self.db.recents(since);
+        let mut open: Option<i64> = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for kind in ["new", "continue", "added"] {
+                let label = match kind { "new" => "New chapters", "continue" => "Continue reading", _ => "Recently added" };
+                let items: Vec<_> = rows.iter().filter(|r| r.kind == kind).collect();
+                if items.is_empty() { continue; }
+                ui.label(RichText::new(label).strong());
+                for r in &items {
+                    ui.horizontal(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(vec2(40.0, 58.0), Sense::hover());
+                        ui.painter().rect_filled(rect, 4.0, Color32::from_gray(40));
+                        if let Some(t) = r.cover.as_ref().and_then(|u| self.tex(u, true)) {
+                            ui.painter().image(t.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                        }
+                        ui.vertical(|ui| {
+                            if ui.link(RichText::new(&r.title).strong()).clicked() { open = Some(r.manga_id); }
+                            ui.label(&r.label);
+                            ui.weak(fmt_date(r.when));
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+                ui.add_space(8.0);
+            }
+            if rows.is_empty() { ui.label("Nothing recent yet — update your library or start reading something."); }
+        });
+        if let Some(id) = open { self.open_manga(id, Screen::Main); }
+    }
+
+    fn ui_stats(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Stats");
+        ui.separator();
+        let mut s = self.db.stats();
+        let root = PathBuf::from(&self.dl_dir);
+        s.downloaded_chapters = crate::downloads::scan_downloaded_series(&root).iter().map(|x| x.chapters as i64).sum();
+        let row = |ui: &mut egui::Ui, k: &str, v: i64| { ui.horizontal(|ui| { ui.label(k); ui.strong(v.to_string()); }); };
+        row(ui, "Series in library", s.series);
+        row(ui, "Chapters read", s.chapters_read);
+        row(ui, "Chapters total", s.chapters_total);
+        row(ui, "Unread chapters", s.unread);
+        row(ui, "Bookmarked chapters", s.bookmarks);
+        row(ui, "Downloaded chapters on disk", s.downloaded_chapters);
+        row(ui, "Categories", s.categories);
+        row(ui, "Tracker links", s.trackers_linked);
+        if s.chapters_total > 0 {
+            let pct = (s.chapters_read as f32 / s.chapters_total as f32 * 100.0).round();
+            ui.label(format!("{pct:.0}% of chapters read"));
+        }
+    }
+
+    fn ui_global_search(&mut self, ctx: &egui::Context) {
+        let mut open = self.global_search_open;
+        let mut run = false;
+        let mut go: Option<(String, MangaEntry)> = None;
+        egui::Window::new("Global search").open(&mut open).default_width(560.0).show(ctx, |ui| {
+            ui.label("Search the same term in every installed source at once (plus MangaDex). Results are grouped by source.");
+            ui.horizontal(|ui| {
+                let r = ui.add(egui::TextEdit::singleline(&mut self.global_query).hint_text("Title, author or tag…").desired_width(340.0));
+                if ui.button("Search all sources").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) { run = true; }
+                if self.global_loading { ui.spinner(); }
+            });
+            ui.separator();
+            egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                let mut last_src = String::new();
+                for (src, e) in self.global_results.clone() {
+                    if src != last_src { ui.label(RichText::new(&src).strong()); last_src = src.clone(); }
+                    ui.horizontal(|ui| {
+                        if ui.button("Open").clicked() { go = Some((src.clone(), e.clone())); }
+                        ui.label(&e.title);
+                        if !e.genres.is_empty() { ui.weak(e.genres.join(", ")); }
+                    });
+                }
+                if self.global_results.is_empty() && !self.global_loading { ui.weak("No results yet."); }
+            });
+        });
+        self.global_search_open = open;
+        if run {
+            let q = self.global_query.trim().to_string();
+            if q.is_empty() { return; }
+            self.global_results.clear();
+            let mut jobs: Vec<SourceInfo> = self.sources.iter().filter(|s| s.id != "mangadex").cloned().collect();
+            jobs.push(SourceInfo { id: "mangadex".into(), name: "MangaDex".into(), lang: "en".into(), latest: true, nsfw: false });
+            self.global_pending = jobs.len();
+            self.global_loading = true;
+            for s in jobs {
+                let Some(src) = self.source(&s.id) else { self.global_pending = self.global_pending.saturating_sub(1); continue };
+                let (name, tx2, q2) = (s.name.clone(), self.tx.clone(), q.clone());
+                std::thread::spawn(move || {
+                    let r = src.search(&q2, 1).map(|(items, _)| items).unwrap_or_default();
+                    let _ = tx2.send(Msg::GlobalSearchHit(name.clone(), r));
+                });
+            }
+            if self.global_pending == 0 { self.global_loading = false; }
+        }
+        if let Some((src_name, entry)) = go {
+            self.global_search_open = false;
+            let info = self.sources.iter().find(|s| s.name == src_name).cloned().or_else(|| {
+                if src_name == "MangaDex" { Some(SourceInfo { id: "mangadex".into(), name: "MangaDex".into(), lang: "en".into(), latest: true, nsfw: false }) } else { None }
+            });
+            if let Some(info) = info {
+                self.cur_source = Some(info);
+                self.screen = Screen::Main;
+                self.tab = Tab::Browse;
+                self.browse_tab = BrowseTab::Sources;
+                let sid = self.cur_source.as_ref().unwrap().id.clone();
+                if let Ok(id) = self.db.upsert_manga(&sid, &entry) { self.open_manga(id, Screen::Main); }
+            } else {
+                self.toast = format!("Source \"{src_name}\" is no longer available.");
+            }
+        }
+    }
+
     fn ui_history(&mut self, ui: &mut egui::Ui) {
         ui.heading("History");
         ui.separator();
@@ -2027,6 +2184,9 @@ impl App {
                 self.retry_failed_images();
                 self.load_sources();
                 if self.browse_tab == BrowseTab::Extensions { self.load_exts(); }
+            }
+            if ui.button("🌐 Global search").on_hover_text("Search the same term in every installed source at once").clicked() {
+                self.global_search_open = true;
             }
         });
         ui.separator();
@@ -2247,6 +2407,29 @@ impl App {
                         self.db.set_favorite(m.id, !m.favorite);
                         self.manga = self.db.manga(m.id);
                         self.refresh_lib();
+                    }
+                    if m.favorite && !m.hidden {
+                        ui.menu_button("Remove…", |ui| {
+                            if ui.button("Remove from library").on_hover_text("Keeps downloaded files; you can undo right after").clicked() {
+                                ui.close_menu();
+                                self.db.set_favorite(m.id, false);
+                                self.undo_remove = Some((m.id, false));
+                                self.manga = self.db.manga(m.id);
+                                self.refresh_lib();
+                                self.toast = "Removed from library — press Undo below to bring it back".into();
+                            }
+                            if ui.button("Remove + delete downloads").on_hover_text("Also deletes this series' folder under the downloads folder. Undo restores the library entry (files stay deleted)").clicked() {
+                                ui.close_menu();
+                                if let Some(dir) = self.manga_dl_dir(&m) {
+                                    let _ = std::fs::remove_dir_all(&dir);
+                                }
+                                self.db.set_favorite(m.id, false);
+                                self.undo_remove = Some((m.id, true));
+                                self.manga = self.db.manga(m.id);
+                                self.refresh_lib();
+                                self.toast = "Removed from library and downloads deleted — Undo restores the entry only".into();
+                            }
+                        });
                     }
                     if ui.button("⟳ Refresh").on_hover_text("Re-fetch details, cover and chapters").clicked() { self.fetch_manga(m.id, true); }
                     if let Some(i) = self.mchapters.iter().rposition(|c| !c.read) {
@@ -2996,6 +3179,41 @@ impl App {
             }
         }
         ui.add_space(12.0);
+        ui.label(RichText::new("Appearance & updates").strong());
+        let t0 = self.theme;
+        ui.horizontal(|ui| {
+            ui.label("Theme:");
+            ui.selectable_value(&mut self.theme, ThemePref::System, "System");
+            ui.selectable_value(&mut self.theme, ThemePref::Dark, "Dark");
+            ui.selectable_value(&mut self.theme, ThemePref::Light, "Light");
+        });
+        if t0 != self.theme {
+            let v = match self.theme { ThemePref::Dark => "dark", ThemePref::Light => "light", ThemePref::System => "system" };
+            self.db.set_setting("theme", v);
+            crate::apply_theme(&self.ctx, v);
+        }
+        let s0 = self.schedule_hours;
+        ui.horizontal(|ui| {
+            ui.label("Auto-update library every:");
+            for h in [0i64, 1, 6, 12, 24] {
+                let label = if h == 0 { "Off".to_string() } else { format!("{h}h") };
+                if ui.selectable_label(self.schedule_hours == h, label).clicked() { self.schedule_hours = h; }
+            }
+        });
+        if s0 != self.schedule_hours {
+            self.db.set_setting("schedule_hours", &self.schedule_hours.to_string());
+            if self.schedule_hours > 0 && self.last_auto_update == 0 {
+                self.last_auto_update = crate::db::now();
+                self.db.set_setting("last_auto_update", &self.last_auto_update.to_string());
+            }
+        }
+        ui.weak("Runs 'Update library' automatically while the app is open (new chapters + auto-downloads). The first run is one interval after enabling.");
+        let c0 = self.check_updates_on_start;
+        if ui.checkbox(&mut self.check_updates_on_start, "Check for app updates on startup (daily, GitHub)").changed() {
+            self.db.set_setting("check_updates_on_start", if self.check_updates_on_start { "1" } else { "0" });
+            let _ = c0;
+        }
+        ui.add_space(12.0);
         ui.label(RichText::new("Reader defaults").strong());
         ui.weak("Changing the reader mode inside a series is remembered for that series only.");
         let (m0, r0, d0) = (self.default_mode, self.default_rtl, self.default_dual);
@@ -3041,13 +3259,8 @@ impl eframe::App for App {
                 ui.add_space(8.0);
                 // Shown in the order/visibility chosen in Settings; Settings is always present.
                 let tabs = visible_tabs(&self.nav_order, &self.nav_hidden);
-                let hidden_count = self.db.hidden_library().len();
                 for t in tabs {
-                    let label = if t == Tab::Hidden && hidden_count > 0 {
-                        format!("🔒 Hidden ({hidden_count})")
-                    } else {
-                        t.label().to_string()
-                    };
+                    let label = t.label().to_string();
                     if ui.selectable_label(self.tab == t, RichText::new(label).size(15.0)).clicked() {
                         self.tab = t;
                         if t == Tab::Library || t == Tab::History { self.refresh_lib(); }
@@ -3061,7 +3274,25 @@ impl eframe::App for App {
             egui::TopBottomPanel::bottom("toast").show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(&self.toast);
-                    if ui.small_button("✕").clicked() { self.toast.clear(); }
+                    if let Some((id, deleted)) = self.undo_remove {
+                        if ui.button("↩ Undo").on_hover_text("Restore the library entry").clicked() {
+                            self.db.set_favorite(id, true);
+                            self.undo_remove = None;
+                            self.toast = if deleted {
+                                "Back in your library (deleted downloads stay deleted)".into()
+                            } else {
+                                "Restored to your library".into()
+                            };
+                            self.refresh_lib();
+                            if self.manga.as_ref().map(|m| m.id) == Some(id) {
+                                self.manga = self.db.manga(id);
+                            }
+                        }
+                    }
+                    if ui.small_button("✕").clicked() {
+                        self.toast.clear();
+                        self.undo_remove = None;
+                    }
                 });
             });
         }
@@ -3077,6 +3308,28 @@ impl eframe::App for App {
         if self.meta_search.is_some() {
             self.ui_meta_search(ctx);
         }
+        if self.global_search_open {
+            self.ui_global_search(ctx);
+        }
+        // Scheduled library updates + optional startup update-check (desktop
+        // equivalents of J2K's "schedule updating your library").
+        {
+            let now_s = crate::db::now();
+            if self.schedule_hours > 0 && self.updating == 0 && now_s - self.last_auto_update >= self.schedule_hours * 3600 {
+                self.last_auto_update = now_s;
+                self.db.set_setting("last_auto_update", &now_s.to_string());
+                self.update_library();
+            }
+            if self.check_updates_on_start && !self.update_checking && self.update_info.is_none() && now_s - self.last_update_check >= 86400 {
+                self.last_update_check = now_s;
+                self.db.set_setting("last_update_check", &now_s.to_string());
+                self.update_checking = true;
+                self.spawn(move || {
+                    let r = crate::updates::fetch_latest().map(|rel| if crate::updates::is_newer(&rel.tag, crate::updates::current_version()) { Some(rel) } else { None });
+                    Msg::UpdateChecked(r)
+                });
+            }
+        }
         egui::CentralPanel::default().show(ctx, |ui| match self.screen {
             Screen::Main => match self.tab {
                 Tab::Library => self.ui_library(ui),
@@ -3084,6 +3337,8 @@ impl eframe::App for App {
                 Tab::Browse => self.ui_browse(ui),
                 Tab::Downloads => self.ui_downloads(ui),
                 Tab::Hidden => self.ui_hidden(ui),
+                Tab::Recents => self.ui_recents(ui),
+                Tab::Stats => self.ui_stats(ui),
                 Tab::Settings => self.ui_settings(ui),
             },
             Screen::Manga => self.ui_manga(ui),
@@ -3374,11 +3629,11 @@ mod tests {
             Some("browse, library ,browse,,bogus,settings"),
             Some("settings,downloads,history,bogus, downloads"),
         );
-        assert_eq!(order, vec![Tab::Browse, Tab::Library, Tab::Settings, Tab::History, Tab::Downloads, Tab::Hidden]);
+        assert_eq!(order, vec![Tab::Browse, Tab::Library, Tab::Settings, Tab::Recents, Tab::History, Tab::Downloads, Tab::Stats, Tab::Hidden]);
         assert_eq!(hidden, HashSet::from([Tab::Downloads, Tab::History]));
         assert!(!hidden.contains(&Tab::Settings));
         assert!(!hidden.contains(&Tab::Hidden)); // Hidden can never be sidebar-hidden either
-        assert_eq!(visible_tabs(&order, &hidden), vec![Tab::Browse, Tab::Library, Tab::Settings, Tab::Hidden]);
+        assert_eq!(visible_tabs(&order, &hidden), vec![Tab::Browse, Tab::Library, Tab::Settings, Tab::Recents, Tab::Stats, Tab::Hidden]);
         // encoding round-trips
         assert_eq!(parse_nav_order(Some(&encode_nav_order(&order)), Some(&encode_nav_hidden(&hidden))), (order.clone(), hidden.clone()));
     }
@@ -3391,7 +3646,7 @@ mod tests {
         assert_eq!(first_visible_tab(&Tab::ALL, &hidden), Tab::Hidden);
         // first tab hidden at startup -> start on the next visible one
         let hidden2: HashSet<Tab> = HashSet::from([Tab::Library]);
-        assert_eq!(first_visible_tab(&Tab::ALL, &hidden2), Tab::History);
+        assert_eq!(first_visible_tab(&Tab::ALL, &hidden2), Tab::Recents);
     }
 
     #[test]
