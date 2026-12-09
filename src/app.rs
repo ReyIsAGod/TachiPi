@@ -37,6 +37,7 @@ enum Msg {
     TrackerSearch(String, String, Result<Vec<crate::trackers::Hit>>), // service, query, hits
     TrackerWhoami(String, Result<String>),                            // service, username
     TrackerPushed(String, Result<crate::trackers::Progress>),         // service, remote progress after push
+    BackupDone(String, Result<String>),                               // "export"|"restore", summary
     Stores(Result<Vec<StoreInfo>>),
     StoreDone(Result<()>),
 }
@@ -709,6 +710,28 @@ impl App {
                     }
                     Err(e) => self.toast = format!("Tracker update failed: {e}"),
                 },
+                Msg::BackupDone(kind, r) => {
+                    match r {
+                        Ok(msg) => {
+                            self.toast = msg;
+                            if kind == "restore" {
+                                // settings (server, downloads folder, nav, tokens…) may
+                                // have changed underneath us: reload the visible state
+                                self.refresh_lib();
+                                if let Some(s) = self.db.setting("server") { self.server = s; }
+                                if let Some(d) = self.db.setting("dl_dir") { self.dl_dir = d; }
+                                if let Some(t) = self.db.tracker_token(crate::trackers::ANILIST) { self.tracker_tokens.insert(crate::trackers::ANILIST.into(), t); }
+                                if let Some(t) = self.db.tracker_token(crate::trackers::MAL) { self.tracker_tokens.insert(crate::trackers::MAL.into(), t); }
+                                let (o, h) = parse_nav_order(self.db.setting("nav_order").as_deref(), self.db.setting("nav_hidden").as_deref());
+                                self.nav_order = o;
+                                self.nav_hidden = h;
+                                self.load_sources();
+                                self.scan_downloaded();
+                            }
+                        }
+                        Err(e) => self.toast = format!("Backup {kind} failed: {e}"),
+                    }
+                }
                 Msg::Stores(r) => {
                     if let Ok(v) = r { self.stores = v; }
                 }
@@ -2421,6 +2444,21 @@ impl App {
                 self.db.set_tracker_token(svc, &tok);
             }
         }
+        ui.add_space(12.0);
+        ui.label(RichText::new("Backup").strong());
+        ui.label("Export your whole library (series, chapters, read progress, categories, settings, tracker links and covers) to one .zip file, or restore one. Downloaded chapter files are not included — sync the downloads folder separately. Restoring never downgrades read progress, and existing series are matched rather than duplicated. Backup files contain tracker tokens: keep them private.");
+        ui.horizontal(|ui| {
+            if ui.button("Export backup…").clicked() {
+                if let Some(p) = rfd::FileDialog::new().set_file_name("tachipi-backup.zip").add_filter("TachiPi backup", &["zip"]).save_file() {
+                    self.spawn(move || Msg::BackupDone("export".into(), crate::backup::export_backup(&p).map(|_| format!("Backup written to {}", p.display()))));
+                }
+            }
+            if ui.button("Restore backup…").clicked() {
+                if let Some(p) = rfd::FileDialog::new().add_filter("TachiPi backup", &["zip"]).pick_file() {
+                    self.spawn(move || Msg::BackupDone("restore".into(), crate::backup::restore_backup(&p)));
+                }
+            }
+        });
         ui.add_space(12.0);
         ui.label(RichText::new("Cover cache").strong());
         ui.label(format!("Covers are saved on this computer so they still show without internet. Size: {:.1} MB", covers::size() as f64 / 1_048_576.0));
