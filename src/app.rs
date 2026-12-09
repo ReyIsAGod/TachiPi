@@ -1588,13 +1588,16 @@ impl App {
 
     // ---------- widgets ----------
     /// Cover grid; returns clicked index. Items are (cover, title, unread count,
-    /// in-library) — the last flags the top-right "✓ In library" badge.
-    fn grid(&mut self, ui: &mut egui::Ui, items: &[(Option<String>, String, i64, bool)]) -> Option<usize> {
+    /// in-library, optional subtitle) — the fourth field flags the top-right
+    /// "✓ In library" badge, and the optional fifth is rendered directly under
+    /// the title (used by Recents for chapter/date).
+    fn grid(&mut self, ui: &mut egui::Ui, items: &[(Option<String>, String, i64, bool, Option<String>)]) -> Option<usize> {
         let mut clicked = None;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(12.0, 14.0);
-            for (i, (cover, title, badge, in_library)) in items.iter().enumerate() {
-                let (rect, resp) = ui.allocate_exact_size(vec2(CARD_W, CARD_H + 34.0), Sense::click());
+            for (i, (cover, title, badge, in_library, subtitle)) in items.iter().enumerate() {
+                let text_h = if subtitle.is_some() { 52.0 } else { 34.0 };
+                let (rect, resp) = ui.allocate_exact_size(vec2(CARD_W, CARD_H + text_h), Sense::click());
                 let cover_rect = Rect::from_min_size(rect.min, vec2(CARD_W, CARD_H));
                 let p = ui.painter();
                 p.rect_filled(cover_rect, 6.0, Color32::from_gray(40));
@@ -1612,6 +1615,11 @@ impl App {
                     job.wrap.max_rows = 2;
                     let g = ui.fonts(|f| f.layout_job(job));
                     ui.painter().galley(rect.min + vec2(2.0, CARD_H + 4.0), g, Color32::WHITE);
+                    if let Some(sub) = subtitle {
+                        let sjob = egui::text::LayoutJob::simple(sub.clone(), egui::FontId::proportional(11.0), ui.visuals().weak_text_color(), CARD_W);
+                        let sg = ui.fonts(|f| f.layout_job(sjob));
+                        ui.painter().galley(rect.min + vec2(2.0, CARD_H + 34.0), sg, Color32::WHITE);
+                    }
                     if *badge > 0 {
                         let br = Rect::from_min_size(rect.min + vec2(6.0, 6.0), vec2(8.0 + 8.0 * (badge.to_string().len() as f32), 18.0));
                         ui.painter().rect_filled(br, 4.0, Color32::from_rgb(40, 120, 220));
@@ -1722,7 +1730,7 @@ impl App {
             ui.vertical_centered(|ui| ui.label("No series on this shelf (yet)."));
             return;
         }
-        let cells: Vec<_> = items.iter().map(|m| (m.cover.clone(), m.title.clone(), m.unread, false)).collect();
+        let cells: Vec<_> = items.iter().map(|m| (m.cover.clone(), m.title.clone(), m.unread, false, None)).collect();
         let mut hit = None;
         egui::ScrollArea::vertical().show(ui, |ui| hit = self.grid(ui, &cells));
         if let Some(i) = hit {
@@ -2111,7 +2119,7 @@ impl App {
             return;
         }
         ui.label(format!("{} hidden series", self.hidden_items.len()));
-        let cells: Vec<_> = self.hidden_items.iter().map(|m| (m.cover.clone(), m.title.clone(), m.unread, false)).collect();
+        let cells: Vec<_> = self.hidden_items.iter().map(|m| (m.cover.clone(), m.title.clone(), m.unread, false, None)).collect();
         let mut hit = None;
         egui::ScrollArea::vertical().show(ui, |ui| hit = self.grid(ui, &cells));
         if let Some(i) = hit {
@@ -2133,25 +2141,25 @@ impl App {
                 if items.is_empty() { continue; }
                 ui.label(RichText::new(label).strong());
                 ui.add_space(6.0);
-                // Cover-card grid, matching the Library/Browse grid. The existing
-                // grid cell is (cover, title, unread badge, in-library badge); here
-                // the unread slot stays 0 and the recency detail goes in the tooltip.
-                let cells: Vec<_> = items.iter().map(|r| (r.cover.clone(), r.title.clone(), 0, false)).collect();
+                // Cover-card grid, matching the Library/Browse grid. Each card's
+                // subtitle (directly under its title) carries that item's chapter
+                // label and date, e.g. "Chapter 12 · 2024-02-29".
+                let cells: Vec<_> = items
+                    .iter()
+                    .map(|r| {
+                        (
+                            r.cover.clone(),
+                            r.title.clone(),
+                            0,
+                            false,
+                            Some(format!("{} · {}", r.label, fmt_date(r.when))),
+                        )
+                    })
+                    .collect();
                 let mut hit = None;
                 hit = self.grid(ui, &cells);
-                // Per-card detail line under each card title is not supported by the
-                // shared grid, so expose it on hover via the card's title tooltip:
-                // (kept simple and consistent with Library/Browse hover behaviour.)
                 if let Some(i) = hit {
                     open = Some(items[i].manga_id);
-                }
-                ui.add_space(10.0);
-                // Compact detail list (date + chapter) for accessibility/keyboard users:
-                // shown only as a one-line caption row per section when present.
-                for r in &items {
-                    ui.horizontal(|ui| {
-                        ui.weak(format!("{} · {}", fmt_date(r.when), r.label));
-                    });
                 }
                 ui.add_space(14.0);
             }
@@ -2469,7 +2477,7 @@ impl App {
         let cells: Vec<_> = self
             .results
             .iter()
-            .map(|m| (m.cover.clone(), m.title.clone(), 0, lib_keys.contains(&canonical_key(&info.id, &m.title))))
+            .map(|m| (m.cover.clone(), m.title.clone(), 0, lib_keys.contains(&canonical_key(&info.id, &m.title)), None))
             .collect();
         let mut hit = None;
         let mut more = false;
