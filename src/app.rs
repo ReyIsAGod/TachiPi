@@ -2017,6 +2017,34 @@ impl App {
                     }
                 });
                 egui::ScrollArea::vertical().id_source("desc").max_height(130.0).show(ui, |ui| ui.label(&m.description));
+                // Per-series reader settings: visible here (not only inside the reader)
+                // and resettable without opening a chapter first.
+                let custom = self.db.manga_reader(m.id);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Reader:").strong());
+                    match &custom {
+                        Some((md, rtl, dual)) => {
+                            ui.weak(format!(
+                                "{} · {}{} (custom)",
+                                if md == "webtoon" { "Webtoon" } else { "Paged" },
+                                if *rtl && md != "webtoon" { "right-to-left · " } else { "" },
+                                if *dual && md != "webtoon" { "two pages" } else { "" }
+                            ));
+                            if ui.small_button("Reset").on_hover_text("Back to the defaults from Settings").clicked() {
+                                self.db.clear_manga_reader(m.id);
+                                self.toast = "Reader settings reset to defaults for this series".into();
+                            }
+                        }
+                        None => {
+                            ui.weak(format!(
+                                "{} (defaults{})",
+                                if self.default_mode == ReadMode::Webtoon { "Webtoon" } else { "Paged" },
+                                if self.default_mode == ReadMode::Webtoon { "" } else if self.default_rtl || self.default_dual { " · " } else { "" }
+                            ));
+                            ui.weak("change inside the reader to remember them for this series only");
+                        }
+                    }
+                });
                 ui.horizontal(|ui| {
                     if ui.small_button("Migrate…").on_hover_text("Move this series to another source, carrying your progress over").clicked() {
                         self.migrate_from = m.id;
