@@ -1871,12 +1871,52 @@ impl App {
                 if list.is_empty() && !self.exts_loading && self.server_ready() {
                     ui.weak("No extensions listed yet — press ⟳ above.");
                 }
+                if self.server_ready() {
+                    self.ui_extension_repos(ui);
+                }
                 if let Some((pkg, a)) = act {
                     self.ext_busy.push(pkg.clone());
                     let base = self.base();
                     self.spawn(move || Msg::ExtDone(pkg.clone(), suwayomi::extension_action(&base, &pkg, a)));
                 }
             }
+        }
+    }
+
+    /// Extension repository (store) management, shared by Browse → Extensions and
+    /// Settings: list, add by URL, remove, and refresh the extension list.
+    fn ui_extension_repos(&mut self, ui: &mut egui::Ui) {
+        ui.separator();
+        ui.label(RichText::new("Extension repositories").strong());
+        ui.label("Repositories are where extensions come from. Removing one also removes its extensions from the list.");
+        let mut remove: Option<String> = None;
+        for st in &self.stores {
+            ui.horizontal(|ui| {
+                ui.label(&st.name);
+                ui.weak(&st.url);
+                if ui.small_button("Remove").clicked() { remove = Some(st.url.clone()); }
+            });
+        }
+        if self.stores.is_empty() {
+            ui.weak("No repositories yet — add one below.");
+        }
+        let mut add = false;
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.store_input).hint_text("Repository index URL (index.min.json)").desired_width(420.0));
+            if ui.button("Add").clicked() && !self.store_input.trim().is_empty() { add = true; }
+            if ui.button("Refresh extension list").on_hover_text("Re-read every repository").clicked() {
+                self.load_exts();
+                self.load_stores();
+            }
+        });
+        if add {
+            let (base, url) = (self.base(), self.store_input.trim().to_string());
+            self.store_input.clear();
+            self.spawn(move || Msg::StoreDone(suwayomi::add_store(&base, &url)));
+        }
+        if let Some(url) = remove {
+            let base = self.base();
+            self.spawn(move || Msg::StoreDone(suwayomi::remove_store(&base, &url)));
         }
     }
 
@@ -2476,29 +2516,7 @@ impl App {
         }
         if self.server_ready() {
             ui.add_space(6.0);
-            ui.label(RichText::new("Extension repositories").strong());
-            let mut remove: Option<String> = None;
-            for st in &self.stores {
-                ui.horizontal(|ui| {
-                    ui.label(&st.name);
-                    ui.weak(&st.url);
-                    if ui.small_button("Remove").clicked() { remove = Some(st.url.clone()); }
-                });
-            }
-            let mut add = false;
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.store_input).hint_text("Repository index URL (index.min.json)").desired_width(420.0));
-                if ui.button("Add").clicked() && !self.store_input.trim().is_empty() { add = true; }
-            });
-            if add {
-                let (base, url) = (self.base(), self.store_input.trim().to_string());
-                self.store_input.clear();
-                self.spawn(move || Msg::StoreDone(suwayomi::add_store(&base, &url)));
-            }
-            if let Some(url) = remove {
-                let base = self.base();
-                self.spawn(move || Msg::StoreDone(suwayomi::remove_store(&base, &url)));
-            }
+            self.ui_extension_repos(ui);
         }
         ui.add_space(12.0);
         ui.label(RichText::new("Downloads").strong());
