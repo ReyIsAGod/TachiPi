@@ -6,10 +6,11 @@ A native desktop (Windows / macOS / Linux) manga reader written in Rust, modelle
 ## Features
 - **Library** – cover grid, unread badges, search, sort (title / unread / last read / date added), unread-only filter, "Update library".
 - **History** – recently read series.
-- **Manga page** – details, add/remove from library, chapter list, read/unread marks, Resume button.
-- **Reader** – paged with two pages side by side (LTR/RTL; one page per turn; wide double-page spreads are shown alone; click zones + arrow keys/space) and webtoon (continuous scroll) modes, prefetching, per-page progress saved, auto-advance to next/previous chapter.
+- **Manga page** – details, add/remove from library, chapter list, read/unread marks, chapter **bookmarks** (🔖 toggle per chapter, plus a "Bookmarked only" filter), Resume button.
+- **Reader** – paged with two pages side by side (LTR/RTL; one page per turn; wide double-page spreads are shown alone; click zones + arrow keys/space) and webtoon (continuous scroll) modes, prefetching, per-page progress saved, auto-advance to next/previous chapter. Press **B** (or the toolbar button) to bookmark the current chapter.
 - **Downloads** – per-chapter, bulk (next 1/5/10 unread, all unread, all) and queue screen with progress, pause/resume, cancel, retry. Downloaded chapters read offline.
 - **Browse** – Sources (Popular / Latest / Search, paginated) and Extensions (install / update / uninstall).
+- **Sidebar** – Settings → **Sidebar** reorders the sidebar entries (↑/↓) and shows/hides each one (Settings always stays, so hidden entries can be re-enabled); the choice is remembered across restarts.
 
 ## Per-series reader settings
 Mode (paged/webtoon), right-to-left and two-page are remembered per series as soon as you change them in the reader; a **Reset** button returns the series to the defaults set in Settings.

@@ -40,8 +40,94 @@ enum Img {
     Failed,
 }
 
-#[derive(PartialEq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
 enum Tab { Library, History, Browse, Downloads, Settings }
+
+impl Tab {
+    const ALL: [Tab; 5] = [Tab::Library, Tab::History, Tab::Browse, Tab::Downloads, Tab::Settings];
+
+    /// Stable key used in the persisted `nav_order`/`nav_hidden` settings.
+    fn key(self) -> &'static str {
+        match self {
+            Tab::Library => "library",
+            Tab::History => "history",
+            Tab::Browse => "browse",
+            Tab::Downloads => "downloads",
+            Tab::Settings => "settings",
+        }
+    }
+
+    fn from_key(s: &str) -> Option<Tab> {
+        Tab::ALL.iter().copied().find(|t| t.key() == s)
+    }
+
+    /// Sidebar label, icon included.
+    fn label(self) -> &'static str {
+        match self {
+            Tab::Library => "📚 Library",
+            Tab::History => "🕘 History",
+            Tab::Browse => "🧭 Browse",
+            Tab::Downloads => "⬇ Downloads",
+            Tab::Settings => "⚙ Settings",
+        }
+    }
+
+    /// Settings can never be hidden: it is the only way back to re-enable the others.
+    fn hideable(self) -> bool {
+        self != Tab::Settings
+    }
+}
+
+/// Parses the persisted sidebar settings into a full order (every tab exactly once)
+/// and the set of hidden tabs. Unknown, duplicate or missing entries are tolerated
+/// (missing tabs are appended in the default order); Settings is never hidden.
+fn parse_nav_order(order: Option<&str>, hidden: Option<&str>) -> (Vec<Tab>, HashSet<Tab>) {
+    let mut ord: Vec<Tab> = vec![];
+    if let Some(s) = order {
+        for part in s.split(',') {
+            if let Some(t) = Tab::from_key(part.trim()) {
+                if !ord.contains(&t) {
+                    ord.push(t);
+                }
+            }
+        }
+    }
+    for t in Tab::ALL {
+        if !ord.contains(&t) {
+            ord.push(t);
+        }
+    }
+    let mut hid: HashSet<Tab> = HashSet::new();
+    if let Some(s) = hidden {
+        for part in s.split(',') {
+            if let Some(t) = Tab::from_key(part.trim()) {
+                if t.hideable() {
+                    hid.insert(t);
+                }
+            }
+        }
+    }
+    (ord, hid)
+}
+
+fn encode_nav_order(order: &[Tab]) -> String {
+    order.iter().map(|t| t.key()).collect::<Vec<_>>().join(",")
+}
+
+fn encode_nav_hidden(hidden: &HashSet<Tab>) -> String {
+    // default order, so the stored value is stable regardless of HashSet iteration order
+    Tab::ALL.iter().filter(|t| hidden.contains(t)).map(|t| t.key()).collect::<Vec<_>>().join(",")
+}
+
+/// Tabs shown in the sidebar, in sidebar order.
+fn visible_tabs(order: &[Tab], hidden: &HashSet<Tab>) -> Vec<Tab> {
+    order.iter().copied().filter(|t| !hidden.contains(t)).collect()
+}
+
+/// First visible tab (Settings is always visible, so this always finds one).
+fn first_visible_tab(order: &[Tab], hidden: &HashSet<Tab>) -> Tab {
+    visible_tabs(order, hidden).into_iter().next().unwrap_or(Tab::Settings)
+}
 #[derive(PartialEq, Clone, Copy)]
 enum BrowseTab { Sources, Extensions }
 #[derive(PartialEq, Clone, Copy)]
@@ -122,6 +208,7 @@ pub struct App {
     // manga screen
     manga: Option<Manga>,
     mchapters: Vec<Chapter>,
+    ch_bookmarked_only: bool,
     manga_loading: bool,
     back_to: Screen,
     // reader
@@ -146,6 +233,9 @@ pub struct App {
     stores: Vec<StoreInfo>,
     store_input: String,
     src_lang: String,
+    // sidebar (nav_order: sidebar order; nav_hidden: tabs hidden from the sidebar)
+    nav_order: Vec<Tab>,
+    nav_hidden: HashSet<Tab>,
     // downloads
     dl_dir: String,
     dl_cbz: bool,
@@ -190,6 +280,7 @@ impl App {
         let manage_server = db.setting("manage_server").as_deref() != Some("0");
         let src_lang = db.setting("src_lang").unwrap_or_else(|| "en".into());
         let dl_cbz = db.setting("dl_cbz").as_deref() == Some("1");
+        let (nav_order, nav_hidden) = parse_nav_order(db.setting("nav_order").as_deref(), db.setting("nav_hidden").as_deref());
         let mut app = Self {
             lib: db.library(), history: db.history(), db, tx, rx, ctx: cc.egui_ctx.clone(),
             tab: Tab::Library, screen: Screen::Main, toast: String::new(),
@@ -198,14 +289,17 @@ impl App {
             exts: vec![], exts_loading: false, ext_filter: String::new(), ext_busy: vec![],
             cur_source: None, mode: Mode::Popular, query: String::new(), page: 1, results: vec![],
             has_next: false, list_loading: false, list_req: 0, list_err: None,
-            manga: None, mchapters: vec![], manga_loading: false, back_to: Screen::Main,
+            manga: None, mchapters: vec![], ch_bookmarked_only: false, manga_loading: false, back_to: Screen::Main,
             reader: None, images: HashMap::new(), inflight: 0, queue: VecDeque::new(),
             server, default_mode, default_rtl, default_dual,
             meta_pending: 0, meta_total: 0, meta_failed: 0,
             srv: ServerManager::new(cc.egui_ctx.clone()), manage_server, last_srv: SrvStatus::NotInstalled,
             stores: vec![], store_input: String::new(), src_lang,
+            nav_order, nav_hidden,
             dl_dir, dl_cbz, dl_queue: vec![], dl_running: false, dl_paused: false, dl_next_id: 0, downloaded: HashSet::new(),
         };
+        // Start on the first visible tab (usually Library, unless the user hid it).
+        app.tab = first_visible_tab(&app.nav_order, &app.nav_hidden);
         if app.manage_server && app.srv.installed() {
             app.srv.start();
         }
@@ -284,6 +378,17 @@ impl App {
     fn refresh_lib(&mut self) {
         self.lib = self.db.library();
         self.history = self.db.history();
+    }
+
+    /// Persists the sidebar order/visibility and, if the tab being shown was just
+    /// hidden, falls back to the first visible tab (so the user is never stranded
+    /// on a page that no longer has a sidebar entry).
+    fn save_nav_settings(&mut self) {
+        self.db.set_setting("nav_order", &encode_nav_order(&self.nav_order));
+        self.db.set_setting("nav_hidden", &encode_nav_hidden(&self.nav_hidden));
+        if self.nav_hidden.contains(&self.tab) {
+            self.tab = first_visible_tab(&self.nav_order, &self.nav_hidden);
+        }
     }
 
     fn request_image(&mut self, url: &str, cover: bool) {
@@ -1180,23 +1285,39 @@ impl App {
             });
         });
         ui.separator();
-        ui.label(RichText::new(format!("{} chapters", self.mchapters.len())).strong());
-        let chs = self.mchapters.clone();
+        let bookmarked_count = self.mchapters.iter().filter(|c| c.bookmark).count();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("{} chapters", self.mchapters.len())).strong());
+            ui.checkbox(&mut self.ch_bookmarked_only, format!("🔖 Bookmarked only ({bookmarked_count})"));
+        });
+        let chs = displayed_chapters(&self.mchapters, self.ch_bookmarked_only);
         let mut toggle = None;
         let mut prev: Option<(usize, bool)> = None;
         let mut dl: Option<Chapter> = None;
         let mut del: Option<Chapter> = None;
+        let mut bkm: Option<(i64, bool)> = None;
         egui::ScrollArea::vertical().id_source("chapters").show(ui, |ui| {
-            for (i, c) in chs.iter().enumerate() {
+            if chs.is_empty() {
+                ui.weak(if self.ch_bookmarked_only { "No bookmarked chapters yet — click 🔖 next to one." } else { "No chapters." });
+            }
+            for (i, c) in &chs {
                 ui.horizontal(|ui| {
+                    let i = *i;
+                    if ui.small_button(if c.bookmark { "🔖" } else { "🏷" })
+                        .on_hover_text(if c.bookmark { "Bookmarked — click to remove" } else { "Bookmark this chapter" })
+                        .clicked() {
+                        bkm = Some((c.id, !c.bookmark));
+                    }
                     let mut txt = RichText::new(&c.name);
                     if c.read { txt = txt.weak(); }
                     if ui.link(txt).clicked() { read_idx = Some(i); }
                     if !c.scanlator.is_empty() { ui.weak(format!("· {}", c.scanlator)); }
                     if c.last_page > 0 && !c.read { ui.weak(format!("· page {}", c.last_page + 1)); }
+                    if c.bookmark { ui.colored_label(Color32::from_rgb(240, 180, 60), "🔖"); }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.menu_button("More", |ui| {
                             if ui.button(if c.read { "Mark as unread" } else { "Mark as read" }).clicked() { toggle = Some((c.id, !c.read)); ui.close_menu(); }
+                            if ui.button(if c.bookmark { "Remove bookmark" } else { "Bookmark" }).clicked() { bkm = Some((c.id, !c.bookmark)); ui.close_menu(); }
                             if ui.button("Mark previous as read").on_hover_text("Marks every older chapter as read").clicked() { prev = Some((i, true)); ui.close_menu(); }
                             if ui.button("Mark previous as unread").on_hover_text("Marks every older chapter as unread").clicked() { prev = Some((i, false)); ui.close_menu(); }
                         });
@@ -1231,6 +1352,10 @@ impl App {
         }
         if let Some(c) = dl { self.queue_download(vec![c]); }
         if let Some(c) = del { self.delete_download(&c); }
+        if let Some((id, bm)) = bkm {
+            self.db.set_bookmark(id, bm);
+            self.mchapters = self.db.chapters(m.id);
+        }
         if let Some(i) = read_idx { self.open_reader(i); }
     }
 
@@ -1284,10 +1409,13 @@ impl App {
         let mut back = false;
         let mut prev_ch = false;
         let mut next_ch = false;
+        let mut toggle_bookmark = false;
         let title = self.manga.as_ref().map(|m| m.title.clone()).unwrap_or_default();
         let manga_id = self.manga.as_ref().map(|m| m.id);
         let (def_mode, def_rtl, def_dual) = (self.default_mode, self.default_rtl, self.default_dual);
         let ch_name = rd.chapters.get(rd.idx).map(|c| c.name.clone()).unwrap_or_default();
+        let ch_id = rd.chapters.get(rd.idx).map(|c| c.id);
+        let ch_bookmarked = rd.chapters.get(rd.idx).map(|c| c.bookmark).unwrap_or(false);
         let shown = compute_spread(&self.images, &rd.pages, rd.page, rd.dual && rd.mode == ReadMode::Paged);
         let before = (rd.mode, rd.rtl, rd.dual);
         let mut reset = false;
@@ -1303,6 +1431,11 @@ impl App {
                 });
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(if ch_bookmarked { "🔖 Bookmarked" } else { "🏷 Bookmark" })
+                    .on_hover_text("Bookmark this chapter (B)")
+                    .clicked() {
+                    toggle_bookmark = true;
+                }
                 if rd.custom && ui.small_button("Reset").on_hover_text("Go back to the default reader settings for this series").clicked() {
                     reset = true;
                 }
@@ -1436,7 +1569,16 @@ impl App {
             }
         }
 
-        // apply
+        // apply: bookmark toggle (toolbar button or B key), then page/chapter state below
+        if toggle_bookmark || ctx.input(|i| i.key_pressed(Key::B)) {
+            if let Some(id) = ch_id {
+                let now = !ch_bookmarked;
+                self.db.set_bookmark(id, now);
+                if let Some(ch) = self.reader.as_mut().and_then(|r| r.chapters.get_mut(r.idx)) { ch.bookmark = now; }
+                if let Some(ch) = self.mchapters.iter_mut().find(|c| c.id == id) { ch.bookmark = now; }
+                self.toast = if now { "Chapter bookmarked 🔖".into() } else { "Bookmark removed".into() };
+            }
+        }
         let rd = self.reader.as_mut().unwrap();
         let changed = new_page != rd.page || lv != rd.last_visible;
         if new_page != rd.page { ctx.request_repaint(); }
@@ -1457,6 +1599,59 @@ impl App {
     fn ui_settings(&mut self, ui: &mut egui::Ui) {
         ui.heading("Settings");
         ui.separator();
+        ui.label(RichText::new("Sidebar").strong());
+        ui.label("Choose which entries the sidebar shows and in which order. Settings always stays (so this page can always be reached again).");
+        // Deferred until after the loop: applying change #1 while iterating would
+        // invalidate the indices still to come, and the sidebar would jump mid-frame.
+        let mut move_by: Option<(usize, isize)> = None;
+        let mut toggle: Option<(Tab, bool)> = None; // tab, new "shown" value from its checkbox
+        let mut reset_nav = false;
+        let order = self.nav_order.clone();
+        for (i, t) in order.iter().copied().enumerate() {
+            ui.horizontal(|ui| {
+                if ui.add_enabled(i > 0, egui::Button::new("↑")).on_hover_text("Move up").clicked() {
+                    move_by = Some((i, -1));
+                }
+                if ui.add_enabled(i + 1 < order.len(), egui::Button::new("↓")).on_hover_text("Move down").clicked() {
+                    move_by = Some((i, 1));
+                }
+                if t.hideable() {
+                    let mut shown = !self.nav_hidden.contains(&t);
+                    if ui.checkbox(&mut shown, t.label()).changed() {
+                        toggle = Some((t, shown));
+                    }
+                } else {
+                    let mut always_shown = true;
+                    ui.add_enabled(false, egui::Checkbox::new(&mut always_shown, t.label()))
+                        .on_hover_text("Settings cannot be hidden");
+                }
+            });
+        }
+        if ui.small_button("Reset sidebar").on_hover_text("Show every entry in the default order").clicked() {
+            reset_nav = true;
+        }
+        if let Some((i, delta)) = move_by {
+            let j = (i as isize + delta).clamp(0, order.len() as isize - 1) as usize;
+            if i != j {
+                self.nav_order.swap(i, j);
+                self.save_nav_settings();
+            }
+        }
+        if let Some((t, shown)) = toggle {
+            if shown {
+                self.nav_hidden.remove(&t);
+            } else {
+                self.nav_hidden.insert(t);
+            }
+        }
+        if toggle.is_some() || reset_nav {
+            if reset_nav {
+                self.nav_order = Tab::ALL.to_vec();
+                self.nav_hidden.clear();
+            }
+            self.save_nav_settings();
+        }
+        ui.add_space(12.0);
         ui.label(RichText::new("Extension server").strong());
         ui.label("Tachiyomi extensions are Android apps. This app runs them through Suwayomi-Server, which it can download and run for you in the background (hidden, reachable only from this computer).");
         let mut manage = self.manage_server;
@@ -1616,8 +1811,10 @@ impl eframe::App for App {
         if self.screen == Screen::Main {
             egui::SidePanel::left("nav").exact_width(120.0).show(ctx, |ui| {
                 ui.add_space(8.0);
-                for (t, label) in [(Tab::Library, "📚 Library"), (Tab::History, "🕘 History"), (Tab::Browse, "🧭 Browse"), (Tab::Downloads, "⬇ Downloads"), (Tab::Settings, "⚙ Settings")] {
-                    if ui.selectable_label(self.tab == t, RichText::new(label).size(15.0)).clicked() {
+                // Shown in the order/visibility chosen in Settings; Settings is always present.
+                let tabs = visible_tabs(&self.nav_order, &self.nav_hidden);
+                for t in tabs {
+                    if ui.selectable_label(self.tab == t, RichText::new(t.label()).size(15.0)).clicked() {
                         self.tab = t;
                         if t == Tab::Library || t == Tab::History { self.refresh_lib(); }
                     }
@@ -1669,6 +1866,17 @@ fn refresh_meta(src: &dyn Source, key: &str, current_cover: Option<String>) -> R
 /// Ids of the chapters read before chapter `idx`. The list is newest-first, so "previous" = older = later in the list.
 fn previous_ids(chapters: &[Chapter], idx: usize) -> Vec<i64> {
     chapters.iter().skip(idx + 1).map(|c| c.id).collect()
+}
+
+/// (index into `chapters`, chapter) pairs to display, optionally bookmarked only.
+/// Indices are preserved so links/buttons still act on the right chapter.
+fn displayed_chapters(chapters: &[Chapter], bookmarked_only: bool) -> Vec<(usize, Chapter)> {
+    chapters
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !bookmarked_only || c.bookmark)
+        .map(|(i, c)| (i, c.clone()))
+        .collect()
 }
 
 /// Which pages are shown together. `cur` is the first page in reading order; a second page is
@@ -1766,7 +1974,7 @@ mod tests {
 
     #[test]
     fn previous_means_older_chapters() {
-        let mk = |id| Chapter { id, key: id.to_string(), name: format!("c{id}"), scanlator: String::new(), date: 0, read: false, last_page: 0 };
+        let mk = |id| Chapter { id, key: id.to_string(), name: format!("c{id}"), scanlator: String::new(), date: 0, read: false, last_page: 0, bookmark: false };
         let list = vec![mk(4), mk(3), mk(2), mk(1)]; // newest first
         assert_eq!(previous_ids(&list, 1), vec![2, 1]); // before chapter 3: chapters 2 and 1
         assert!(previous_ids(&list, 3).is_empty());
@@ -1795,6 +2003,49 @@ mod tests {
         assert_eq!(spread(6, 1, true, wide), (1, None)); // page 2 is wide -> page 1 alone
         assert_eq!(spread(6, 2, true, wide), (2, None)); // the spread itself is alone
         assert_eq!(spread(6, 3, true, wide), (3, Some(4)));
+    }
+
+    #[test]
+    fn nav_defaults_when_unset() {
+        let (order, hidden) = parse_nav_order(None, None);
+        assert_eq!(order, Tab::ALL.to_vec());
+        assert!(hidden.is_empty());
+        assert_eq!(visible_tabs(&order, &hidden), Tab::ALL.to_vec());
+        assert_eq!(first_visible_tab(&order, &hidden), Tab::Library);
+    }
+
+    #[test]
+    fn nav_parsing_tolerates_junk_and_never_hides_settings() {
+        // unknown keys, duplicates, blanks and a missing tab (downloads -> appended)
+        let (order, hidden) = parse_nav_order(
+            Some("browse, library ,browse,,bogus,settings"),
+            Some("settings,downloads,history,bogus, downloads"),
+        );
+        assert_eq!(order, vec![Tab::Browse, Tab::Library, Tab::Settings, Tab::History, Tab::Downloads]);
+        assert_eq!(hidden, HashSet::from([Tab::Downloads, Tab::History]));
+        assert!(!hidden.contains(&Tab::Settings));
+        assert_eq!(visible_tabs(&order, &hidden), vec![Tab::Browse, Tab::Library, Tab::Settings]);
+        // encoding round-trips
+        assert_eq!(parse_nav_order(Some(&encode_nav_order(&order)), Some(&encode_nav_hidden(&hidden))), (order.clone(), hidden.clone()));
+    }
+
+    #[test]
+    fn nav_fallback_is_a_visible_tab() {
+        // everything except Settings hidden: sidebar shows only Settings
+        let hidden: HashSet<Tab> = Tab::ALL.iter().copied().filter(|t| t.hideable()).collect();
+        assert_eq!(visible_tabs(&Tab::ALL, &hidden), vec![Tab::Settings]);
+        assert_eq!(first_visible_tab(&Tab::ALL, &hidden), Tab::Settings);
+        // first tab hidden at startup -> start on the next visible one
+        let hidden2: HashSet<Tab> = HashSet::from([Tab::Library]);
+        assert_eq!(first_visible_tab(&Tab::ALL, &hidden2), Tab::History);
+    }
+
+    #[test]
+    fn bookmarked_only_filter_preserves_indices() {
+        let mk = |id: i64, bookmark: bool| Chapter { id, key: id.to_string(), name: format!("c{id}"), scanlator: String::new(), date: 0, read: false, last_page: 0, bookmark };
+        let chs = vec![mk(1, false), mk(2, true), mk(3, false), mk(4, true)];
+        assert_eq!(displayed_chapters(&chs, false).iter().map(|(i, c)| (*i, c.id)).collect::<Vec<_>>(), vec![(0, 1), (1, 2), (2, 3), (3, 4)]);
+        assert_eq!(displayed_chapters(&chs, true).iter().map(|(i, c)| (*i, c.id)).collect::<Vec<_>>(), vec![(1, 2), (3, 4)]);
     }
 
     #[test]

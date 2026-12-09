@@ -40,6 +40,7 @@ pub struct Chapter {
     pub date: i64,
     pub read: bool,
     pub last_page: i64,
+    pub bookmark: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -86,6 +87,16 @@ impl Db {
                mode TEXT NOT NULL, rtl INTEGER NOT NULL, dual INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS sources(id TEXT PRIMARY KEY, name TEXT NOT NULL, lang TEXT NOT NULL);",
         )?;
+        // `CREATE TABLE IF NOT EXISTS` won't add columns to a chapter table created by an
+        // older build, so bring existing databases up to date (bookmark is the first).
+        let has_bookmark: bool = c
+            .prepare("PRAGMA table_info(chapter)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .any(|n| n == "bookmark");
+        if !has_bookmark {
+            c.execute("ALTER TABLE chapter ADD COLUMN bookmark INTEGER DEFAULT 0", [])?;
+        }
         Ok(Self(c))
     }
 
@@ -206,13 +217,13 @@ impl Db {
 
     pub fn chapters(&self, manga_id: i64) -> Vec<Chapter> {
         let mut st = match self.0.prepare(
-            "SELECT id,key,name,scanlator,date,read,last_page FROM chapter WHERE manga_id=? ORDER BY ord ASC",
+            "SELECT id,key,name,scanlator,date,read,last_page,bookmark FROM chapter WHERE manga_id=? ORDER BY ord ASC",
         ) {
             Ok(s) => s,
             Err(_) => return vec![],
         };
         st.query_map([manga_id], |r| {
-            Ok(Chapter { id: r.get(0)?, key: r.get(1)?, name: r.get(2)?, scanlator: r.get(3)?, date: r.get(4)?, read: r.get::<_, i64>(5)? != 0, last_page: r.get(6)? })
+            Ok(Chapter { id: r.get(0)?, key: r.get(1)?, name: r.get(2)?, scanlator: r.get(3)?, date: r.get(4)?, read: r.get::<_, i64>(5)? != 0, last_page: r.get(6)?, bookmark: r.get::<_, i64>(7)? != 0 })
         })
         .map(|it| it.filter_map(|x| x.ok()).collect())
         .unwrap_or_default()
@@ -246,6 +257,12 @@ impl Db {
         let _ = self.0.execute("UPDATE chapter SET read=?, last_page=0 WHERE manga_id=?", params![read as i64, manga_id]);
     }
 
+    /// Bookmark/unbookmark one chapter. Deliberately independent of read state:
+    /// bookmarking a read chapter (or an unread one) is allowed either way.
+    pub fn set_bookmark(&self, chapter_id: i64, bookmark: bool) {
+        let _ = self.0.execute("UPDATE chapter SET bookmark=? WHERE id=?", params![bookmark as i64, chapter_id]);
+    }
+
     pub fn history(&self) -> Vec<HistoryRow> {
         let mut st = match self.0.prepare(
             "SELECT m.id,m.title,m.cover,c.name,c.read_at FROM chapter c JOIN manga m ON m.id=c.manga_id
@@ -268,7 +285,7 @@ mod tests {
     fn library_flow() {
         let db = Db(Connection::open_in_memory().unwrap());
         db.0.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE manga(id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, description TEXT DEFAULT '', author TEXT DEFAULT '', artist TEXT DEFAULT '', genres TEXT DEFAULT '', status TEXT DEFAULT '', favorite INTEGER DEFAULT 0, added_at INTEGER DEFAULT 0, UNIQUE(source,key));
-          CREATE TABLE chapter(id INTEGER PRIMARY KEY, manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, key TEXT NOT NULL, name TEXT NOT NULL, number REAL DEFAULT -1, scanlator TEXT DEFAULT '', date INTEGER DEFAULT 0, ord INTEGER DEFAULT 0, read INTEGER DEFAULT 0, last_page INTEGER DEFAULT 0, read_at INTEGER DEFAULT 0, UNIQUE(manga_id,key));").unwrap();
+          CREATE TABLE chapter(id INTEGER PRIMARY KEY, manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, key TEXT NOT NULL, name TEXT NOT NULL, number REAL DEFAULT -1, scanlator TEXT DEFAULT '', date INTEGER DEFAULT 0, ord INTEGER DEFAULT 0, read INTEGER DEFAULT 0, last_page INTEGER DEFAULT 0, read_at INTEGER DEFAULT 0, bookmark INTEGER DEFAULT 0, UNIQUE(manga_id,key));").unwrap();
         let e = MangaEntry { key: "k".into(), title: "T".into(), ..Default::default() };
         let id = db.upsert_manga("s", &e).unwrap();
         assert_eq!(id, db.upsert_manga("s", &e).unwrap());
@@ -295,6 +312,35 @@ mod tests {
         assert_eq!(db.library()[0].unread, 3);
         db.mark_ids(&ids[1..], true);
         assert_eq!(db.library()[0].unread, 1);
+    }
+
+    #[test]
+    fn bookmark_survives_refresh_and_is_independent_of_read() {
+        let db = Db(Connection::open_in_memory().unwrap());
+        db.0.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE manga(id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, description TEXT DEFAULT '', author TEXT DEFAULT '', artist TEXT DEFAULT '', genres TEXT DEFAULT '', status TEXT DEFAULT '', favorite INTEGER DEFAULT 0, added_at INTEGER DEFAULT 0, UNIQUE(source,key));
+          CREATE TABLE chapter(id INTEGER PRIMARY KEY, manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, key TEXT NOT NULL, name TEXT NOT NULL, number REAL DEFAULT -1, scanlator TEXT DEFAULT '', date INTEGER DEFAULT 0, ord INTEGER DEFAULT 0, read INTEGER DEFAULT 0, last_page INTEGER DEFAULT 0, read_at INTEGER DEFAULT 0, bookmark INTEGER DEFAULT 0, UNIQUE(manga_id,key));").unwrap();
+        let e = MangaEntry { key: "k".into(), title: "T".into(), ..Default::default() };
+        let id = db.upsert_manga("s", &e).unwrap();
+        let chs: Vec<ChapterEntry> = (0..3).rev().map(|i| ChapterEntry { key: i.to_string(), name: format!("c{i}"), ..Default::default() }).collect();
+        db.save_chapters(id, &chs).unwrap();
+        let list = db.chapters(id);
+        assert!(list.iter().all(|c| !c.bookmark));
+
+        db.set_bookmark(list[1].id, true); // c1
+        // a refresh must preserve bookmarks, just like read state
+        db.save_chapters(id, &chs).unwrap();
+        let list = db.chapters(id);
+        assert_eq!(list.iter().filter(|c| c.bookmark).map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["c1"]);
+
+        // independent of read: marking read/unread doesn't clear it, and it doesn't affect unread counts
+        db.mark_read(list[1].id, true);
+        let list = db.chapters(id);
+        assert!(list[1].bookmark && list[1].read);
+        db.mark_read(list[1].id, false);
+        let list = db.chapters(id);
+        assert!(list[1].bookmark && !list[1].read);
+        db.set_bookmark(list[1].id, false);
+        assert!(db.chapters(id).iter().all(|c| !c.bookmark));
     }
 
 }
