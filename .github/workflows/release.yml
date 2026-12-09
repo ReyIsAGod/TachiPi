@@ -5,7 +5,7 @@ name: Release
 #      bumps Cargo.toml + Cargo.lock, commits, tags vX.Y.Z — the tag build below
 #      then compiles and publishes the GitHub Release. Never pass 1.x.x.
 #   2. Push a version tag (e.g. v0.3.0) whose number matches Cargo.toml: builds
-#      the Windows binary and publishes it as a GitHub Release asset.
+#      Windows, Linux, and macOS binaries and publishes them on one release.
 on:
   push:
     tags:
@@ -78,11 +78,35 @@ jobs:
           git push origin HEAD:master
           git push origin "$TAG"
 
-  release:
-    name: Windows x64
+  build:
+    name: ${{ matrix.label }}
     needs: tag
     if: ${{ always() && (github.event_name == 'push' || needs.tag.result == 'success') }}
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows x64
+            runner: windows-latest
+            archive_name: windows-x64.zip
+            binary_name: TachiPi.exe
+            shell: pwsh
+          - label: Linux x64
+            runner: ubuntu-latest
+            archive_name: linux-x64.tar.gz
+            binary_name: TachiPi
+            shell: bash
+          - label: macOS x64
+            runner: macos-13
+            archive_name: macos-x64.tar.gz
+            binary_name: TachiPi
+            shell: bash
+          - label: macOS arm64
+            runner: macos-latest
+            archive_name: macos-arm64.tar.gz
+            binary_name: TachiPi
+            shell: bash
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -103,22 +127,68 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked
 
-      - name: Package TachiPi.exe
+      - name: Package Windows archive
+        if: matrix.shell == 'pwsh'
         shell: pwsh
+        env:
+          ARCHIVE_NAME: ${{ matrix.archive_name }}
+          BINARY_NAME: ${{ matrix.binary_name }}
         run: |
           $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ needs.tag.outputs.tag }}" } else { "${{ github.ref_name }}" }
           $version = $tag.TrimStart('v')
-          $stage = "dist/TachiPi-$version-windows-x64"
+          $archiveBase = $env:ARCHIVE_NAME -replace '\.zip$', ''
+          $stage = "dist/TachiPi-$version-$archiveBase"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item target/release/TachiPi.exe $stage/
+          Copy-Item "target/release/$env:BINARY_NAME" $stage/
           Copy-Item README.md $stage/
-          Compress-Archive -Path "$stage/*" -DestinationPath "TachiPi-$version-windows-x64.zip"
-          Get-FileHash "TachiPi-$version-windows-x64.zip" -Algorithm SHA256 | Format-List
+          Compress-Archive -Path "$stage/*" -DestinationPath "TachiPi-$version-$env:ARCHIVE_NAME"
+          Get-FileHash "TachiPi-$version-$env:ARCHIVE_NAME" -Algorithm SHA256 | Format-List
+
+      - name: Package Unix archive
+        if: matrix.shell == 'bash'
+        shell: bash
+        env:
+          ARCHIVE_NAME: ${{ matrix.archive_name }}
+          BINARY_NAME: ${{ matrix.binary_name }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            tag="${{ needs.tag.outputs.tag }}"
+          else
+            tag="${{ github.ref_name }}"
+          fi
+          version="${tag#v}"
+          archive_base="${ARCHIVE_NAME%.tar.gz}"
+          stage="dist/TachiPi-${version}-${archive_base}"
+          mkdir -p "$stage"
+          cp "target/release/${BINARY_NAME}" "$stage/"
+          cp README.md "$stage/"
+          tar -czf "TachiPi-${version}-${ARCHIVE_NAME}" -C dist "TachiPi-${version}-${archive_base}"
+          shasum -a 256 "TachiPi-${version}-${ARCHIVE_NAME}"
+
+      - name: Upload platform archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.label }}
+          path: TachiPi-*-${{ matrix.archive_name }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [tag, build]
+    if: ${{ always() && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event_name == 'workflow_dispatch' && needs.tag.outputs.tag || github.ref_name }}
           name: TachiPi ${{ github.event_name == 'workflow_dispatch' && needs.tag.outputs.tag || github.ref_name }}
-          files: TachiPi-*-windows-x64.zip
+          files: release-assets/TachiPi-*
           generate_release_notes: true

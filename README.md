@@ -61,8 +61,10 @@ Data lives in the OS data dir under `TachiPi/library.db`.
 ## Releases
 Releases stay in the `0.x` line. To cut one, open **Actions → Release → Run workflow** and
 pick a bump (patch/minor) or type an explicit `0.x.y` version: it bumps `Cargo.toml` +
-`Cargo.lock`, commits, tags `vX.Y.Z`, builds the Windows binary, and publishes the
-GitHub Release (`TachiPi-<version>-windows-x64.zip`, containing `TachiPi.exe`).
+`Cargo.lock`, commits, tags `vX.Y.Z`, builds Windows, Linux, and macOS binaries, and
+publishes all platform archives on the same GitHub Release:
+`TachiPi-<version>-windows-x64.zip`, `TachiPi-<version>-linux-x64.tar.gz`,
+`TachiPi-<version>-macos-x64.tar.gz`, and `TachiPi-<version>-macos-arm64.tar.gz`.
 Pushing a `v*` tag manually also works — the workflow verifies the tag matches `Cargo.toml`
 first (which holds a single `version = "..."` line, bumped by the automation).
 
