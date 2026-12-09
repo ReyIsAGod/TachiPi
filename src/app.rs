@@ -270,6 +270,8 @@ pub struct App {
     migrate_loading: bool,
     update_checking: bool,
     update_info: Option<crate::updates::ReleaseInfo>,
+    // meta search prompt: term clicked from the manga page's author/artist/genres
+    meta_search: Option<(String, String)>, // (term, source id of the open manga)
     // sidebar (nav_order: sidebar order; nav_hidden: tabs hidden from the sidebar)
     nav_order: Vec<Tab>,
     nav_hidden: HashSet<Tab>,
@@ -366,7 +368,7 @@ impl App {
             stores: vec![], store_input: String::new(), src_lang,
             tracker_tokens, tracker_service: crate::trackers::ANILIST.to_string(), tracker_open: false, tracker_manga_id: 0, tracker_query: String::new(), tracker_hits: vec![], tracker_loading: false, tracker_status: HashMap::new(),
             migrate_open: false, migrate_from: 0, migrate_source: "mangadex".into(), migrate_query: String::new(), migrate_hits: vec![], migrate_loading: false,
-            update_checking: false, update_info: None,
+            update_checking: false, update_info: None, meta_search: None,
             nav_order, nav_hidden,
             dl_dir, import_progress: None, dl_cbz, auto_download, auto_dl_unread_only, dl_queue: vec![], dl_running: false, dl_paused: false, dl_next_id: 0, downloaded: HashSet::new(),
         };
@@ -1140,6 +1142,37 @@ impl App {
     }
 
     // ---------- actions ----------
+    /// Library search with `term` pre-filled (from a clicked author/genre tag).
+    fn search_library_term(&mut self, term: &str) {
+        self.lib_query = term.to_string();
+        self.only_unread = false;
+        self.screen = Screen::Main;
+        self.tab = Tab::Library;
+        self.refresh_lib();
+    }
+
+    /// Global search: opens the source this manga came from in Search mode with
+    /// `term` as the query. Falls back to a toast when that source is gone.
+    fn search_source_term(&mut self, source_id: &str, term: &str) {
+        let info = self.sources.iter().find(|s| s.id == source_id).cloned()
+            .or_else(|| self.db.source_info(source_id).map(|(name, lang)| SourceInfo { id: source_id.to_string(), name, lang, latest: true, nsfw: false }))
+            .or_else(|| if source_id == "mangadex" { Some(SourceInfo { id: "mangadex".into(), name: "MangaDex".into(), lang: "en".into(), latest: true, nsfw: false }) } else { None });
+        match info {
+            Some(info) => {
+                self.screen = Screen::Main;
+                self.tab = Tab::Browse;
+                self.browse_tab = BrowseTab::Sources;
+                self.cur_source = Some(info);
+                self.mode = Mode::Search;
+                self.query = term.to_string();
+                self.fetch_list(true);
+            }
+            None => {
+                self.toast = format!("Can't search — the source for this series (\"{source_id}\") is no longer installed. Library search still works.");
+            }
+        }
+    }
+
     fn open_source(&mut self, s: SourceInfo) {
         self.cur_source = Some(s);
         self.mode = Mode::Popular;
@@ -1735,6 +1768,32 @@ impl App {
         }
     }
 
+    /// Prompt shown after clicking an author/artist/genre on the manga page:
+    /// search the library, or search globally on the source this series came from.
+    fn ui_meta_search(&mut self, ctx: &egui::Context) {
+        let Some((term, sid)) = self.meta_search.clone() else { return };
+        let mut open = true;
+        let mut lib = false;
+        let mut glob = false;
+        egui::Window::new("Search").open(&mut open).show(ctx, |ui| {
+            ui.label(format!("Search for \"{term}\""));
+            ui.add_space(4.0);
+            if ui.button("🔍 Search in library").clicked() { lib = true; }
+            let label = source_display_name(&self.sources, &self.db, &sid);
+            if ui.button(format!("🌐 Search on {label} (global)")).clicked() { glob = true; }
+        });
+        if !open {
+            self.meta_search = None;
+        }
+        if lib {
+            self.meta_search = None;
+            self.search_library_term(&term);
+        } else if glob {
+            self.meta_search = None;
+            self.search_source_term(&sid, &term);
+        }
+    }
+
     fn ui_history(&mut self, ui: &mut egui::Ui) {
         ui.heading("History");
         ui.separator();
@@ -2010,9 +2069,31 @@ impl App {
             }
             ui.vertical(|ui| {
                 ui.heading(&m.title);
-                if !m.author.is_empty() { ui.label(format!("Author: {}{}", m.author, if m.artist.is_empty() || m.artist == m.author { String::new() } else { format!("  ·  Artist: {}", m.artist) })); }
+                // Clickable credits/tags: choose Library search or a global search on
+                // the source this series came from.
+                let people = credited_people(&m.author, &m.artist);
+                if !people.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Author:");
+                        for p in &people {
+                            if ui.link(RichText::new(p).strong()).on_hover_text("Search for this author…").clicked() {
+                                self.meta_search = Some((p.clone(), m.source.clone()));
+                            }
+                        }
+                    });
+                }
                 if !m.status.is_empty() { ui.label(format!("Status: {}", m.status)); }
-                if !m.genres.is_empty() { ui.weak(&m.genres); }
+                let tags = genre_tags(&m.genres);
+                if !tags.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        for t in &tags {
+                            if ui.link(RichText::new(t).weak()).on_hover_text("Search for this tag…").clicked() {
+                                self.meta_search = Some((t.clone(), m.source.clone()));
+                            }
+                            ui.label(",");
+                        }
+                    });
+                }
                 ui.horizontal(|ui| {
                     let label = if m.favorite { "★ In library" } else { "☆ Add to library" };
                     if ui.button(label).clicked() {
@@ -2761,6 +2842,9 @@ impl eframe::App for App {
         if self.migrate_open {
             self.ui_migrate(ctx);
         }
+        if self.meta_search.is_some() {
+            self.ui_meta_search(ctx);
+        }
         egui::CentralPanel::default().show(ctx, |ui| match self.screen {
             Screen::Main => match self.tab {
                 Tab::Library => self.ui_library(ui),
@@ -2847,6 +2931,38 @@ fn open_url(url: &str) -> std::io::Result<()> {
     {
         std::process::Command::new("xdg-open").arg(url).spawn().map(|_| ())
     }
+}
+
+/// Splits the stored genres string ("Action, Adventure, Fantasy") into tags.
+fn genre_tags(genres: &str) -> Vec<String> {
+    genres.split(',').map(|g| g.trim().to_string()).filter(|g| !g.is_empty()).collect()
+}
+
+/// People credited on a series page: author first, then artist when different.
+/// Short display name for a source id ("tachidesk:12" -> the source's known name,
+/// otherwise the id itself). Used to label the global-search menu entry.
+fn source_display_name(sources: &[SourceInfo], db: &Db, id: &str) -> String {
+    if let Some(s) = sources.iter().find(|s| s.id == id) {
+        return s.name.clone();
+    }
+    if let Some((name, _)) = db.source_info(id) {
+        return name;
+    }
+    if id == "mangadex" {
+        return "MangaDex".to_string();
+    }
+    id.to_string()
+}
+
+fn credited_people(author: &str, artist: &str) -> Vec<String> {
+    let mut v = vec![];
+    if !author.trim().is_empty() {
+        v.push(author.trim().to_string());
+    }
+    if !artist.trim().is_empty() && artist.trim() != author.trim() {
+        v.push(artist.trim().to_string());
+    }
+    v
 }
 
 /// Which pages are shown together. `cur` is the first page in reading order; a second page is
@@ -3040,6 +3156,18 @@ mod tests {
         let chs = vec![mk(1, false), mk(2, true), mk(3, false), mk(4, true)];
         assert_eq!(displayed_chapters(&chs, false).iter().map(|(i, c)| (*i, c.id)).collect::<Vec<_>>(), vec![(0, 1), (1, 2), (2, 3), (3, 4)]);
         assert_eq!(displayed_chapters(&chs, true).iter().map(|(i, c)| (*i, c.id)).collect::<Vec<_>>(), vec![(1, 2), (3, 4)]);
+    }
+
+    #[test]
+    fn meta_tags_split_and_dedupe() {
+        assert_eq!(genre_tags("Action, Adventure ,Fantasy,"), vec!["Action", "Adventure", "Fantasy"]);
+        assert!(genre_tags("").is_empty());
+        assert!(genre_tags(" , ,").is_empty());
+        assert_eq!(credited_people("Eiichiro Oda", ""), vec!["Eiichiro Oda"]);
+        assert_eq!(credited_people("A", "B"), vec!["A", "B"]);
+        assert_eq!(credited_people("A", "A"), vec!["A"]); // same person: shown once
+        assert!(credited_people("", "").is_empty());
+        assert_eq!(credited_people("  ", "  "), Vec::<String>::new());
     }
 
     #[test]
