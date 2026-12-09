@@ -250,8 +250,10 @@ pub struct App {
     nav_hidden: HashSet<Tab>,
     // downloads
     dl_dir: String,
+    auto_download: bool,
     import_progress: Option<(usize, usize, String)>, // (done, total, current label) while importing
     dl_cbz: bool,
+    auto_dl_unread_only: bool,
     dl_queue: Vec<DlJob>,
     dl_running: bool,
     dl_paused: bool,
@@ -314,6 +316,8 @@ impl App {
         let manage_server = db.setting("manage_server").as_deref() != Some("0");
         let src_lang = db.setting("src_lang").unwrap_or_else(|| "en".into());
         let dl_cbz = db.setting("dl_cbz").as_deref() == Some("1");
+        let auto_download = db.setting("auto_download").as_deref() == Some("1");
+        let auto_dl_unread_only = db.setting("auto_dl_unread_only").as_deref() == Some("1");
         let (nav_order, nav_hidden) = parse_nav_order(db.setting("nav_order").as_deref(), db.setting("nav_hidden").as_deref());
         let mut app = Self {
             lib: db.library(), cats: db.categories(), lib_cat: -1, new_cat: String::new(), show_cats: false, cat_rename: None, cat_confirm_delete: None, history: db.history(), db, tx, rx, ctx: cc.egui_ctx.clone(), cover_retry_after: HashMap::new(), heal_started: false,
@@ -330,7 +334,7 @@ impl App {
             srv: ServerManager::new(cc.egui_ctx.clone()), manage_server, last_srv: SrvStatus::NotInstalled,
             stores: vec![], store_input: String::new(), src_lang,
             nav_order, nav_hidden,
-            dl_dir, import_progress: None, dl_cbz, dl_queue: vec![], dl_running: false, dl_paused: false, dl_next_id: 0, downloaded: HashSet::new(),
+            dl_dir, import_progress: None, dl_cbz, auto_download, auto_dl_unread_only, dl_queue: vec![], dl_running: false, dl_paused: false, dl_next_id: 0, downloaded: HashSet::new(),
         };
         // Start on the first visible tab (usually Library, unless the user hid it).
         app.tab = first_visible_tab(&app.nav_order, &app.nav_hidden);
@@ -623,11 +627,21 @@ impl App {
                 }
                 Msg::Updated(id, r) => {
                     self.updating = self.updating.saturating_sub(1);
+                    let mut queued = 0usize;
                     if let Ok(c) = r {
+                        let before = self.db.setting("last_library_update").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
                         let _ = self.db.save_chapters(id, &c);
+                        queued = self.queue_auto_downloads(id, before);
                     }
                     if self.updating == 0 {
-                        self.toast = "Library updated".into();
+                        // the watermark advances only once a full sweep finished, so
+                        // chapters seen mid-sweep still count as new next time around
+                        self.db.set_setting("last_library_update", &crate::db::now().to_string());
+                        self.toast = if queued > 0 {
+                            format!("Library updated · auto-downloaded {queued} new chapter(s)")
+                        } else {
+                            "Library updated".into()
+                        };
                     }
                     self.refresh_lib();
                 }
@@ -871,6 +885,54 @@ impl App {
             let frac = if *total == 0 { 0.0 } else { *done as f32 / *total as f32 };
             ui.add(egui::ProgressBar::new(frac).text(format!("Importing downloads… {done}/{total} {label}")).desired_width(420.0));
         }
+    }
+
+    /// Queues chapters first seen after `since` for one series, when the global
+    /// switch and the series' own toggle are both on. Returns how many were queued.
+    /// Already-downloaded or already-queued chapters are skipped, as are read ones
+    /// when the "unread only" option is on.
+    fn queue_auto_downloads(&mut self, manga_id: i64, since: i64) -> usize {
+        if !self.auto_download || !self.db.manga_auto_download(manga_id) {
+            return 0;
+        }
+        let Some(m) = self.db.manga(manga_id) else { return 0 };
+        let news = self.db.new_chapters_since(manga_id, since);
+        if news.is_empty() {
+            return 0;
+        }
+        // reuse the manual queue path, but for this series rather than the open one
+        let Some(src) = self.source(&m.source) else { return 0 };
+        let Some(mdir) = self.manga_dl_dir(&m) else { return 0 };
+        let on_disk = downloads::downloaded_set(&mdir, &news.iter().map(|c| (c.id, c.scanlator.clone(), c.name.clone())).collect::<Vec<_>>());
+        let mut added = 0;
+        for c in news {
+            if on_disk.contains(&c.id) || self.dl_queue.iter().any(|j| j.chapter_id == c.id) {
+                continue;
+            }
+            if self.auto_dl_unread_only && c.read {
+                continue;
+            }
+            self.dl_next_id += 1;
+            self.dl_queue.push(DlJob {
+                id: self.dl_next_id,
+                chapter_id: c.id,
+                manga_title: m.title.clone(),
+                chapter_name: c.name.clone(),
+                src: src.clone(),
+                mkey: m.key.clone(),
+                ckey: c.key.clone(),
+                mdir: mdir.clone(),
+                dirname: downloads::chapter_dir_name(&c.scanlator, &c.name, false),
+                cbz: self.dl_cbz,
+                prog: Arc::new(Progress::default()),
+                state: DlState::Queued,
+            });
+            added += 1;
+        }
+        if added > 0 {
+            self.pump_downloads();
+        }
+        added
     }
 
     fn queue_download(&mut self, chs: Vec<Chapter>) {
@@ -1636,6 +1698,11 @@ impl App {
                         if ui.button("All chapters").clicked() { pick = Some(self.mchapters.iter().rev().cloned().collect()); }
                         if let Some(p) = pick { ui.close_menu(); self.queue_download(p); }
                     });
+                    let mut ad = self.db.manga_auto_download(m.id);
+                    if ui.checkbox(&mut ad, "Auto-download new chapters").on_hover_text("Queue chapters as they appear during Library → Update library (Settings → Downloads must also be on)").changed() {
+                        self.db.set_manga_auto_download(m.id, ad);
+                        self.toast = if ad { "Auto-download on for this series".into() } else { "Auto-download off for this series".into() };
+                    }
                     if ui.button("Mark all read").clicked() {
                         self.db.mark_all(m.id, true);
                         self.mchapters = self.db.chapters(m.id);
@@ -1701,6 +1768,16 @@ impl App {
                             if ui.button(if c.bookmark { "Remove bookmark" } else { "Bookmark" }).clicked() { bkm = Some((c.id, !c.bookmark)); ui.close_menu(); }
                             if ui.button("Mark previous as read").on_hover_text("Marks every older chapter as read").clicked() { prev = Some((i, true)); ui.close_menu(); }
                             if ui.button("Mark previous as unread").on_hover_text("Marks every older chapter as unread").clicked() { prev = Some((i, false)); ui.close_menu(); }
+                            let mut ad = self.db.manga_auto_download(m.id);
+                            if ui.checkbox(&mut ad, "Auto-download new chapters for this series").clicked() {
+                                self.db.set_manga_auto_download(m.id, ad);
+                                self.toast = if ad {
+                                    "Auto-download on for this series (Settings → Downloads must also be on)".into()
+                                } else {
+                                    "Auto-download off for this series".into()
+                                };
+                                ui.close_menu();
+                            }
                         });
                         ui.weak(fmt_date(c.date));
                         if self.downloaded.contains(&c.id) {
@@ -2140,6 +2217,18 @@ impl App {
         if ui.checkbox(&mut self.dl_cbz, "Save new downloads as .cbz (one file per chapter)").changed() {
             self.db.set_setting("dl_cbz", if self.dl_cbz { "1" } else { "0" });
         }
+        if ui.checkbox(&mut self.auto_download, "Auto-download new chapters (for series that opt in, on the series page)").changed() {
+            self.db.set_setting("auto_download", if self.auto_download { "1" } else { "0" });
+        }
+        ui.horizontal(|ui| {
+            ui.add_enabled(self.auto_download, egui::Checkbox::new(&mut self.auto_dl_unread_only, "Unread chapters only"));
+            if self.auto_dl_unread_only {
+                self.db.set_setting("auto_dl_unread_only", "1");
+            } else {
+                self.db.set_setting("auto_dl_unread_only", "0");
+            }
+        });
+        ui.weak("Runs during Library → Update library: chapters first seen since the last update are queued. Enabling this never downloads the existing backlog.");
         ui.horizontal(|ui| {
             if ui.add_enabled(self.import_progress.is_none(), egui::Button::new("Import downloaded"))
                 .on_hover_text("Scan this folder and add any series with downloaded chapters to your library, searching the same extension for unknown ones")
