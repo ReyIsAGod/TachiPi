@@ -4,9 +4,26 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-pub struct Db(Connection);
+pub struct Db(pub(crate) Connection);
 
 impl Db {
+    #[cfg(test)]
+    pub fn open_in_memory_for_test() -> Self {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "PRAGMA foreign_keys=ON;
+             CREATE TABLE manga(id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, description TEXT DEFAULT '', author TEXT DEFAULT '', artist TEXT DEFAULT '', genres TEXT DEFAULT '', status TEXT DEFAULT '', favorite INTEGER DEFAULT 0, added_at INTEGER DEFAULT 0, category_id INTEGER DEFAULT 0, auto_download INTEGER DEFAULT 0, UNIQUE(source,key));
+             CREATE TABLE chapter(id INTEGER PRIMARY KEY, manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, key TEXT NOT NULL, name TEXT NOT NULL, number REAL DEFAULT -1, scanlator TEXT DEFAULT '', date INTEGER DEFAULT 0, ord INTEGER DEFAULT 0, read INTEGER DEFAULT 0, last_page INTEGER DEFAULT 0, read_at INTEGER DEFAULT 0, bookmark INTEGER DEFAULT 0, first_seen INTEGER DEFAULT 0, UNIQUE(manga_id,key));
+             CREATE TABLE category(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, sort_order INTEGER DEFAULT 0);
+             CREATE TABLE settings(k TEXT PRIMARY KEY, v TEXT);
+             CREATE TABLE manga_reader(manga_id INTEGER PRIMARY KEY REFERENCES manga(id) ON DELETE CASCADE, mode TEXT NOT NULL, rtl INTEGER NOT NULL, dual INTEGER NOT NULL);
+             CREATE TABLE sources(id TEXT PRIMARY KEY, name TEXT NOT NULL, lang TEXT NOT NULL);
+             CREATE TABLE tracker_link(manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, service TEXT NOT NULL, remote_id TEXT NOT NULL, remote_title TEXT DEFAULT '', PRIMARY KEY(manga_id, service));",
+        )
+        .unwrap();
+        Self(c)
+    }
+
     /// Opens the app's database (used by background workers that can't use the UI connection).
     pub fn open_existing() -> Result<Self> {
         Ok(Self(Connection::open(data_dir().join("library.db"))?))

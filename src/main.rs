@@ -7,6 +7,7 @@ mod db;
 mod downloads;
 mod server;
 mod source;
+mod backup;
 mod trackers;
 
 fn main() -> eframe::Result<()> {
