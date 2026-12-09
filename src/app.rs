@@ -1,6 +1,6 @@
 use crate::covers;
 use crate::downloads::{self, Progress};
-use crate::db::{Category, Chapter, Db, HistoryRow, LibManga, Manga};
+use crate::db::{canonical_key, Category, Chapter, Db, HistoryRow, LibManga, Manga};
 use crate::source::mangadex::MangaDex;
 use crate::server::{self, ServerManager, Status as SrvStatus};
 use crate::source::suwayomi::{self, ExtInfo, StoreInfo, Suwayomi};
@@ -1382,12 +1382,13 @@ impl App {
     }
 
     // ---------- widgets ----------
-    /// Cover grid; returns clicked index.
-    fn grid(&mut self, ui: &mut egui::Ui, items: &[(Option<String>, String, i64)]) -> Option<usize> {
+    /// Cover grid; returns clicked index. Items are (cover, title, unread count,
+    /// in-library) — the last flags the top-right "✓ In library" badge.
+    fn grid(&mut self, ui: &mut egui::Ui, items: &[(Option<String>, String, i64, bool)]) -> Option<usize> {
         let mut clicked = None;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(12.0, 14.0);
-            for (i, (cover, title, badge)) in items.iter().enumerate() {
+            for (i, (cover, title, badge, in_library)) in items.iter().enumerate() {
                 let (rect, resp) = ui.allocate_exact_size(vec2(CARD_W, CARD_H + 34.0), Sense::click());
                 let cover_rect = Rect::from_min_size(rect.min, vec2(CARD_W, CARD_H));
                 let p = ui.painter();
@@ -1410,6 +1411,14 @@ impl App {
                         let br = Rect::from_min_size(rect.min + vec2(6.0, 6.0), vec2(8.0 + 8.0 * (badge.to_string().len() as f32), 18.0));
                         ui.painter().rect_filled(br, 4.0, Color32::from_rgb(40, 120, 220));
                         ui.painter().text(br.center(), egui::Align2::CENTER_CENTER, badge.to_string(), egui::FontId::proportional(12.0), Color32::WHITE);
+                    }
+                    if *in_library {
+                        // top-right badge (opposite corner from the unread count)
+                        let label = "✓ In library";
+                        let w = 10.0 + label.len() as f32 * 7.0;
+                        let br = Rect::from_min_size(rect.min + vec2(CARD_W - w - 6.0, 6.0), vec2(w, 18.0));
+                        ui.painter().rect_filled(br, 4.0, Color32::from_rgb(46, 160, 90));
+                        ui.painter().text(br.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(12.0), Color32::WHITE);
                     }
                 }
                 if resp.hovered() {
@@ -1498,7 +1507,7 @@ impl App {
             ui.vertical_centered(|ui| ui.label("No series on this shelf (yet)."));
             return;
         }
-        let cells: Vec<_> = items.iter().map(|m| (m.cover.clone(), m.title.clone(), m.unread)).collect();
+        let cells: Vec<_> = items.iter().map(|m| (m.cover.clone(), m.title.clone(), m.unread, false)).collect();
         let mut hit = None;
         egui::ScrollArea::vertical().show(ui, |ui| hit = self.grid(ui, &cells));
         if let Some(i) = hit {
@@ -1959,7 +1968,13 @@ impl App {
         if let Some(e) = &self.list_err {
             ui.colored_label(Color32::LIGHT_RED, format!("Error: {e}"));
         }
-        let cells: Vec<_> = self.results.iter().map(|m| (m.cover.clone(), m.title.clone(), 0)).collect();
+        // Mark results already in the library (one set lookup per page, built once).
+        let lib_keys = self.db.library_keys();
+        let cells: Vec<_> = self
+            .results
+            .iter()
+            .map(|m| (m.cover.clone(), m.title.clone(), 0, lib_keys.contains(&canonical_key(&info.id, &m.title))))
+            .collect();
         let mut hit = None;
         let mut more = false;
         egui::ScrollArea::vertical().show(ui, |ui| {

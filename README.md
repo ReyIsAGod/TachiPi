@@ -9,7 +9,7 @@ A native desktop (Windows / macOS / Linux) manga reader written in Rust, modelle
 - **Manga page** – details, add/remove from library, category picker, chapter list, read/unread marks, chapter **bookmarks** (🔖 toggle per chapter, plus a "Bookmarked only" filter), Resume button, **Migrate…** (move the series to another source, carrying library membership, category, read progress, bookmarks, reader settings and tracker links over), and **Trackers** (link AniList / MyAnimeList — see below).
 - **Reader** – paged with two pages side by side (LTR/RTL; one page per turn; wide double-page spreads are shown alone; click zones + arrow keys/space) and webtoon (continuous scroll) modes, prefetching, per-page progress saved, auto-advance to next/previous chapter. Press **B** (or the toolbar button) to bookmark the current chapter.
 - **Downloads** – per-chapter, bulk (next 1/5/10 unread, all unread, all) and queue screen with progress, pause/resume, cancel, retry. Downloaded chapters read offline. **Auto-download**: opt a series in (series page) and enable it in Settings → Downloads; during "Update library", chapters first seen since the last update are queued — turning it on never downloads the existing backlog (optional "unread only").
-- **Browse** – Sources (Popular / Latest / Search, paginated) and Extensions (install / update / uninstall), plus **extension repository management** right there (list / add by URL / remove / refresh) — the same widget also lives in Settings.
+- **Browse** – Sources (Popular / Latest / Search, paginated; series already in your library carry an "✓ In library" badge on their cover) and Extensions (install / update / uninstall), plus **extension repository management** right there (list / add by URL / remove / refresh) — the same widget also lives in Settings.
 - **Sidebar** – Settings → **Sidebar** reorders the sidebar entries (↑/↓) and shows/hides each one (Settings always stays, so hidden entries can be re-enabled); the choice is remembered across restarts.
 - **Trackers** – Settings → Trackers holds an AniList and/or MyAnimeList access token (created at the service's developer settings; the app never sees your password). Link a series from its page (search the service, pick the entry) and finishing a chapter reports progress there — never lowering the remote count.
 - **Backup** – Settings → Backup exports the whole library (series, chapters with progress, categories, reader settings, tracker links, settings and the cover cache) to one `.zip`, and restores it elsewhere. Downloaded chapter files are not included (sync the downloads folder separately). Restore matches existing series instead of duplicating, and never downgrades read progress. Backup files contain tracker tokens — keep them private.
@@ -69,6 +69,3 @@ first (which holds a single `version = "..."` line, bumped by the automation).
     cargo test
     tools/live_test.sh     # optional: real Suwayomi tests (download ~330 MB, need network)
 
-## Not ported (yet)
-Nothing — categories, auto-download, trackers, backups, migration, per-series reader
-settings and extension repository management are all covered above.

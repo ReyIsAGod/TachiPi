@@ -296,6 +296,17 @@ impl Db {
         let _ = self.0.execute("DELETE FROM manga_reader WHERE manga_id=?", [id]);
     }
 
+    /// Canonical identities of every library series (favourites), for marking browse
+    /// results that are already in the library. Normalised like `canonical_manga_id`,
+    /// so Suwayomi re-keyed series and filename-sanitised titles still match.
+    pub fn library_keys(&self) -> HashSet<(String, String)> {
+        self.all_manga()
+            .into_iter()
+            .filter(|m| m.favorite)
+            .map(|m| canonical_key(&m.source, &m.title))
+            .collect()
+    }
+
     /// The id of the existing row for this series (same source + normalised title), if any.
     /// Checked before inserting so a series that reappears under a new source key (Suwayomi
     /// behaviour) reuses its row instead of duplicating — chapters and read progress included.
@@ -1027,6 +1038,26 @@ mod tests {
 
         db.set_manga_auto_download(a, false);
         assert!(!db.manga_auto_download(a));
+    }
+
+    #[test]
+    fn library_keys_match_browse_results() {
+        let db = test_db();
+        let (a, b, _) = seed_two_library_series(&db);
+        let keys = db.library_keys();
+        assert!(keys.contains(&canonical_key("s", &db.manga(a).unwrap().title)));
+        assert!(keys.contains(&canonical_key("s", &db.manga(b).unwrap().title)));
+        // a series that is known but removed from the library stops matching
+        db.set_favorite(b, false);
+        let keys = db.library_keys();
+        assert!(keys.contains(&canonical_key("s", &db.manga(a).unwrap().title)));
+        assert!(!keys.contains(&canonical_key("s", &db.manga(b).unwrap().title)));
+        // different source or unknown title never matches
+        assert!(!keys.contains(&canonical_key("other", "A")));
+        assert!(!keys.contains(&canonical_key("s", "Nope")));
+        // normalisation matches the browse side (case + filename chars + whitespace)
+        assert!(keys.contains(&canonical_key("S", "  a  ")));
+        assert!(!keys.contains(&canonical_key("s", "A:"))); // ':' -> '_' on disk, so "A:" != "A"
     }
 
     #[test]
