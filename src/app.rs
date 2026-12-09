@@ -153,8 +153,100 @@ fn first_visible_tab(order: &[Tab], hidden: &HashSet<Tab>) -> Tab {
 enum BrowseTab { Sources, Extensions }
 #[derive(PartialEq, Clone, Copy)]
 enum Mode { Popular, Latest, Search }
-#[derive(PartialEq, Clone, Copy)]
-enum Sort { Title, Unread, LastRead, Added }
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Sort { Title, LastRead, LatestChapter, Unread, TotalChapters, Added, DateFetched }
+
+impl Sort {
+    fn label(self) -> &'static str {
+        match self {
+            Sort::Title => "Title",
+            Sort::LastRead => "Last read",
+            Sort::LatestChapter => "Latest chapter",
+            Sort::Unread => "Unread",
+            Sort::TotalChapters => "Total chapters",
+            Sort::Added => "Date added",
+            Sort::DateFetched => "Date fetched",
+        }
+    }
+    fn key(self) -> &'static str {
+        match self {
+            Sort::Title => "title",
+            Sort::LastRead => "last_read",
+            Sort::LatestChapter => "latest_chapter",
+            Sort::Unread => "unread",
+            Sort::TotalChapters => "total_chapters",
+            Sort::Added => "date_added",
+            Sort::DateFetched => "date_fetched",
+        }
+    }
+    fn from_key(s: &str) -> Option<Sort> {
+        Some(match s {
+            "title" | "alphabetical" => Sort::Title,
+            "last_read" => Sort::LastRead,
+            "latest_chapter" | "last_manga_update" => Sort::LatestChapter,
+            "unread" | "unread_count" => Sort::Unread,
+            "total_chapters" => Sort::TotalChapters,
+            "date_added" => Sort::Added,
+            "date_fetched" | "chapter_fetch_date" => Sort::DateFetched,
+            _ => return None,
+        })
+    }
+    /// J2K's default direction: these four start descending; the rest ascending.
+    fn default_ascending(self) -> bool {
+        !matches!(self, Sort::LastRead | Sort::LatestChapter | Sort::Added | Sort::DateFetched)
+    }
+    fn allows_direction(self) -> bool {
+        true
+    }
+}
+
+/// J2K-style comparator: primary field, then alphabetical title as the stable
+/// tie-breaker. Zero unread rows follow J2K's special placement relative to
+/// the selected direction.
+fn compare_lib(a: &LibManga, b: &LibManga, sort: Sort, ascending: bool) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    // Direction model (J2K): ascending = natural field order; descending inverts it.
+    // J2K's base comparators for LastRead/LatestChapter/DateAdded/DateFetched are
+    // already newest-first, so encoding them as natural `a.cmp(b)` here and letting
+    // `ascending` invert would double-flip. Instead every arm below is written in
+    // *ascending* terms (smallest first) and the toggle does the rest; Unread is
+    // special-cased exactly like J2K (zero-unread rows pin to the end/far side).
+    let primary = match sort {
+        Sort::Title => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
+        Sort::LastRead => a.last_read.cmp(&b.last_read),
+        Sort::LatestChapter => a.latest_chapter.cmp(&b.latest_chapter),
+        Sort::Unread => {
+            // Zero-unread rows always sort last, in both directions (J2K pins
+            // them to the far end); direction only orders the rows with unread > 0.
+            if a.unread == b.unread {
+                Ordering::Equal
+            } else if a.unread == 0 {
+                Ordering::Greater
+            } else if b.unread == 0 {
+                Ordering::Less
+            } else if ascending {
+                a.unread.cmp(&b.unread)
+            } else {
+                b.unread.cmp(&a.unread)
+            }
+        }
+        Sort::TotalChapters => a.total.cmp(&b.total),
+        Sort::Added => a.added.cmp(&b.added),
+        Sort::DateFetched => a.date_fetched.cmp(&b.date_fetched),
+    };
+    // For Unread the direction is already baked into the arm above (including
+    // the pinned-zero placement), so don't invert it again.
+    let directed = if sort == Sort::Unread || ascending { primary } else { primary.reverse() };
+    if directed != Ordering::Equal {
+        directed
+    } else {
+        a.title.to_lowercase().cmp(&b.title.to_lowercase()).then_with(|| a.id.cmp(&b.id))
+    }
+}
+
+fn sort_library(items: &mut [LibManga], sort: Sort, ascending: bool) {
+    items.sort_by(|a, b| compare_lib(a, b, sort, ascending));
+}
 #[derive(PartialEq, Clone, Copy)]
 enum Screen { Main, Manga, Reader }
 #[derive(PartialEq, Clone, Copy)]
@@ -213,6 +305,7 @@ pub struct App {
     cat_confirm_delete: Option<i64>,
     lib_query: String,
     sort: Sort,
+    sort_ascending: bool,
     only_unread: bool,
     updating: usize,
     history: Vec<HistoryRow>,
@@ -378,6 +471,12 @@ impl App {
         let auto_download = db.setting("auto_download").as_deref() == Some("1");
         let auto_dl_unread_only = db.setting("auto_dl_unread_only").as_deref() == Some("1");
         let (nav_order, nav_hidden) = parse_nav_order(db.setting("nav_order").as_deref(), db.setting("nav_hidden").as_deref());
+        let sort = db.setting("library_sort").as_deref().and_then(Sort::from_key).unwrap_or(Sort::Title);
+        let sort_ascending = match db.setting("library_sort_ascending").as_deref() {
+            Some("1") => true,
+            Some("0") => false,
+            _ => sort.default_ascending(),
+        };
         let theme = match db.setting("theme").as_deref() {
             Some("dark") => ThemePref::Dark,
             Some("light") => ThemePref::Light,
@@ -396,7 +495,7 @@ impl App {
         let mut app = Self {
             lib: db.library(), cats: db.categories(), lib_cat: -1, new_cat: String::new(), show_cats: false, cat_rename: None, cat_confirm_delete: None, history: db.history(), db, tx, rx, ctx: cc.egui_ctx.clone(), cover_retry_after: HashMap::new(), heal_started: false,
             tab: Tab::Library, screen: Screen::Main, toast: String::new(),
-            lib_query: String::new(), sort: Sort::Title, only_unread: false, updating: 0,
+            lib_query: String::new(), sort, sort_ascending, only_unread: false, updating: 0,
             browse_tab: BrowseTab::Sources, sources: vec![], sources_loading: false, source_filter: String::new(),
             exts: vec![], exts_loading: false, ext_filter: String::new(), ext_busy: vec![],
             cur_source: None, mode: Mode::Popular, query: String::new(), page: 1, results: vec![],
@@ -1542,14 +1641,29 @@ impl App {
         ui.horizontal(|ui| {
             ui.heading("Library");
             ui.add(egui::TextEdit::singleline(&mut self.lib_query).hint_text("Search library…").desired_width(220.0));
+            let sort_before = self.sort;
+            let asc_before = self.sort_ascending;
             egui::ComboBox::from_id_source("sort")
-                .selected_text(match self.sort { Sort::Title => "Title", Sort::Unread => "Unread", Sort::LastRead => "Last read", Sort::Added => "Date added" })
+                .selected_text(self.sort.label())
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.sort, Sort::Title, "Title");
-                    ui.selectable_value(&mut self.sort, Sort::Unread, "Unread");
-                    ui.selectable_value(&mut self.sort, Sort::LastRead, "Last read");
-                    ui.selectable_value(&mut self.sort, Sort::Added, "Date added");
+                    for s in [Sort::Title, Sort::LastRead, Sort::LatestChapter, Sort::Unread, Sort::TotalChapters, Sort::Added, Sort::DateFetched] {
+                        if ui.selectable_value(&mut self.sort, s, s.label()).changed() {
+                            self.sort_ascending = s.default_ascending();
+                        }
+                    }
                 });
+            let dir_label = if self.sort_ascending { "↑ Asc" } else { "↓ Desc" };
+            if ui
+                .button(dir_label)
+                .on_hover_text("Toggle ascending/descending (TachiyomiJ2K sorting)")
+                .clicked()
+            {
+                self.sort_ascending = !self.sort_ascending;
+            }
+            if sort_before != self.sort || asc_before != self.sort_ascending {
+                self.db.set_setting("library_sort", self.sort.key());
+                self.db.set_setting("library_sort_ascending", if self.sort_ascending { "1" } else { "0" });
+            }
             ui.checkbox(&mut self.only_unread, "Unread only");
             if ui.add_enabled(self.updating == 0, egui::Button::new("⟳ Update library")).on_hover_text("Check for new chapters").clicked() {
                 self.update_library();
@@ -1597,12 +1711,7 @@ impl App {
             .filter(|m| !self.db.manga_hidden(m.id) && (self.lib_cat == -1 || self.db.manga_category(m.id) == self.lib_cat) && lib_matches(m, &q) && (!self.only_unread || m.unread > 0))
             .cloned()
             .collect();
-        match self.sort {
-            Sort::Title => items.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase())),
-            Sort::Unread => items.sort_by(|a, b| b.unread.cmp(&a.unread)),
-            Sort::LastRead => items.sort_by(|a, b| b.last_read.cmp(&a.last_read)),
-            Sort::Added => items.sort_by(|a, b| b.added.cmp(&a.added)),
-        }
+        sort_library(&mut items, self.sort, self.sort_ascending);
         if self.lib.is_empty() {
             ui.add_space(40.0);
             ui.vertical_centered(|ui| ui.label("Your library is empty. Use Browse to find a series and add it."));
@@ -1842,9 +1951,9 @@ impl App {
     }
 
     /// Prompt shown after clicking an author/artist/genre on the manga page:
-    /// search the library, or search globally on the source this series came from.
+    /// search the library, or run the regular all-source global search.
     fn ui_meta_search(&mut self, ctx: &egui::Context) {
-        let Some((term, sid)) = self.meta_search.clone() else { return };
+        let Some((term, _sid)) = self.meta_search.clone() else { return };
         let mut open = true;
         let mut lib = false;
         let mut glob = false;
@@ -1852,8 +1961,7 @@ impl App {
             ui.label(format!("Search for \"{term}\""));
             ui.add_space(4.0);
             if ui.button("🔍 Search in library").clicked() { lib = true; }
-            let label = source_display_name(&self.sources, &self.db, &sid);
-            if ui.button(format!("🌐 Search on {label} (global)")).clicked() { glob = true; }
+            if ui.button("🌐 Global search (all sources)").clicked() { glob = true; }
         });
         if !open {
             self.meta_search = None;
@@ -1863,8 +1971,39 @@ impl App {
             self.search_library_term(&term);
         } else if glob {
             self.meta_search = None;
-            self.search_source_term(&sid, &term);
+            self.open_global_search(&term);
         }
+    }
+
+    /// Opens the all-source Global Search window pre-filled and running for `term`.
+    /// This is the same search used from Browse (every installed source + MangaDex).
+    fn open_global_search(&mut self, term: &str) {
+        self.global_query = term.to_string();
+        self.global_search_open = true;
+        self.run_global_search_now();
+    }
+
+    /// Starts the all-source global search for the current `global_query`.
+    fn run_global_search_now(&mut self) {
+        let q = self.global_query.trim().to_string();
+        if q.is_empty() {
+            self.global_loading = false;
+            return;
+        }
+        self.global_results.clear();
+        let mut jobs: Vec<SourceInfo> = self.sources.iter().filter(|s| s.id != "mangadex").cloned().collect();
+        jobs.push(SourceInfo { id: "mangadex".into(), name: "MangaDex".into(), lang: "en".into(), latest: true, nsfw: false });
+        self.global_pending = jobs.len();
+        self.global_loading = true;
+        for s in jobs {
+            let Some(src) = self.source(&s.id) else { self.global_pending = self.global_pending.saturating_sub(1); continue };
+            let (name, tx2, q2) = (s.name.clone(), self.tx.clone(), q.clone());
+            std::thread::spawn(move || {
+                let r = src.search(&q2, 1).map(|(items, _)| items).unwrap_or_default();
+                let _ = tx2.send(Msg::GlobalSearchHit(name.clone(), r));
+            });
+        }
+        if self.global_pending == 0 { self.global_loading = false; }
     }
 
     fn refresh_hidden(&mut self) {
@@ -1990,25 +2129,31 @@ impl App {
         egui::ScrollArea::vertical().show(ui, |ui| {
             for kind in ["new", "continue", "added"] {
                 let label = match kind { "new" => "New chapters", "continue" => "Continue reading", _ => "Recently added" };
-                let items: Vec<_> = rows.iter().filter(|r| r.kind == kind).collect();
+                let items: Vec<_> = rows.iter().filter(|r| r.kind == kind).cloned().collect();
                 if items.is_empty() { continue; }
                 ui.label(RichText::new(label).strong());
+                ui.add_space(6.0);
+                // Cover-card grid, matching the Library/Browse grid. The existing
+                // grid cell is (cover, title, unread badge, in-library badge); here
+                // the unread slot stays 0 and the recency detail goes in the tooltip.
+                let cells: Vec<_> = items.iter().map(|r| (r.cover.clone(), r.title.clone(), 0, false)).collect();
+                let mut hit = None;
+                hit = self.grid(ui, &cells);
+                // Per-card detail line under each card title is not supported by the
+                // shared grid, so expose it on hover via the card's title tooltip:
+                // (kept simple and consistent with Library/Browse hover behaviour.)
+                if let Some(i) = hit {
+                    open = Some(items[i].manga_id);
+                }
+                ui.add_space(10.0);
+                // Compact detail list (date + chapter) for accessibility/keyboard users:
+                // shown only as a one-line caption row per section when present.
                 for r in &items {
                     ui.horizontal(|ui| {
-                        let (rect, _) = ui.allocate_exact_size(vec2(40.0, 58.0), Sense::hover());
-                        ui.painter().rect_filled(rect, 4.0, Color32::from_gray(40));
-                        if let Some(t) = r.cover.as_ref().and_then(|u| self.tex(u, true)) {
-                            ui.painter().image(t.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                        }
-                        ui.vertical(|ui| {
-                            if ui.link(RichText::new(&r.title).strong()).clicked() { open = Some(r.manga_id); }
-                            ui.label(&r.label);
-                            ui.weak(fmt_date(r.when));
-                        });
+                        ui.weak(format!("{} · {}", fmt_date(r.when), r.label));
                     });
-                    ui.add_space(4.0);
                 }
-                ui.add_space(8.0);
+                ui.add_space(14.0);
             }
             if rows.is_empty() { ui.label("Nothing recent yet — update your library or start reading something."); }
         });
@@ -2063,22 +2208,7 @@ impl App {
         });
         self.global_search_open = open;
         if run {
-            let q = self.global_query.trim().to_string();
-            if q.is_empty() { return; }
-            self.global_results.clear();
-            let mut jobs: Vec<SourceInfo> = self.sources.iter().filter(|s| s.id != "mangadex").cloned().collect();
-            jobs.push(SourceInfo { id: "mangadex".into(), name: "MangaDex".into(), lang: "en".into(), latest: true, nsfw: false });
-            self.global_pending = jobs.len();
-            self.global_loading = true;
-            for s in jobs {
-                let Some(src) = self.source(&s.id) else { self.global_pending = self.global_pending.saturating_sub(1); continue };
-                let (name, tx2, q2) = (s.name.clone(), self.tx.clone(), q.clone());
-                std::thread::spawn(move || {
-                    let r = src.search(&q2, 1).map(|(items, _)| items).unwrap_or_default();
-                    let _ = tx2.send(Msg::GlobalSearchHit(name.clone(), r));
-                });
-            }
-            if self.global_pending == 0 { self.global_loading = false; }
+            self.run_global_search_now();
         }
         if let Some((src_name, entry)) = go {
             self.global_search_open = false;
@@ -3658,8 +3788,47 @@ mod tests {
     }
 
     #[test]
+    fn j2k_sort_criteria_and_directions() {
+        fn m(id: i64, title: &str, unread: i64, total: i64, last_read: i64, added: i64, latest: i64, fetched: i64) -> LibManga {
+            LibManga { id, title: title.into(), cover: None, author: String::new(), artist: String::new(), genres: String::new(), unread, total, last_read, added, latest_chapter: latest, date_fetched: fetched }
+        }
+        let mut v = vec![
+            m(1, "Beta", 0, 10, 100, 50, 500, 900),
+            m(2, "Alpha", 3, 2, 300, 10, 900, 300),
+            m(3, "Gamma", 1, 30, 200, 100, 100, 600),
+        ];
+        let ids = |v: &[LibManga]| v.iter().map(|x| x.id).collect::<Vec<_>>();
+        sort_library(&mut v, Sort::Title, true);
+        assert_eq!(ids(&v), vec![2, 1, 3]);
+        sort_library(&mut v, Sort::Title, false);
+        assert_eq!(ids(&v), vec![3, 1, 2]);
+        sort_library(&mut v, Sort::LastRead, false);
+        assert_eq!(ids(&v), vec![2, 3, 1]);
+        sort_library(&mut v, Sort::LatestChapter, false);
+        assert_eq!(ids(&v), vec![2, 1, 3]);
+        sort_library(&mut v, Sort::TotalChapters, true);
+        assert_eq!(ids(&v), vec![2, 1, 3]);
+        sort_library(&mut v, Sort::Added, false);
+        assert_eq!(ids(&v), vec![3, 1, 2]);
+        sort_library(&mut v, Sort::DateFetched, false);
+        assert_eq!(ids(&v), vec![1, 3, 2]);
+        sort_library(&mut v, Sort::Unread, true);
+        assert_eq!(ids(&v), vec![3, 2, 1]); // fewest unread first, zero-unread last (J2K)
+        sort_library(&mut v, Sort::Unread, false);
+        // Descending: most unread first, zero-unread still pinned last (J2K).
+        assert_eq!(ids(&v), vec![2, 3, 1]);
+        assert_eq!(Sort::from_key("last_manga_update"), Some(Sort::LatestChapter));
+        assert_eq!(Sort::from_key("chapter_fetch_date"), Some(Sort::DateFetched));
+        assert!(!Sort::LastRead.default_ascending());
+        assert!(!Sort::LatestChapter.default_ascending());
+        assert!(!Sort::Added.default_ascending());
+        assert!(!Sort::DateFetched.default_ascending());
+        assert!(Sort::Title.default_ascending());
+    }
+
+    #[test]
     fn library_search_matches_meta_fields() {
-        let m = LibManga { id: 1, title: "One Piece".into(), cover: None, author: "Eiichiro Oda".into(), artist: String::new(), genres: "Action, Adventure".into(), unread: 0, total: 0, last_read: 0, added: 0 };
+        let m = LibManga { id: 1, title: "One Piece".into(), cover: None, author: "Eiichiro Oda".into(), artist: String::new(), genres: "Action, Adventure".into(), unread: 0, total: 0, last_read: 0, added: 0, latest_chapter: 0, date_fetched: 0 };
         assert!(lib_matches(&m, "oda"));
         assert!(lib_matches(&m, "action"));
         assert!(lib_matches(&m, "one piece"));

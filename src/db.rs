@@ -58,6 +58,10 @@ pub struct LibManga {
     pub total: i64,
     pub last_read: i64,
     pub added: i64,
+    /// Newest chapter upload/fetch activity we know for this series.
+    pub latest_chapter: i64,
+    /// Max(first_seen) across chapters; 0 when no chapter row has been stamped.
+    pub date_fetched: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -477,20 +481,38 @@ impl Db {
             .flatten()
     }
 
+    /// Does the chapter table have `first_seen`? (Real DBs are migrated in
+    /// `Db::open`; minimal test schemas may not be — same tolerance as `hidden`.)
+    fn has_first_seen_column(&self) -> bool {
+        self.0
+            .prepare("PRAGMA table_info(chapter)")
+            .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(1)).map(|it| it.filter_map(|r| r.ok()).collect::<Vec<_>>()))
+            .map(|names| names.iter().any(|n| n == "first_seen"))
+            .unwrap_or(false)
+    }
+
     pub fn library(&self) -> Vec<LibManga> {
-        let mut st = match self.0.prepare(
+        let fetched_expr = if self.has_first_seen_column() {
+            "COALESCE((SELECT MAX(first_seen) FROM chapter c WHERE c.manga_id=m.id),0)"
+        } else {
+            "0"
+        };
+        let sql = format!(
             "SELECT m.id,m.title,m.cover,m.added_at,m.author,m.artist,m.genres,
                (SELECT COUNT(*) FROM chapter c WHERE c.manga_id=m.id AND c.read=0),
                (SELECT COUNT(*) FROM chapter c WHERE c.manga_id=m.id),
-               COALESCE((SELECT MAX(read_at) FROM chapter c WHERE c.manga_id=m.id),0)
-             FROM manga m WHERE m.favorite=1",
-        ) {
+               COALESCE((SELECT MAX(read_at) FROM chapter c WHERE c.manga_id=m.id),0),
+               COALESCE((SELECT MAX(date) FROM chapter c WHERE c.manga_id=m.id),0),
+               {fetched_expr}
+             FROM manga m WHERE m.favorite=1"
+        );
+        let mut st = match self.0.prepare(&sql) {
             Ok(s) => s,
             Err(_) => return vec![],
         };
         let rows: Vec<LibManga> = st
             .query_map([], |r| {
-                Ok(LibManga { id: r.get(0)?, title: r.get(1)?, cover: r.get(2)?, added: r.get(3)?, author: r.get(4)?, artist: r.get(5)?, genres: r.get(6)?, unread: r.get(7)?, total: r.get(8)?, last_read: r.get(9)? })
+                Ok(LibManga { id: r.get(0)?, title: r.get(1)?, cover: r.get(2)?, added: r.get(3)?, author: r.get(4)?, artist: r.get(5)?, genres: r.get(6)?, unread: r.get(7)?, total: r.get(8)?, last_read: r.get(9)?, latest_chapter: r.get(10)?, date_fetched: r.get(11)? })
             })
             .map(|it| it.filter_map(|x| x.ok()).collect())
             .unwrap_or_default();
