@@ -1,23 +1,104 @@
 name: Release
 
-# Push a version tag (e.g. v0.2.0) to build the Windows binary and publish a GitHub Release.
+# Automated releases. Two ways to cut one:
+#   1. Actions -> "Release" -> Run workflow, pick patch/minor (or type a version):
+#      bumps Cargo.toml + Cargo.lock, commits, tags vX.Y.Z — the tag build below
+#      then compiles and publishes the GitHub Release. Never pass 1.x.x.
+#   2. Push a version tag (e.g. v0.3.0) whose number matches Cargo.toml: builds
+#      the Windows binary and publishes it as a GitHub Release asset.
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump (ignored when version override is set)"
+        type: choice
+        options: [patch, minor]
+        default: minor
+        required: true
+      version:
+        description: "Explicit version override, e.g. 0.3.0 (leave empty to bump)"
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: write
 
 jobs:
+  tag:
+    name: Bump + tag
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute next version
+        id: v
+        shell: bash
+        env:
+          BUMP: ${{ inputs.bump }}
+          OVERRIDE: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          cur=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          if [ -n "${OVERRIDE// }" ]; then
+            next=$(echo "$OVERRIDE" | tr -d 'v ')
+            case "$next" in
+              0.*.*) ;;
+              *) echo "::error::Version must stay in the 0.x line (got $next)"; exit 1 ;;
+            esac
+          else
+            IFS='.' read -r major minor patch <<< "$cur"
+            if [ "$BUMP" = "minor" ]; then minor=$((minor + 1)); patch=0; else patch=$((patch + 1)); fi
+            next="$major.$minor.$patch"
+          fi
+          echo "tag=v$next" >> "$GITHUB_OUTPUT"
+          echo "Bumping $cur -> $next"
+
+      - name: Bump Cargo.toml + Cargo.lock and commit
+        shell: bash
+        env:
+          TAG: ${{ steps.v.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ver="${TAG#v}"
+          sed -i "s/^version = \".*\"/version = \"$ver\"/" Cargo.toml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock
+          git commit -m "Release $TAG" || { echo "Nothing to commit (version already at $ver)"; }
+          git tag "$TAG"
+          git push origin HEAD:main
+          git push origin "$TAG"
+
   release:
     name: Windows x64
+    needs: tag
+    if: ${{ always() && (github.event_name == 'push' || needs.tag.result == 'success') }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && needs.tag.outputs.tag || github.ref_name }}
 
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify Cargo.toml version matches the tag
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ needs.tag.outputs.tag }}" } else { "${{ github.ref_name }}" }
+          $ver = $tag.TrimStart('v')
+          $cargo = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
+          if ($cargo -ne $ver) { throw "Cargo.toml version $cargo does not match tag $tag - bump Cargo.toml first (or use workflow_dispatch)" }
+          Write-Host "Version $ver OK"
 
       - name: Build release binary
         run: cargo build --release --locked
@@ -25,7 +106,8 @@ jobs:
       - name: Package TachiPi.exe
         shell: pwsh
         run: |
-          $version = "${{ github.ref_name }}".TrimStart('v')
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ needs.tag.outputs.tag }}" } else { "${{ github.ref_name }}" }
+          $version = $tag.TrimStart('v')
           $stage = "dist/TachiPi-$version-windows-x64"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item target/release/TachiPi.exe $stage/
@@ -36,6 +118,7 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && needs.tag.outputs.tag || github.ref_name }}
+          name: TachiPi ${{ github.event_name == 'workflow_dispatch' && needs.tag.outputs.tag || github.ref_name }}
           files: TachiPi-*-windows-x64.zip
           generate_release_notes: true
-          name: TachiPi ${{ github.ref_name }}
