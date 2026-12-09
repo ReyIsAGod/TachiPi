@@ -122,6 +122,10 @@ impl Db {
                manga_id INTEGER PRIMARY KEY REFERENCES manga(id) ON DELETE CASCADE,
                mode TEXT NOT NULL, rtl INTEGER NOT NULL, dual INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS sources(id TEXT PRIMARY KEY, name TEXT NOT NULL, lang TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS tracker_link(
+               manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE,
+               service TEXT NOT NULL, remote_id TEXT NOT NULL, remote_title TEXT DEFAULT '',
+               PRIMARY KEY(manga_id, service));
              CREATE TABLE IF NOT EXISTS category(
                id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, sort_order INTEGER DEFAULT 0);",
         )?;
@@ -614,6 +618,61 @@ impl Db {
             .execute("UPDATE manga SET category_id=? WHERE id=?", params![category_id, manga_id]);
     }
 
+    // ---------- tracker links ----------
+
+    pub fn tracker_token(&self, service: &str) -> Option<String> {
+        self.setting(&format!("tracker_token_{service}")).filter(|s| !s.trim().is_empty())
+    }
+    pub fn set_tracker_token(&self, service: &str, token: &str) {
+        if token.trim().is_empty() {
+            let _ = self.0.execute("DELETE FROM settings WHERE k=?", [format!("tracker_token_{service}")]);
+        } else {
+            self.set_setting(&format!("tracker_token_{service}"), token.trim());
+        }
+    }
+
+    /// (remote_id, remote_title) linked for this series + service, if any.
+    pub fn tracker_link(&self, manga_id: i64, service: &str) -> Option<(String, String)> {
+        self.0
+            .query_row(
+                "SELECT remote_id, COALESCE(remote_title,'') FROM tracker_link WHERE manga_id=? AND service=?",
+                params![manga_id, service],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn set_tracker_link(&self, manga_id: i64, service: &str, remote_id: &str, remote_title: &str) {
+        let _ = self.0.execute(
+            "INSERT INTO tracker_link(manga_id,service,remote_id,remote_title) VALUES(?,?,?,?)
+             ON CONFLICT(manga_id,service) DO UPDATE SET remote_id=excluded.remote_id, remote_title=excluded.remote_title",
+            params![manga_id, service, remote_id, remote_title],
+        );
+    }
+
+    pub fn clear_tracker_link(&self, manga_id: i64, service: &str) {
+        let _ = self.0.execute("DELETE FROM tracker_link WHERE manga_id=? AND service=?", params![manga_id, service]);
+    }
+
+    pub fn all_tracker_links(&self) -> Vec<(i64, String, String, String)> {
+        let mut st = match self.0.prepare("SELECT manga_id,service,remote_id,COALESCE(remote_title,'') FROM tracker_link") {
+            Ok(s) => s,
+            Err(_) => return vec![],
+        };
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map(|it| it.filter_map(|x| x.ok()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Read-chapters count for a series (chapters marked read) — the number trackers show.
+    pub fn read_chapter_count(&self, manga_id: i64) -> i64 {
+        self.0
+            .query_row("SELECT COUNT(*) FROM chapter WHERE manga_id=? AND read=1", [manga_id], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+    }
+
     // ---------- auto-download ----------
 
     /// Per-series auto-download toggle (Tachiyomi: "Auto-download new chapters").
@@ -772,7 +831,8 @@ mod tests {
         db.0.execute_batch("PRAGMA foreign_keys=ON;
           CREATE TABLE manga(id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, description TEXT DEFAULT '', author TEXT DEFAULT '', artist TEXT DEFAULT '', genres TEXT DEFAULT '', status TEXT DEFAULT '', favorite INTEGER DEFAULT 0, added_at INTEGER DEFAULT 0, category_id INTEGER DEFAULT 0, auto_download INTEGER DEFAULT 0, UNIQUE(source,key));
           CREATE TABLE chapter(id INTEGER PRIMARY KEY, manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, key TEXT NOT NULL, name TEXT NOT NULL, number REAL DEFAULT -1, scanlator TEXT DEFAULT '', date INTEGER DEFAULT 0, ord INTEGER DEFAULT 0, read INTEGER DEFAULT 0, last_page INTEGER DEFAULT 0, read_at INTEGER DEFAULT 0, bookmark INTEGER DEFAULT 0, first_seen INTEGER DEFAULT 0, UNIQUE(manga_id,key));
-          CREATE TABLE category(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, sort_order INTEGER DEFAULT 0);").unwrap();
+          CREATE TABLE category(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, sort_order INTEGER DEFAULT 0);
+          CREATE TABLE settings(k TEXT PRIMARY KEY, v TEXT);").unwrap();
         db
     }
 
@@ -846,6 +906,29 @@ mod tests {
 
         db.set_manga_auto_download(a, false);
         assert!(!db.manga_auto_download(a));
+    }
+
+    #[test]
+    fn tracker_links_roundtrip() {
+        let db = test_db();
+        db.0.execute_batch("CREATE TABLE tracker_link(manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, service TEXT NOT NULL, remote_id TEXT NOT NULL, remote_title TEXT DEFAULT '', PRIMARY KEY(manga_id, service));").unwrap();
+        let (a, _, _) = seed_two_library_series(&db);
+        assert!(db.tracker_link(a, "anilist").is_none());
+        db.set_tracker_token("anilist", "  abc  ");
+        assert_eq!(db.tracker_token("anilist").as_deref(), Some("abc"));
+        db.set_tracker_link(a, "anilist", "123", "Frieren");
+        assert_eq!(db.tracker_link(a, "anilist"), Some(("123".into(), "Frieren".into())));
+        db.set_tracker_link(a, "anilist", "456", "Frieren (fixed)"); // re-link replaces
+        assert_eq!(db.tracker_link(a, "anilist").map(|x| x.0), Some("456".into()));
+        assert_eq!(db.all_tracker_links().len(), 1);
+        db.save_chapters(a, &[ChapterEntry { key: "1".into(), name: "c1".into(), ..Default::default() }, ChapterEntry { key: "2".into(), name: "c2".into(), ..Default::default() }]).unwrap();
+        let chs = db.chapters(a);
+        db.set_progress(chs[0].id, 1, true);
+        assert_eq!(db.read_chapter_count(a), 1);
+        db.clear_tracker_link(a, "anilist");
+        assert!(db.tracker_link(a, "anilist").is_none());
+        db.set_tracker_token("anilist", "   ");
+        assert!(db.tracker_token("anilist").is_none());
     }
 
     #[test]

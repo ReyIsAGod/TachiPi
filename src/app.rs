@@ -34,6 +34,9 @@ enum Msg {
     DlDone(u64, Result<()>),
     MetaRefreshed(i64, bool, Result<(MangaEntry, bool)>), // id, part of a library-wide refresh, (details, cover re-downloaded)
     StoreReady(Result<()>),
+    TrackerSearch(String, String, Result<Vec<crate::trackers::Hit>>), // service, query, hits
+    TrackerWhoami(String, Result<String>),                            // service, username
+    TrackerPushed(String, Result<crate::trackers::Progress>),         // service, remote progress after push
     Stores(Result<Vec<StoreInfo>>),
     StoreDone(Result<()>),
 }
@@ -245,6 +248,15 @@ pub struct App {
     stores: Vec<StoreInfo>,
     store_input: String,
     src_lang: String,
+    // trackers
+    tracker_tokens: HashMap<String, String>,
+    tracker_service: String,
+    tracker_open: bool,
+    tracker_manga_id: i64,
+    tracker_query: String,
+    tracker_hits: Vec<crate::trackers::Hit>,
+    tracker_loading: bool,
+    tracker_status: HashMap<i64, HashMap<String, crate::trackers::Progress>>,
     // sidebar (nav_order: sidebar order; nav_hidden: tabs hidden from the sidebar)
     nav_order: Vec<Tab>,
     nav_hidden: HashSet<Tab>,
@@ -319,6 +331,12 @@ impl App {
         let auto_download = db.setting("auto_download").as_deref() == Some("1");
         let auto_dl_unread_only = db.setting("auto_dl_unread_only").as_deref() == Some("1");
         let (nav_order, nav_hidden) = parse_nav_order(db.setting("nav_order").as_deref(), db.setting("nav_hidden").as_deref());
+        let mut tracker_tokens: HashMap<String, String> = HashMap::new();
+        for (svc, _) in crate::trackers::services() {
+            if let Some(t) = db.tracker_token(svc) {
+                tracker_tokens.insert(svc.to_string(), t);
+            }
+        }
         let mut app = Self {
             lib: db.library(), cats: db.categories(), lib_cat: -1, new_cat: String::new(), show_cats: false, cat_rename: None, cat_confirm_delete: None, history: db.history(), db, tx, rx, ctx: cc.egui_ctx.clone(), cover_retry_after: HashMap::new(), heal_started: false,
             tab: Tab::Library, screen: Screen::Main, toast: String::new(),
@@ -333,6 +351,7 @@ impl App {
             meta_pending: 0, meta_total: 0, meta_failed: 0,
             srv: ServerManager::new(cc.egui_ctx.clone()), manage_server, last_srv: SrvStatus::NotInstalled,
             stores: vec![], store_input: String::new(), src_lang,
+            tracker_tokens, tracker_service: crate::trackers::ANILIST.to_string(), tracker_open: false, tracker_manga_id: 0, tracker_query: String::new(), tracker_hits: vec![], tracker_loading: false, tracker_status: HashMap::new(),
             nav_order, nav_hidden,
             dl_dir, import_progress: None, dl_cbz, auto_download, auto_dl_unread_only, dl_queue: vec![], dl_running: false, dl_paused: false, dl_next_id: 0, downloaded: HashSet::new(),
         };
@@ -671,6 +690,25 @@ impl App {
                     self.load_sources();
                     self.load_exts();
                 }
+                Msg::TrackerSearch(svc, _, r) => {
+                    self.tracker_loading = false;
+                    match r {
+                        Ok(hits) => self.tracker_hits = hits,
+                        Err(e) => self.toast = format!("Tracker search failed: {e}"),
+                    }
+                    let _ = svc;
+                }
+                Msg::TrackerWhoami(svc, r) => match r {
+                    Ok(name) => self.toast = format!("{} connected as {name}", svc),
+                    Err(e) => self.toast = format!("Tracker token check failed: {e}"),
+                },
+                Msg::TrackerPushed(svc, r) => match r {
+                    Ok(p) => {
+                        self.tracker_status.entry(self.tracker_manga_id).or_default().insert(svc.clone(), p.clone());
+                        self.toast = format!("{} updated: chapter {}", svc, p.chapters_read);
+                    }
+                    Err(e) => self.toast = format!("Tracker update failed: {e}"),
+                },
                 Msg::Stores(r) => {
                     if let Ok(v) = r { self.stores = v; }
                 }
@@ -933,6 +971,31 @@ impl App {
             self.pump_downloads();
         }
         added
+    }
+
+    /// Reports read progress to every tracker linked for a series. Never lowers the
+    /// remote count: the tracker is read first and only a strictly higher local
+    /// count is pushed (errors are reported, not fatal).
+    fn push_tracker_progress(&mut self, manga_id: i64) {
+        let local = self.db.read_chapter_count(manga_id);
+        for (svc, _) in crate::trackers::services() {
+            let Some(token) = self.tracker_tokens.get(svc).cloned() else { continue };
+            let Some((remote_id, _)) = self.db.tracker_link(manga_id, svc) else { continue };
+            let svc = svc.to_string();
+            let (remote_id2, token2, local2) = (remote_id.clone(), token.clone(), local);
+            // read first so we never go backwards
+            self.spawn(move || {
+                let r = crate::trackers::read_progress(&svc, &token2, &remote_id2).and_then(|cur| {
+                    if local2 > cur.chapters_read {
+                        crate::trackers::push_progress(&svc, &token2, &remote_id2, local2, "")?;
+                        crate::trackers::read_progress(&svc, &token2, &remote_id2)
+                    } else {
+                        Ok(cur)
+                    }
+                });
+                Msg::TrackerPushed(svc.clone(), r)
+            });
+        }
     }
 
     fn queue_download(&mut self, chs: Vec<Chapter>) {
@@ -1232,11 +1295,18 @@ impl App {
     }
 
     fn save_progress(&mut self) {
+        let mut mid = None;
         if let Some(rd) = &self.reader {
             if let Some(ch) = rd.chapters.get(rd.idx) {
                 let done = !rd.pages.is_empty() && rd.last_visible + 1 >= rd.pages.len();
                 self.db.set_progress(ch.id, rd.page as i64, done);
+                if done {
+                    mid = self.manga.as_ref().map(|m| m.id);
+                }
             }
+        }
+        if let Some(id) = mid {
+            self.push_tracker_progress(id);
         }
     }
 
@@ -1441,6 +1511,78 @@ impl App {
         if let Some((id, delta)) = move_req {
             self.db.move_category(id, delta);
             self.refresh_lib();
+        }
+    }
+
+    /// Tracker link window: search a service, pick the right entry, link it.
+    fn ui_tracker_link(&mut self, ctx: &egui::Context) {
+        let mut open = self.tracker_open;
+        let mut search_req: Option<(String, String)> = None;
+        let mut link_req: Option<(String, String, String)> = None; // service, remote id, title
+        let mut unlink_req: Option<String> = None;
+        let title = self.db.manga(self.tracker_manga_id).map(|m| m.title).unwrap_or_default();
+        egui::Window::new("Trackers").open(&mut open).show(ctx, |ui| {
+            ui.label(RichText::new(format!("\"{title}\"")).strong());
+            ui.label("Link this series to AniList/MyAnimeList so reading progress syncs there.");
+            ui.add_space(4.0);
+            for (svc, label) in crate::trackers::services() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(label).strong());
+                    match self.db.tracker_link(self.tracker_manga_id, svc) {
+                        Some((rid, rt)) => {
+                            ui.label(format!("→ {rt} (#{rid})"));
+                            if ui.small_button("Unlink").clicked() { unlink_req = Some(svc.to_string()); }
+                        }
+                        None => { ui.weak("not linked"); }
+                    }
+                });
+                if self.tracker_tokens.get(svc).map(|t| !t.trim().is_empty()).unwrap_or(false) {
+                    ui.horizontal(|ui| {
+                        let mut sel = self.tracker_service == svc;
+                        if ui.checkbox(&mut sel, format!("search on {label}")).changed() && sel {
+                            self.tracker_service = svc.to_string();
+                        }
+                        if ui.button("Search").clicked() {
+                            search_req = Some((svc.to_string(), if self.tracker_query.trim().is_empty() { title.clone() } else { self.tracker_query.clone() }));
+                        }
+                    });
+                } else {
+                    ui.weak("Add a token in Settings → Trackers first.");
+                }
+            }
+            ui.horizontal(|ui| {
+                ui.label("Query:");
+                ui.add(egui::TextEdit::singleline(&mut self.tracker_query).hint_text(&title).desired_width(260.0));
+            });
+            if self.tracker_loading { ui.spinner(); }
+            let hits = self.tracker_hits.clone();
+            for h in &hits {
+                ui.horizontal(|ui| {
+                    if ui.button("Link").clicked() {
+                        link_req = Some((self.tracker_service.clone(), h.id.clone(), h.title.clone()));
+                    }
+                    ui.label(&h.title);
+                    if h.chapters > 0 { ui.weak(format!("({} ch)", h.chapters)); }
+                    ui.weak(format!("#{}", h.id));
+                });
+            }
+        });
+        self.tracker_open = open;
+        if let Some((svc, q)) = search_req {
+            self.tracker_loading = true;
+            self.tracker_hits.clear();
+            let token = self.tracker_tokens.get(&svc).cloned().unwrap_or_default();
+            self.spawn(move || Msg::TrackerSearch(svc.clone(), q.clone(), crate::trackers::search(&svc, &token, &q)));
+        }
+        if let Some((svc, rid, rt)) = link_req {
+            self.db.set_tracker_link(self.tracker_manga_id, &svc, &rid, &rt);
+            self.tracker_hits.clear();
+            self.toast = format!("Linked to {rt} on {svc}");
+            self.push_tracker_progress(self.tracker_manga_id);
+        }
+        if let Some(svc) = unlink_req {
+            self.db.clear_tracker_link(self.tracker_manga_id, &svc);
+            self.toast = format!("Unlinked from {svc}");
         }
     }
 
@@ -1710,6 +1852,30 @@ impl App {
                     }
                 });
                 egui::ScrollArea::vertical().id_source("desc").max_height(130.0).show(ui, |ui| ui.label(&m.description));
+                ui.horizontal(|ui| {
+                    ui.label("Trackers:");
+                    let mid = m.id;
+                    for (svc, label) in crate::trackers::services() {
+                        match self.db.tracker_link(mid, svc) {
+                            Some((rid, rt)) => {
+                                let tip = match self.tracker_status.get(&mid).and_then(|s| s.get(svc)) {
+                                    Some(p) => format!("{label}: {rt} (#{rid}) — {} chapters read on the tracker", p.chapters_read),
+                                    None => format!("{label}: {rt} (#{rid})"),
+                                };
+                                ui.weak(label).on_hover_text(tip);
+                            }
+                            None => {
+                                ui.weak(format!("{label}: —"));
+                            }
+                        }
+                    }
+                    if ui.small_button("Manage…").on_hover_text("Link/unlink AniList / MyAnimeList").clicked() {
+                        self.tracker_manga_id = mid;
+                        self.tracker_open = true;
+                        self.tracker_hits.clear();
+                        self.tracker_query.clear();
+                    }
+                });
                 ui.horizontal(|ui| {
                     ui.label("Category:");
                     let cur = self.db.manga_category(m.id);
@@ -2238,6 +2404,24 @@ impl App {
             self.ui_import_progress(ui);
         });
         ui.add_space(12.0);
+        ui.label(RichText::new("Trackers").strong());
+        ui.label("Link a series to AniList or MyAnimeList (series page → Trackers) and reading progress syncs there automatically. Paste an access token — the app never sees your password. AniList: Settings → Developer API. MyAnimeList: Profile → Settings → API.");
+        for (svc, label) in crate::trackers::services() {
+            let mut tok = self.tracker_tokens.get(svc).cloned().unwrap_or_default();
+            ui.horizontal(|ui| {
+                ui.label(format!("{label} token:"));
+                ui.add(egui::TextEdit::singleline(&mut tok).password(true).hint_text("paste token…").desired_width(380.0));
+                if ui.button("Test").on_hover_text("Check who this token belongs to").clicked() {
+                    let (s2, t2) = (svc.to_string(), tok.trim().to_string());
+                    self.spawn(move || Msg::TrackerWhoami(s2.clone(), crate::trackers::whoami(&s2, &t2)));
+                }
+            });
+            if tok != self.tracker_tokens.get(svc).cloned().unwrap_or_default() {
+                self.tracker_tokens.insert(svc.to_string(), tok.clone());
+                self.db.set_tracker_token(svc, &tok);
+            }
+        }
+        ui.add_space(12.0);
         ui.label(RichText::new("Cover cache").strong());
         ui.label(format!("Covers are saved on this computer so they still show without internet. Size: {:.1} MB", covers::size() as f64 / 1_048_576.0));
         ui.horizontal(|ui| {
@@ -2311,6 +2495,9 @@ impl eframe::App for App {
         }
         if self.show_cats {
             self.ui_categories(ctx);
+        }
+        if self.tracker_open {
+            self.ui_tracker_link(ctx);
         }
         egui::CentralPanel::default().show(ctx, |ui| match self.screen {
             Screen::Main => match self.tab {
