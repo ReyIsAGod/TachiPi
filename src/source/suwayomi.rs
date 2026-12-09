@@ -1,0 +1,281 @@
+//! Client for Suwayomi-Server (GraphQL API). Suwayomi hosts real Tachiyomi/Mihon extensions
+//! (Android APKs) on a desktop JVM; this is how Browse/Extensions reach them from native Rust.
+use super::*;
+use anyhow::anyhow;
+use serde_json::{json, Value};
+use std::sync::OnceLock;
+
+pub struct Suwayomi {
+    pub base: String,
+    pub sid: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExtInfo {
+    pub name: String,
+    pub pkg: String,
+    pub lang: String,
+    pub version: String,
+    pub installed: bool,
+    pub has_update: bool,
+    pub obsolete: bool,
+    pub nsfw: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct StoreInfo {
+    pub name: String,
+    pub url: String,
+}
+
+pub fn norm(base: &str) -> String {
+    base.trim().trim_end_matches('/').to_string()
+}
+
+fn gql_client() -> &'static reqwest::blocking::Client {
+    static C: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+    C.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .user_agent("TachiPi/0.1")
+            .timeout(std::time::Duration::from_secs(240)) // sources can be slow
+            .build()
+            .expect("http client")
+    })
+}
+
+/// Runs a GraphQL query/mutation and returns `data`. GraphQL-level errors become `Err`.
+pub fn gql(base: &str, query: &str, vars: Value) -> Result<Value> {
+    let resp: Value = gql_client()
+        .post(format!("{}/api/graphql", norm(base)))
+        .json(&json!({ "query": query, "variables": vars }))
+        .send()?
+        .error_for_status()?
+        .json()?;
+    if let Some(errs) = resp.get("errors").and_then(|e| e.as_array()).filter(|e| !e.is_empty()) {
+        let msg = errs[0]["message"].as_str().unwrap_or("GraphQL error");
+        return Err(anyhow!(msg.lines().next().unwrap_or(msg).to_string()));
+    }
+    Ok(resp["data"].clone())
+}
+
+const MANGA_FIELDS: &str = "id title thumbnailUrl description author artist genre status";
+const EXT_FIELDS: &str = "pkgName name lang versionName isInstalled hasUpdate isObsolete contentWarning";
+
+pub fn list_sources(base: &str) -> Result<Vec<SourceInfo>> {
+    let d = gql(base, "{ sources { nodes { id name lang supportsLatest contentWarning } } }", json!({}))?;
+    Ok(d["sources"]["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|s| {
+            let lang = jstr(&s["lang"]);
+            SourceInfo {
+                id: format!("tachidesk:{}", jstr(&s["id"])),
+                name: jstr(&s["name"]),
+                lang: if lang == "localsourcelang" { "local".into() } else { lang },
+                latest: s["supportsLatest"].as_bool().unwrap_or(false),
+                nsfw: s["contentWarning"] == "NSFW",
+            }
+        })
+        .collect())
+}
+
+fn parse_ext(e: &Value) -> ExtInfo {
+    ExtInfo {
+        name: jstr(&e["name"]),
+        pkg: jstr(&e["pkgName"]),
+        lang: jstr(&e["lang"]),
+        version: jstr(&e["versionName"]),
+        installed: e["isInstalled"].as_bool().unwrap_or(false),
+        has_update: e["hasUpdate"].as_bool().unwrap_or(false),
+        obsolete: e["isObsolete"].as_bool().unwrap_or(false),
+        nsfw: e["contentWarning"] == "NSFW",
+    }
+}
+
+/// Refreshes the list from the extension stores (falls back to the cached list when offline).
+pub fn list_extensions(base: &str) -> Result<Vec<ExtInfo>> {
+    let fresh = gql(base, &format!("mutation {{ fetchExtensions(input: {{}}) {{ extensions {{ {EXT_FIELDS} }} }} }}"), json!({}));
+    let list = match fresh {
+        Ok(d) => d["fetchExtensions"]["extensions"].clone(),
+        Err(_) => gql(base, &format!("{{ extensions {{ nodes {{ {EXT_FIELDS} }} }} }}"), json!({}))?["extensions"]["nodes"].clone(),
+    };
+    Ok(list.as_array().into_iter().flatten().map(parse_ext).collect())
+}
+
+/// action: "install" | "update" | "uninstall"
+pub fn extension_action(base: &str, pkg: &str, action: &str) -> Result<()> {
+    if !["install", "update", "uninstall"].contains(&action) {
+        return Err(anyhow!("unknown action"));
+    }
+    gql(
+        base,
+        &format!("mutation($id: String!) {{ updateExtension(input: {{ id: $id, patch: {{ {action}: true }} }}) {{ extension {{ pkgName }} }} }}"),
+        json!({ "id": pkg }),
+    )?;
+    Ok(())
+}
+
+pub fn list_stores(base: &str) -> Result<Vec<StoreInfo>> {
+    let d = gql(base, "{ extensionStores { nodes { name indexUrl } } }", json!({}))?;
+    Ok(d["extensionStores"]["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|s| StoreInfo { name: jstr(&s["name"]), url: jstr(&s["indexUrl"]) })
+        .collect())
+}
+
+pub fn add_store(base: &str, url: &str) -> Result<()> {
+    gql(base, "mutation($u: String!) { addExtensionStore(input: { indexUrl: $u }) { extensionStore { indexUrl } } }", json!({ "u": url.trim() }))?;
+    Ok(())
+}
+
+pub fn remove_store(base: &str, url: &str) -> Result<()> {
+    gql(base, "mutation($u: String!) { removeExtensionStore(input: { indexUrl: $u }) { extensionStore { indexUrl } } }", json!({ "u": url }))?;
+    Ok(())
+}
+
+/// Adds `default_url` when the server has no extension store yet.
+pub fn ensure_default_store(base: &str, default_url: &str) -> Result<()> {
+    if list_stores(base)?.is_empty() {
+        add_store(base, default_url)?;
+    }
+    Ok(())
+}
+
+impl Suwayomi {
+    pub fn new(base: &str, sid: &str) -> Self {
+        Self { base: norm(base), sid: sid.to_string() }
+    }
+
+    fn abs(&self, u: &str) -> String {
+        if u.starts_with("http") { u.to_string() } else { format!("{}{}", self.base, u) }
+    }
+
+    fn parse(&self, m: &Value) -> MangaEntry {
+        let status = jstr(&m["status"]).to_lowercase().replace('_', " ");
+        let mut chars = status.chars();
+        let status = chars.next().map(|c| c.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default();
+        MangaEntry {
+            key: jstr(&m["id"]),
+            title: jstr(&m["title"]),
+            cover: m["thumbnailUrl"].as_str().filter(|s| !s.is_empty()).map(|u| self.abs(u)),
+            description: jstr(&m["description"]),
+            author: jstr(&m["author"]),
+            artist: jstr(&m["artist"]),
+            genres: m["genre"].as_array().into_iter().flatten().map(jstr).collect(),
+            status: if status == "Unknown" { String::new() } else { status },
+        }
+    }
+
+    fn list(&self, kind: &str, page: u32, query: Option<&str>) -> Result<Listing> {
+        let d = gql(
+            &self.base,
+            &format!("mutation($s: LongString!, $t: FetchSourceMangaType!, $p: Int!, $q: String) {{ fetchSourceManga(input: {{ source: $s, type: $t, page: $p, query: $q }}) {{ hasNextPage mangas {{ {MANGA_FIELDS} }} }} }}"),
+            json!({ "s": self.sid, "t": kind, "p": page.max(1), "q": query }),
+        )?;
+        let r = &d["fetchSourceManga"];
+        Ok((r["mangas"].as_array().into_iter().flatten().map(|m| self.parse(m)).collect(), r["hasNextPage"].as_bool().unwrap_or(false)))
+    }
+
+    fn id(key: &str) -> Result<i64> {
+        key.parse::<i64>().map_err(|_| anyhow!("bad id {key}"))
+    }
+}
+
+impl Source for Suwayomi {
+    fn name(&self) -> String {
+        format!("Suwayomi source {}", self.sid)
+    }
+    fn popular(&self, page: u32) -> Result<Listing> {
+        self.list("POPULAR", page, None)
+    }
+    fn latest(&self, page: u32) -> Result<Listing> {
+        self.list("LATEST", page, None)
+    }
+    fn search(&self, q: &str, page: u32) -> Result<Listing> {
+        self.list("SEARCH", page, Some(q))
+    }
+    fn details(&self, key: &str) -> Result<MangaEntry> {
+        let d = gql(
+            &self.base,
+            &format!("mutation($id: Int!) {{ fetchMangaAndChapters(input: {{ id: $id, fetchManga: true, fetchChapters: false }}) {{ manga {{ {MANGA_FIELDS} }} }} }}"),
+            json!({ "id": Self::id(key)? }),
+        )?;
+        Ok(self.parse(&d["fetchMangaAndChapters"]["manga"]))
+    }
+    fn chapters(&self, key: &str) -> Result<Vec<ChapterEntry>> {
+        let d = gql(
+            &self.base,
+            "mutation($id: Int!) { fetchMangaAndChapters(input: { id: $id, fetchManga: false, fetchChapters: true }) { chapters { id name chapterNumber scanlator uploadDate sourceOrder } } }",
+            json!({ "id": Self::id(key)? }),
+        )?;
+        let mut out: Vec<(i64, ChapterEntry)> = d["fetchMangaAndChapters"]["chapters"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| {
+                (
+                    c["sourceOrder"].as_i64().unwrap_or(0),
+                    ChapterEntry {
+                        key: jstr(&c["id"]),
+                        name: jstr(&c["name"]),
+                        number: c["chapterNumber"].as_f64().unwrap_or(-1.0),
+                        scanlator: jstr(&c["scanlator"]),
+                        date: jstr(&c["uploadDate"]).parse::<i64>().unwrap_or(0) / 1000,
+                    },
+                )
+            })
+            .collect();
+        out.sort_by(|a, b| b.0.cmp(&a.0)); // highest source order = newest first
+        Ok(out.into_iter().map(|x| x.1).collect())
+    }
+    fn pages(&self, _manga_key: &str, chapter_key: &str) -> Result<Vec<String>> {
+        let d = gql(
+            &self.base,
+            "mutation($c: Int!) { fetchChapterPages(input: { chapterId: $c }) { pages } }",
+            json!({ "c": Self::id(chapter_key)? }),
+        )?;
+        Ok(d["fetchChapterPages"]["pages"].as_array().into_iter().flatten().map(|p| self.abs(&jstr(p))).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Needs a real Suwayomi-Server on 127.0.0.1:4567 with a series in its "Local source".
+    /// See tools/live_test.sh.
+    #[test]
+    #[ignore]
+    fn live_server() {
+        let b = "http://127.0.0.1:4567";
+        ensure_default_store(b, "https://raw.githubusercontent.com/keiyoushi/extensions/repo/index.min.json").unwrap();
+        assert!(!list_stores(b).unwrap().is_empty());
+        let exts = list_extensions(b).unwrap();
+        assert!(exts.len() > 100, "got {}", exts.len());
+        let md = exts.iter().find(|e| e.pkg.ends_with(".all.mangadex")).expect("mangadex ext");
+        if !md.installed {
+            extension_action(b, &md.pkg, "install").unwrap();
+        }
+        let srcs = list_sources(b).unwrap();
+        assert!(srcs.iter().any(|s| s.id == "tachidesk:0" && s.lang == "local"));
+        assert!(srcs.iter().filter(|s| s.name == "MangaDex").count() > 5);
+        assert!(list_extensions(b).unwrap().iter().any(|e| e.pkg == md.pkg && e.installed));
+
+        let src = Suwayomi::new(b, "0");
+        let (items, _) = src.popular(1).unwrap();
+        assert_eq!(items[0].title, "TestManga");
+        assert!(items[0].cover.as_deref().unwrap().starts_with("http://127.0.0.1:4567/api/v1/manga/"));
+        assert_eq!(src.search("Test", 1).unwrap().0.len(), 1);
+        assert!(src.details(&items[0].key).is_ok());
+        let ch = src.chapters(&items[0].key).unwrap();
+        assert_eq!(ch.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Chapter 2", "Chapter 1"]);
+        let pages = src.pages(&items[0].key, &ch[0].key).unwrap();
+        assert_eq!(pages.len(), 3);
+        let bytes = client().get(&pages[0]).send().unwrap().bytes().unwrap();
+        assert_eq!(&bytes[..4], b"\x89PNG");
+        extension_action(b, &md.pkg, "uninstall").unwrap();
+    }
+}

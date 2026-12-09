@@ -1,0 +1,360 @@
+//! Chapter downloads, laid out exactly like TachiyomiJ2K so the folder can be synced with Android:
+//!   <root>/<Source name (LANG)>/<manga title>/<[scanlator_]chapter name>/001.jpg   (or <chapter>.cbz)
+use crate::source::{client, Source};
+use anyhow::{anyhow, Result};
+use std::cmp::Ordering;
+use std::collections::HashSet;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AO};
+use std::sync::Mutex;
+
+pub const TMP_SUFFIX: &str = "_tmp";
+const SEP: char = '\u{1}';
+
+#[derive(Default)]
+pub struct Progress {
+    pub done: AtomicUsize,
+    pub total: AtomicUsize,
+    pub cancel: AtomicBool,
+}
+
+/// Port of DiskUtil.buildValidFilename.
+pub fn valid_filename(s: &str) -> String {
+    let name = s.trim_matches(|c| c == '.' || c == ' ');
+    if name.is_empty() {
+        return "(invalid)".into();
+    }
+    let mut out = String::new();
+    let mut units = 0;
+    for c in name.chars() {
+        units += c.len_utf16();
+        if units > 240 {
+            break;
+        }
+        let bad = (c as u32) < 0x20 || matches!(c, '"' | '*' | '/' | ':' | '<' | '>' | '?' | '\\' | '|' | '\u{7f}');
+        out.push(if bad { '_' } else { c });
+    }
+    out
+}
+
+pub fn chapter_dir_name(scanlator: &str, name: &str, include_blank: bool) -> String {
+    valid_filename(&if !scanlator.trim().is_empty() {
+        format!("{scanlator}_{name}")
+    } else {
+        format!("{}{}", if include_blank { "_" } else { "" }, name)
+    })
+}
+
+pub fn valid_chapter_names(scanlator: &str, name: &str) -> Vec<String> {
+    let mut v = vec![chapter_dir_name(scanlator, name, false), chapter_dir_name(scanlator, name, true), valid_filename(name)];
+    v.dedup();
+    let mut seen = HashSet::new();
+    v.retain(|x| seen.insert(x.clone()));
+    v
+}
+
+pub fn manga_dir(root: &Path, source_dir: &str, title: &str) -> PathBuf {
+    root.join(source_dir).join(valid_filename(title))
+}
+
+pub fn ensure_root(root: &Path) -> Result<()> {
+    std::fs::create_dir_all(root)?;
+    let nm = root.join(".nomedia");
+    if !nm.exists() {
+        std::fs::File::create(nm)?;
+    }
+    Ok(())
+}
+
+fn listing(mdir: &Path) -> Vec<String> {
+    std::fs::read_dir(mdir)
+        .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).collect())
+        .unwrap_or_default()
+}
+
+/// Existing chapter dir or .cbz (case-insensitive, like Tachiyomi's findFile(.., true)).
+pub fn find_chapter(mdir: &Path, scanlator: &str, name: &str) -> Option<PathBuf> {
+    let files = listing(mdir);
+    for n in valid_chapter_names(scanlator, name) {
+        for cand in [n.clone(), format!("{n}.cbz")] {
+            if let Some(f) = files.iter().find(|f| f.to_lowercase() == cand.to_lowercase()) {
+                return Some(mdir.join(f));
+            }
+        }
+    }
+    None
+}
+
+/// Which of the given (id, scanlator, name) chapters exist on disk. One directory read for all.
+pub fn downloaded_set(mdir: &Path, chapters: &[(i64, String, String)]) -> HashSet<i64> {
+    let files: HashSet<String> = listing(mdir).into_iter().map(|f| f.to_lowercase()).collect();
+    chapters
+        .iter()
+        .filter(|(_, s, n)| {
+            valid_chapter_names(s, n).iter().any(|x| {
+                let x = x.to_lowercase();
+                files.contains(&x) || files.contains(&format!("{x}.cbz"))
+            })
+        })
+        .map(|c| c.0)
+        .collect()
+}
+
+pub fn delete_chapter(mdir: &Path, scanlator: &str, name: &str) -> Result<()> {
+    if let Some(p) = find_chapter(mdir, scanlator, name) {
+        if p.is_dir() {
+            std::fs::remove_dir_all(p)?;
+        } else {
+            std::fs::remove_file(p)?;
+        }
+    }
+    Ok(())
+}
+
+fn is_image(name: &str) -> bool {
+    let l = name.to_lowercase();
+    ["jpg", "jpeg", "png", "webp", "gif", "bmp", "avif"].iter().any(|e| l.ends_with(&format!(".{e}")))
+}
+
+fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (x.peek().copied(), y.peek().copied()) {
+            (None, None) => return Ordering::Equal,
+            (None, _) => return Ordering::Less,
+            (_, None) => return Ordering::Greater,
+            (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
+                let (mut n1, mut n2) = (String::new(), String::new());
+                while let Some(c) = x.peek().copied().filter(|c| c.is_ascii_digit()) { n1.push(c); x.next(); }
+                while let Some(c) = y.peek().copied().filter(|c| c.is_ascii_digit()) { n2.push(c); y.next(); }
+                let (t1, t2) = (n1.trim_start_matches('0'), n2.trim_start_matches('0'));
+                let o = t1.len().cmp(&t2.len()).then(t1.cmp(t2));
+                if o != Ordering::Equal { return o; }
+            }
+            (Some(c), Some(d)) => {
+                let o = c.to_lowercase().cmp(d.to_lowercase());
+                if o != Ordering::Equal { return o; }
+                x.next();
+                y.next();
+            }
+        }
+    }
+}
+
+/// Page "URLs" for a downloaded chapter: `file:<path>` or `cbz:<zip>\u{1}<entry>`.
+pub fn local_pages(path: &Path) -> Result<Vec<String>> {
+    let mut v: Vec<String> = if path.is_dir() {
+        listing(path).into_iter().filter(|n| is_image(n) && !n.ends_with(".part")).collect()
+    } else {
+        let ar = zip::ZipArchive::new(std::fs::File::open(path)?)?;
+        ar.file_names().filter(|n| is_image(n)).map(String::from).collect()
+    };
+    v.sort_by(|a, b| natural_cmp(a, b));
+    Ok(v
+        .into_iter()
+        .map(|n| if path.is_dir() { format!("file:{}", path.join(&n).display()) } else { format!("cbz:{}{SEP}{n}", path.display()) })
+        .collect())
+}
+
+pub fn read_local(url: &str) -> Result<Vec<u8>> {
+    if let Some(p) = url.strip_prefix("file:") {
+        return Ok(std::fs::read(p)?);
+    }
+    let rest = url.strip_prefix("cbz:").ok_or_else(|| anyhow!("not a local page"))?;
+    let (zip_path, entry) = rest.split_once(SEP).ok_or_else(|| anyhow!("bad cbz page"))?;
+    let mut ar = zip::ZipArchive::new(std::fs::File::open(zip_path)?)?;
+    let mut f = ar.by_name(entry)?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+fn image_ext(bytes: &[u8]) -> &'static str {
+    match image::guess_format(bytes) {
+        Ok(image::ImageFormat::Png) => "png",
+        Ok(image::ImageFormat::WebP) => "webp",
+        Ok(image::ImageFormat::Gif) => "gif",
+        _ => "jpg",
+    }
+}
+
+fn fetch(url: &str) -> Result<Vec<u8>> {
+    let mut last = anyhow!("no attempt");
+    for _ in 0..3 {
+        match client().get(url).send().and_then(|r| r.error_for_status()).and_then(|r| r.bytes()) {
+            Ok(b) if !b.is_empty() => return Ok(b.to_vec()),
+            Ok(_) => last = anyhow!("empty image"),
+            Err(e) => last = e.into(),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(600));
+    }
+    Err(last)
+}
+
+fn page_exists(dir: &Path, n: usize) -> bool {
+    let prefix = format!("{n:03}.");
+    listing(dir).iter().any(|f| f.starts_with(&prefix) && !f.ends_with(".part"))
+}
+
+/// Downloads one chapter into `<mdir>/<dirname>_tmp`, then renames it (or zips it to .cbz).
+/// A failed/paused job keeps its _tmp folder so a retry resumes where it stopped.
+pub fn download_chapter(src: &dyn Source, mkey: &str, ckey: &str, mdir: &Path, dirname: &str, cbz: bool, prog: &Progress) -> Result<()> {
+    let pages = src.pages(mkey, ckey)?;
+    if pages.is_empty() {
+        return Err(anyhow!("chapter has no pages"));
+    }
+    prog.total.store(pages.len(), AO::SeqCst);
+    prog.done.store(0, AO::SeqCst);
+    if let Some(root) = mdir.parent().and_then(|p| p.parent()) {
+        ensure_root(root)?;
+    }
+    let tmp = mdir.join(format!("{dirname}{TMP_SUFFIX}"));
+    std::fs::create_dir_all(&tmp)?;
+
+    let next = AtomicUsize::new(0);
+    let err: Mutex<Option<String>> = Mutex::new(None);
+    std::thread::scope(|s| {
+        for _ in 0..3 {
+            s.spawn(|| loop {
+                if prog.cancel.load(AO::SeqCst) || err.lock().unwrap().is_some() {
+                    break;
+                }
+                let i = next.fetch_add(1, AO::SeqCst);
+                if i >= pages.len() {
+                    break;
+                }
+                if page_exists(&tmp, i + 1) {
+                    prog.done.fetch_add(1, AO::SeqCst);
+                    continue;
+                }
+                let res = fetch(&pages[i]).and_then(|b| {
+                    let name = format!("{:03}.{}", i + 1, image_ext(&b));
+                    let part = tmp.join(format!("{name}.part"));
+                    std::fs::write(&part, &b)?;
+                    std::fs::rename(&part, tmp.join(name))?;
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => { prog.done.fetch_add(1, AO::SeqCst); }
+                    Err(e) => { *err.lock().unwrap() = Some(format!("page {}: {e}", i + 1)); }
+                }
+            });
+        }
+    });
+    if prog.cancel.load(AO::SeqCst) {
+        return Err(anyhow!("cancelled"));
+    }
+    if let Some(e) = err.into_inner().unwrap() {
+        return Err(anyhow!(e));
+    }
+
+    if cbz {
+        let zip_tmp = mdir.join(format!("{dirname}.cbz{TMP_SUFFIX}"));
+        {
+            let mut zw = zip::ZipWriter::new(std::fs::File::create(&zip_tmp)?);
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            let mut names = listing(&tmp);
+            names.sort_by(|a, b| natural_cmp(a, b));
+            for n in names.iter().filter(|n| is_image(n)) {
+                zw.start_file(n.as_str(), opts)?;
+                zw.write_all(&std::fs::read(tmp.join(n))?)?;
+            }
+            zw.finish()?;
+        }
+        std::fs::rename(&zip_tmp, mdir.join(format!("{dirname}.cbz")))?;
+        std::fs::remove_dir_all(&tmp)?;
+    } else {
+        let dest = mdir.join(dirname);
+        if dest.exists() {
+            std::fs::remove_dir_all(&dest)?;
+        }
+        std::fs::rename(&tmp, &dest)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::{ChapterEntry, Listing, MangaEntry};
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    #[test]
+    fn filenames_match_android() {
+        assert_eq!(valid_filename("What?: A/B*"), "What__ A_B_");
+        assert_eq!(valid_filename("..  "), "(invalid)");
+        assert_eq!(chapter_dir_name("Group", "Ch.1: Start", false), "Group_Ch.1_ Start");
+        assert_eq!(chapter_dir_name("", "Ch.1", false), "Ch.1");
+        assert_eq!(chapter_dir_name("", "Ch.1", true), "_Ch.1");
+    }
+
+    #[test]
+    fn natural_sort() {
+        let mut v = vec!["10.jpg", "2.jpg", "001.jpg"];
+        v.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(v, ["001.jpg", "2.jpg", "10.jpg"]);
+    }
+
+    struct Fake(String);
+    impl Source for Fake {
+        fn name(&self) -> String { "fake".into() }
+        fn popular(&self, _: u32) -> Result<Listing> { unimplemented!() }
+        fn latest(&self, _: u32) -> Result<Listing> { unimplemented!() }
+        fn search(&self, _: &str, _: u32) -> Result<Listing> { unimplemented!() }
+        fn details(&self, _: &str) -> Result<MangaEntry> { unimplemented!() }
+        fn chapters(&self, _: &str) -> Result<Vec<ChapterEntry>> { unimplemented!() }
+        fn pages(&self, _: &str, _: &str) -> Result<Vec<String>> {
+            Ok((0..3).map(|i| format!("{}/p{i}.png", self.0)).collect())
+        }
+    }
+
+    fn serve_png() -> String {
+        let mut png = Vec::new();
+        image::DynamicImage::new_rgb8(4, 4).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let (mut s, png) = (s, png.clone());
+                std::thread::spawn(move || {
+                    let mut b = [0u8; 2048];
+                    let _ = s.read(&mut b);
+                    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", png.len());
+                    let _ = s.write_all(&png);
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn download_dir_and_cbz() {
+        let base = serve_png();
+        let root = std::env::temp_dir().join(format!("tachipi-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mdir = manga_dir(&root, "MangaDex (EN)", "My: Manga");
+        let name = chapter_dir_name("Grp", "Ch.1", false);
+        download_chapter(&Fake(base.clone()), "m", "c", &mdir, &name, false, &Progress::default()).unwrap();
+        assert!(root.join(".nomedia").exists());
+        assert!(root.join("MangaDex (EN)/My_ Manga/Grp_Ch.1/001.png").exists());
+        assert!(root.join("MangaDex (EN)/My_ Manga/Grp_Ch.1/003.png").exists());
+        assert!(!mdir.join("Grp_Ch.1_tmp").exists());
+        let set = downloaded_set(&mdir, &[(1, "Grp".into(), "Ch.1".into()), (2, "".into(), "Ch.2".into())]);
+        assert_eq!(set, HashSet::from([1]));
+        let pages = local_pages(&find_chapter(&mdir, "Grp", "Ch.1").unwrap()).unwrap();
+        assert_eq!(pages.len(), 3);
+        assert!(!read_local(&pages[0]).unwrap().is_empty());
+
+        download_chapter(&Fake(base), "m", "c", &mdir, "Ch.2", true, &Progress::default()).unwrap();
+        let cbz = mdir.join("Ch.2.cbz");
+        assert!(cbz.exists() && !mdir.join("Ch.2_tmp").exists());
+        let pages = local_pages(&find_chapter(&mdir, "", "Ch.2").unwrap()).unwrap();
+        assert_eq!(pages.len(), 3);
+        assert!(!read_local(&pages[2]).unwrap().is_empty());
+        delete_chapter(&mdir, "", "Ch.2").unwrap();
+        assert!(!cbz.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

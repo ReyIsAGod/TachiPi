@@ -1,0 +1,420 @@
+//! Downloads, starts and stops a private Suwayomi-Server so Tachiyomi extensions work without
+//! the user running anything by hand. The server runs hidden, bound to 127.0.0.1 only.
+use anyhow::{anyhow, Result};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// The Suwayomi release this app was built and tested against (its GraphQL API changes between majors).
+pub const VERSION: &str = "v2.4.2373";
+pub const PORT: u16 = 4567;
+pub const DEFAULT_STORE: &str = "https://raw.githubusercontent.com/keiyoushi/extensions/repo/index.min.json";
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status {
+    NotInstalled,
+    Installing { msg: String, frac: f32 },
+    Stopped,
+    Starting,
+    Running,
+    Failed(String),
+}
+
+pub struct ServerManager {
+    status: Arc<Mutex<Status>>,
+    child: Arc<Mutex<Option<Child>>>,
+    stop_requested: Arc<AtomicBool>,
+    root: PathBuf,
+    ctx: egui::Context,
+}
+
+fn set(status: &Arc<Mutex<Status>>, ctx: &egui::Context, s: Status) {
+    *status.lock().unwrap() = s;
+    ctx.request_repaint();
+}
+
+fn find_java(install: &Path) -> Option<PathBuf> {
+    let name = if cfg!(windows) { "java.exe" } else { "java" };
+    let direct = install.join("jre").join("bin").join(name);
+    if direct.exists() {
+        return Some(direct);
+    }
+    // macOS bundles nest the JRE one or two folders deeper
+    fn walk(dir: &Path, name: &str, depth: u32) -> Option<PathBuf> {
+        if depth == 0 {
+            return None;
+        }
+        for e in fs::read_dir(dir).ok()?.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if p.file_name().map(|n| n == "bin").unwrap_or(false) && p.join(name).exists() {
+                    return Some(p.join(name));
+                }
+                if let Some(f) = walk(&p, name, depth - 1) {
+                    return Some(f);
+                }
+            }
+        }
+        None
+    }
+    walk(&install.join("jre"), name, 6)
+}
+
+pub fn asset_suffix() -> Result<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => Ok("windows-x64.zip"),
+        ("linux", "x86_64") => Ok("linux-x64.tar.gz"),
+        ("macos", "aarch64") => Ok("macOS-arm64.tar.gz"),
+        ("macos", "x86_64") => Ok("macOS-x64.tar.gz"),
+        (o, a) => Err(anyhow!("there is no bundled Suwayomi build for {o}/{a}; run your own server and choose \"My own server\" in Settings")),
+    }
+}
+
+pub fn is_up(base: &str) -> bool {
+    let Ok(c) = reqwest::blocking::Client::builder().timeout(Duration::from_secs(2)).build() else { return false };
+    c.post(format!("{base}/api/graphql"))
+        .json(&serde_json::json!({ "query": "{ __typename }" }))
+        .send()
+        .and_then(|r| r.text())
+        .map(|t| t.contains("Query"))
+        .unwrap_or(false)
+}
+
+struct CountingReader<R> {
+    inner: R,
+    count: u64,
+    total: u64,
+    last: Instant,
+    status: Arc<Mutex<Status>>,
+    ctx: egui::Context,
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.count += n as u64;
+        if self.last.elapsed() > Duration::from_millis(250) {
+            self.last = Instant::now();
+            let f = if self.total > 0 { self.count as f32 / self.total as f32 } else { 0.0 };
+            set(&self.status, &self.ctx, Status::Installing { msg: "Unpacking…".into(), frac: 0.8 + 0.2 * f });
+        }
+        Ok(n)
+    }
+}
+
+impl ServerManager {
+    pub fn new(ctx: egui::Context) -> Self {
+        let root = dirs::data_dir().unwrap_or_else(|| ".".into()).join("TachiPi");
+        Self::with_root(root, ctx)
+    }
+
+    pub fn with_root(root: PathBuf, ctx: egui::Context) -> Self {
+        let m = Self {
+            status: Arc::new(Mutex::new(Status::NotInstalled)),
+            child: Arc::new(Mutex::new(None)),
+            stop_requested: Arc::new(AtomicBool::new(false)),
+            root,
+            ctx,
+        };
+        if m.installed() {
+            *m.status.lock().unwrap() = Status::Stopped;
+        }
+        m
+    }
+
+    pub fn status(&self) -> Status {
+        self.status.lock().unwrap().clone()
+    }
+    pub fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{PORT}")
+    }
+    pub fn install_dir(&self) -> PathBuf {
+        self.root.join("suwayomi")
+    }
+    pub fn data_dir(&self) -> PathBuf {
+        self.root.join("suwayomi-data")
+    }
+    pub fn log_path(&self) -> PathBuf {
+        self.root.join("suwayomi.log")
+    }
+    pub fn installed(&self) -> bool {
+        let d = self.install_dir();
+        find_java(&d).is_some() && d.join("bin").join("Suwayomi-Server.jar").exists()
+    }
+
+    /// Notices a server that died on its own.
+    pub fn check(&self) {
+        let mut slot = self.child.lock().unwrap();
+        if let Some(c) = slot.as_mut() {
+            if let Ok(Some(code)) = c.try_wait() {
+                *slot = None;
+                if *self.status.lock().unwrap() == Status::Running {
+                    set(&self.status, &self.ctx, Status::Failed(format!("The extension server stopped unexpectedly ({code}). See {}", self.log_path().display())));
+                }
+            }
+        }
+    }
+
+    pub fn install(&self) {
+        if matches!(self.status(), Status::Installing { .. } | Status::Starting | Status::Running) {
+            return;
+        }
+        set(&self.status, &self.ctx, Status::Installing { msg: "Preparing…".into(), frac: 0.0 });
+        let (status, ctx, root) = (self.status.clone(), self.ctx.clone(), self.root.clone());
+        std::thread::spawn(move || {
+            match do_install(&root, &status, &ctx) {
+                Ok(()) => set(&status, &ctx, Status::Stopped),
+                Err(e) => {
+                    let _ = fs::remove_dir_all(root.join("suwayomi"));
+                    let _ = fs::remove_dir_all(root.join("extract-tmp"));
+                    let _ = fs::remove_file(root.join("download.part"));
+                    set(&status, &ctx, Status::Failed(format!("Install failed: {e}")));
+                }
+            }
+        });
+    }
+
+    /// Starts the server (or attaches to one that is already answering on the port).
+    pub fn start(&self) {
+        if matches!(self.status(), Status::Installing { .. } | Status::Starting | Status::Running) {
+            return;
+        }
+        if !self.installed() {
+            set(&self.status, &self.ctx, Status::NotInstalled);
+            return;
+        }
+        self.stop_requested.store(false, Ordering::SeqCst);
+        set(&self.status, &self.ctx, Status::Starting);
+        let (status, ctx, child, stop) = (self.status.clone(), self.ctx.clone(), self.child.clone(), self.stop_requested.clone());
+        let (install, data, log) = (self.install_dir(), self.data_dir(), self.log_path());
+        let base = self.base_url();
+        std::thread::spawn(move || {
+            if is_up(&base) {
+                set(&status, &ctx, Status::Running);
+                return;
+            }
+            match spawn_server(&install, &data, &log) {
+                Err(e) => set(&status, &ctx, Status::Failed(format!("Could not start the server: {e}"))),
+                Ok(c) => {
+                    *child.lock().unwrap() = Some(c);
+                    let started = Instant::now();
+                    loop {
+                        if stop.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        if is_up(&base) {
+                            set(&status, &ctx, Status::Running);
+                            return;
+                        }
+                        if let Some(c) = child.lock().unwrap().as_mut() {
+                            if let Ok(Some(code)) = c.try_wait() {
+                                let tail = log_tail(&log);
+                                set(&status, &ctx, Status::Failed(format!("The server exited ({code}). {tail}")));
+                                return;
+                            }
+                        }
+                        if started.elapsed() > Duration::from_secs(240) {
+                            set(&status, &ctx, Status::Failed(format!("The server did not start within 4 minutes. See {}", log.display())));
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn stop(&self) {
+        self.stop_requested.store(true, Ordering::SeqCst);
+        if let Some(mut c) = self.child.lock().unwrap().take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        let s = if self.installed() { Status::Stopped } else { Status::NotInstalled };
+        if !matches!(self.status(), Status::Installing { .. }) {
+            set(&self.status, &self.ctx, s);
+        }
+    }
+}
+
+fn log_tail(log: &Path) -> String {
+    let t = fs::read_to_string(log).unwrap_or_default();
+    let lines: Vec<&str> = t.lines().rev().take(4).collect();
+    format!("Log: {}", lines.into_iter().rev().collect::<Vec<_>>().join(" | "))
+}
+
+fn spawn_server(install: &Path, data: &Path, log: &Path) -> Result<Child> {
+    let java = find_java(install).ok_or_else(|| anyhow!("Java runtime not found in {}", install.display()))?;
+    fs::create_dir_all(data)?;
+    let out = File::create(log)?;
+    let err = out.try_clone()?;
+    let p = |k: &str, v: &str| format!("-Dsuwayomi.tachidesk.config.server.{k}={v}");
+    let mut cmd = Command::new(java);
+    cmd.current_dir(install)
+        .arg(p("rootDir", &data.to_string_lossy()))
+        .arg(p("ip", "127.0.0.1"))
+        .arg(p("port", &PORT.to_string()))
+        .arg(p("initialOpenInBrowserEnabled", "false"))
+        .arg(p("systemTrayEnabled", "false"))
+        .arg(p("webUIEnabled", "false"));
+    // Advanced: extra JVM options, e.g. a custom trust store behind a corporate proxy.
+    if let Ok(extra) = std::env::var("TACHIPI_JAVA_OPTS") {
+        cmd.args(extra.split_whitespace());
+    }
+    cmd.args(["-jar", "bin/Suwayomi-Server.jar"]).stdin(Stdio::null()).stdout(Stdio::from(out)).stderr(Stdio::from(err));
+    #[cfg(target_os = "linux")]
+    {
+        let so = install.join("bin").join("catch_abort.so");
+        if so.exists() {
+            cmd.env("LD_PRELOAD", so);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    Ok(cmd.spawn()?)
+}
+
+fn do_install(root: &Path, status: &Arc<Mutex<Status>>, ctx: &egui::Context) -> Result<()> {
+    let suffix = asset_suffix()?;
+    let url = std::env::var("TACHIPI_SUWAYOMI_URL")
+        .unwrap_or_else(|_| format!("https://github.com/Suwayomi/Suwayomi-Server/releases/download/{VERSION}/Suwayomi-Server-{VERSION}-{suffix}"));
+    fs::create_dir_all(root)?;
+    let archive = root.join("download.part");
+    let tmp = root.join("extract-tmp");
+    let install = root.join("suwayomi");
+    let _ = fs::remove_dir_all(&tmp);
+    let _ = fs::remove_dir_all(&install);
+
+    // download (0% - 80%)
+    let client = reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(30)).timeout(None).user_agent("TachiPi/0.1").build()?;
+    let mut resp = client.get(&url).send()?.error_for_status()?;
+    let total = resp.content_length().unwrap_or(0);
+    {
+        let mut f = File::create(&archive)?;
+        let mut buf = vec![0u8; 256 * 1024];
+        let (mut done, mut last) = (0u64, Instant::now());
+        loop {
+            let n = resp.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            f.write_all(&buf[..n])?;
+            done += n as u64;
+            if last.elapsed() > Duration::from_millis(250) {
+                last = Instant::now();
+                let frac = if total > 0 { done as f32 / total as f32 * 0.8 } else { 0.0 };
+                set(status, ctx, Status::Installing { msg: format!("Downloading… {} / {} MB", done >> 20, total >> 20), frac });
+            }
+        }
+        if total > 0 && done < total {
+            return Err(anyhow!("download was cut short"));
+        }
+    }
+
+    // unpack into a temp folder, then move the single top-level folder into place (80% - 100%)
+    fs::create_dir_all(&tmp)?;
+    set(status, ctx, Status::Installing { msg: "Unpacking…".into(), frac: 0.8 });
+    if url.ends_with(".zip") {
+        let mut ar = zip::ZipArchive::new(File::open(&archive)?)?;
+        let n = ar.len();
+        for i in 0..n {
+            let mut f = ar.by_index(i)?;
+            let Some(rel) = f.enclosed_name() else { continue };
+            let out = tmp.join(rel);
+            if f.is_dir() {
+                fs::create_dir_all(&out)?;
+            } else {
+                if let Some(p) = out.parent() {
+                    fs::create_dir_all(p)?;
+                }
+                std::io::copy(&mut f, &mut File::create(&out)?)?;
+                #[cfg(unix)]
+                if let Some(m) = f.unix_mode() {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&out, fs::Permissions::from_mode(m));
+                }
+            }
+            if i % 100 == 0 {
+                set(status, ctx, Status::Installing { msg: "Unpacking…".into(), frac: 0.8 + 0.2 * (i as f32 / n as f32) });
+            }
+        }
+    } else {
+        let f = File::open(&archive)?;
+        let rd = CountingReader { total: f.metadata()?.len(), inner: f, count: 0, last: Instant::now(), status: status.clone(), ctx: ctx.clone() };
+        let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(rd));
+        ar.set_preserve_permissions(true);
+        ar.unpack(&tmp)?;
+    }
+    let mut dirs: Vec<PathBuf> = fs::read_dir(&tmp)?.flatten().map(|e| e.path()).collect();
+    let top = if dirs.len() == 1 && dirs[0].is_dir() { dirs.remove(0) } else { tmp.clone() };
+    fs::rename(&top, &install)?;
+    let _ = fs::remove_dir_all(&tmp);
+    let _ = fs::remove_file(&archive);
+    fs::write(install.join(".version"), VERSION)?;
+    if find_java(&install).is_none() || !install.join("bin").join("Suwayomi-Server.jar").exists() {
+        return Err(anyhow!("the downloaded package has an unexpected layout"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Real install + start + stop. Downloads ~330 MB. Run via tools/live_test.sh.
+    #[test]
+    #[ignore]
+    fn install_start_stop() {
+        let root = std::env::temp_dir().join(format!("tachipi-srv-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let m = ServerManager::with_root(root.clone(), egui::Context::default());
+        assert_eq!(m.status(), Status::NotInstalled);
+        m.install();
+        let t = Instant::now();
+        while matches!(m.status(), Status::Installing { .. }) {
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(t.elapsed() < Duration::from_secs(200), "install timed out");
+        }
+        assert_eq!(m.status(), Status::Stopped, "{:?}", m.status());
+        assert!(m.installed());
+        m.start();
+        let t = Instant::now();
+        while m.status() == Status::Starting {
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(t.elapsed() < Duration::from_secs(120));
+        }
+        assert_eq!(m.status(), Status::Running, "{}", log_tail(&m.log_path()));
+        assert!(is_up(&m.base_url()));
+        crate::source::suwayomi::ensure_default_store(&m.base_url(), DEFAULT_STORE).unwrap();
+        m.stop();
+        assert_eq!(m.status(), Status::Stopped);
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(!is_up(&m.base_url()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Verifies the Windows .zip package unpacks to the layout the launcher expects (runs on any OS).
+    #[test]
+    #[ignore]
+    fn windows_zip_layout() {
+        let root = std::env::temp_dir().join(format!("tachipi-zip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        std::env::set_var("TACHIPI_SUWAYOMI_URL", format!("https://github.com/Suwayomi/Suwayomi-Server/releases/download/{VERSION}/Suwayomi-Server-{VERSION}-windows-x64.zip"));
+        let status = Arc::new(Mutex::new(Status::NotInstalled));
+        let r = do_install(&root, &status, &egui::Context::default());
+        let inst = root.join("suwayomi");
+        // On non-Windows hosts the final java lookup (java vs java.exe) is expected to complain.
+        if cfg!(windows) { r.unwrap(); } else { assert!(r.is_err()); }
+        assert!(inst.join("jre/bin/java.exe").exists(), "missing java.exe");
+        assert!(inst.join("jre/bin/javaw.exe").exists());
+        assert!(inst.join("bin/Suwayomi-Server.jar").exists(), "missing server jar");
+        let _ = fs::remove_dir_all(&root);
+    }
+}

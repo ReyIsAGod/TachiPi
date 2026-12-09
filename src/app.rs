@@ -1,0 +1,1806 @@
+use crate::covers;
+use crate::downloads::{self, Progress};
+use crate::db::{Chapter, Db, HistoryRow, LibManga, Manga};
+use crate::source::mangadex::MangaDex;
+use crate::server::{self, ServerManager, Status as SrvStatus};
+use crate::source::suwayomi::{self, ExtInfo, StoreInfo, Suwayomi};
+use crate::source::{fmt_date, Listing, MangaEntry, Source, SourceInfo, ChapterEntry};
+use anyhow::Result;
+use egui::{pos2, vec2, Color32, ColorImage, Key, Rect, RichText, Sense, TextureHandle};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering as AO;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+
+const MAX_INFLIGHT: usize = 6;
+const CARD_W: f32 = 150.0;
+const CARD_H: f32 = 215.0;
+
+enum Msg {
+    Sources(Result<Vec<SourceInfo>>),
+    Exts(Result<Vec<ExtInfo>>),
+    ExtDone(String, Result<()>),
+    List(u64, Result<Listing>),
+    Details(i64, Result<MangaEntry>),
+    Chapters(i64, Result<Vec<ChapterEntry>>),
+    Updated(i64, Result<Vec<ChapterEntry>>),
+    Pages(i64, Result<Vec<String>>),
+    Img(String, Result<ColorImage>),
+    DlDone(u64, Result<()>),
+    MetaRefreshed(i64, bool, Result<(MangaEntry, bool)>), // id, part of a library-wide refresh, (details, cover re-downloaded)
+    StoreReady(Result<()>),
+    Stores(Result<Vec<StoreInfo>>),
+    StoreDone(Result<()>),
+}
+
+enum Img {
+    Loading,
+    Ready(TextureHandle),
+    Failed,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Tab { Library, History, Browse, Downloads, Settings }
+#[derive(PartialEq, Clone, Copy)]
+enum BrowseTab { Sources, Extensions }
+#[derive(PartialEq, Clone, Copy)]
+enum Mode { Popular, Latest, Search }
+#[derive(PartialEq, Clone, Copy)]
+enum Sort { Title, Unread, LastRead, Added }
+#[derive(PartialEq, Clone, Copy)]
+enum Screen { Main, Manga, Reader }
+#[derive(PartialEq, Clone, Copy)]
+enum ReadMode { Paged, Webtoon }
+
+enum DlState { Queued, Running, Failed(String) }
+
+struct DlJob {
+    id: u64,
+    chapter_id: i64,
+    manga_title: String,
+    chapter_name: String,
+    src: Arc<dyn Source>,
+    mkey: String,
+    ckey: String,
+    mdir: PathBuf,
+    dirname: String,
+    cbz: bool,
+    prog: Arc<Progress>,
+    state: DlState,
+}
+
+struct Reader {
+    chapters: Vec<Chapter>, // newest first
+    idx: usize,
+    pages: Vec<String>,
+    loading: bool,
+    error: Option<String>,
+    page: usize,
+    start_page: usize,
+    mode: ReadMode,
+    rtl: bool,
+    dual: bool,
+    custom: bool, // has per-series overrides
+    last_visible: usize,
+    scroll_to: Option<usize>,
+}
+
+pub struct App {
+    db: Db,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    ctx: egui::Context,
+    tab: Tab,
+    screen: Screen,
+    toast: String,
+    // library
+    lib: Vec<LibManga>,
+    lib_query: String,
+    sort: Sort,
+    only_unread: bool,
+    updating: usize,
+    history: Vec<HistoryRow>,
+    // browse
+    browse_tab: BrowseTab,
+    sources: Vec<SourceInfo>,
+    sources_loading: bool,
+    source_filter: String,
+    exts: Vec<ExtInfo>,
+    exts_loading: bool,
+    ext_filter: String,
+    ext_busy: Vec<String>,
+    cur_source: Option<SourceInfo>,
+    mode: Mode,
+    query: String,
+    page: u32,
+    results: Vec<MangaEntry>,
+    has_next: bool,
+    list_loading: bool,
+    list_req: u64,
+    list_err: Option<String>,
+    // manga screen
+    manga: Option<Manga>,
+    mchapters: Vec<Chapter>,
+    manga_loading: bool,
+    back_to: Screen,
+    // reader
+    reader: Option<Reader>,
+    // images
+    images: HashMap<String, (Img, bool)>,
+    inflight: usize,
+    queue: VecDeque<(String, bool)>,
+    // settings
+    server: String,
+    default_mode: ReadMode,
+    default_rtl: bool,
+    default_dual: bool,
+    // metadata refresh
+    meta_pending: usize,
+    meta_total: usize,
+    meta_failed: usize,
+    // extension server
+    srv: ServerManager,
+    manage_server: bool,
+    last_srv: SrvStatus,
+    stores: Vec<StoreInfo>,
+    store_input: String,
+    src_lang: String,
+    // downloads
+    dl_dir: String,
+    dl_cbz: bool,
+    dl_queue: Vec<DlJob>,
+    dl_running: bool,
+    dl_paused: bool,
+    dl_next_id: u64,
+    downloaded: HashSet<i64>,
+}
+
+fn setup_fonts(ctx: &egui::Context) {
+    let paths = [
+        "C:\\Windows\\Fonts\\YuGothM.ttc", "C:\\Windows\\Fonts\\msyh.ttc", "C:\\Windows\\Fonts\\malgun.ttf",
+        "/System/Library/Fonts/PingFang.ttc", "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    ];
+    for p in paths {
+        if let Ok(bytes) = std::fs::read(p) {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.font_data.insert("cjk".into(), egui::FontData::from_owned(bytes));
+            for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                fonts.families.get_mut(&fam).unwrap().push("cjk".into());
+            }
+            ctx.set_fonts(fonts);
+            break;
+        }
+    }
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        setup_fonts(&cc.egui_ctx);
+        let db = Db::open().expect("open database");
+        let (tx, rx) = channel();
+        let server = db.setting("server").unwrap_or_else(|| "http://127.0.0.1:4567".into());
+        let default_mode = if db.setting("mode").as_deref() == Some("webtoon") { ReadMode::Webtoon } else { ReadMode::Paged };
+        let default_rtl = db.setting("rtl").as_deref() == Some("1");
+        let default_dual = db.setting("dual").as_deref() != Some("0");
+        let dl_dir = db.setting("dl_dir").unwrap_or_else(|| {
+            dirs::document_dir().unwrap_or_else(|| ".".into()).join("TachiyomiJ2K").join("downloads").to_string_lossy().to_string()
+        });
+        let manage_server = db.setting("manage_server").as_deref() != Some("0");
+        let src_lang = db.setting("src_lang").unwrap_or_else(|| "en".into());
+        let dl_cbz = db.setting("dl_cbz").as_deref() == Some("1");
+        let mut app = Self {
+            lib: db.library(), history: db.history(), db, tx, rx, ctx: cc.egui_ctx.clone(),
+            tab: Tab::Library, screen: Screen::Main, toast: String::new(),
+            lib_query: String::new(), sort: Sort::Title, only_unread: false, updating: 0,
+            browse_tab: BrowseTab::Sources, sources: vec![], sources_loading: false, source_filter: String::new(),
+            exts: vec![], exts_loading: false, ext_filter: String::new(), ext_busy: vec![],
+            cur_source: None, mode: Mode::Popular, query: String::new(), page: 1, results: vec![],
+            has_next: false, list_loading: false, list_req: 0, list_err: None,
+            manga: None, mchapters: vec![], manga_loading: false, back_to: Screen::Main,
+            reader: None, images: HashMap::new(), inflight: 0, queue: VecDeque::new(),
+            server, default_mode, default_rtl, default_dual,
+            meta_pending: 0, meta_total: 0, meta_failed: 0,
+            srv: ServerManager::new(cc.egui_ctx.clone()), manage_server, last_srv: SrvStatus::NotInstalled,
+            stores: vec![], store_input: String::new(), src_lang,
+            dl_dir, dl_cbz, dl_queue: vec![], dl_running: false, dl_paused: false, dl_next_id: 0, downloaded: HashSet::new(),
+        };
+        if app.manage_server && app.srv.installed() {
+            app.srv.start();
+        }
+        app.last_srv = app.srv.status();
+        app.load_sources();
+        app
+    }
+
+    // ---------- plumbing ----------
+    fn spawn<F: FnOnce() -> Msg + Send + 'static>(&self, f: F) {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+            ctx.request_repaint();
+        });
+    }
+
+    /// URL of the Suwayomi server in use: the managed one, or the user's own.
+    fn base(&self) -> String {
+        if self.manage_server { self.srv.base_url() } else { self.server.clone() }
+    }
+
+    fn server_ready(&self) -> bool {
+        !self.manage_server || self.srv.status() == SrvStatus::Running
+    }
+
+    fn source(&self, id: &str) -> Option<Arc<dyn Source>> {
+        if id == "mangadex" {
+            return Some(Arc::new(MangaDex));
+        }
+        id.strip_prefix("tachidesk:").map(|sid| Arc::new(Suwayomi::new(&self.base(), sid)) as Arc<dyn Source>)
+    }
+
+    fn builtin_sources() -> Vec<SourceInfo> {
+        vec![SourceInfo { id: "mangadex".into(), name: "MangaDex".into(), lang: "en".into(), latest: true, nsfw: false }]
+    }
+
+    fn load_sources(&mut self) {
+        if !self.server_ready() {
+            self.sources = Self::builtin_sources();
+            self.sources_loading = false;
+            return;
+        }
+        self.sources_loading = true;
+        let base = self.base();
+        self.spawn(move || Msg::Sources(suwayomi::list_sources(&base)));
+    }
+
+    fn load_exts(&mut self) {
+        if !self.server_ready() {
+            return;
+        }
+        self.exts_loading = true;
+        let base = self.base();
+        self.spawn(move || Msg::Exts(suwayomi::list_extensions(&base)));
+    }
+
+    fn load_stores(&mut self) {
+        if !self.server_ready() {
+            self.stores.clear();
+            return;
+        }
+        let base = self.base();
+        self.spawn(move || Msg::Stores(suwayomi::list_stores(&base)));
+    }
+
+    /// Called once each time the managed server becomes reachable.
+    fn on_server_up(&mut self) {
+        self.retry_failed_images();
+        let base = self.base();
+        // The Keiyoushi repository is added once, on first run; removing it later sticks.
+        let done = self.db.setting("default_store_done").as_deref() == Some("1");
+        self.spawn(move || Msg::StoreReady(if done { Ok(()) } else { suwayomi::add_store(&base, server::DEFAULT_STORE) }));
+    }
+
+    fn refresh_lib(&mut self) {
+        self.lib = self.db.library();
+        self.history = self.db.history();
+    }
+
+    fn request_image(&mut self, url: &str, cover: bool) {
+        if self.images.contains_key(url) {
+            return;
+        }
+        self.images.insert(url.to_string(), (Img::Loading, cover));
+        if self.inflight < MAX_INFLIGHT {
+            self.start_image(url.to_string(), cover);
+        } else {
+            self.queue.push_back((url.to_string(), cover));
+        }
+    }
+
+    fn start_image(&mut self, url: String, cover: bool) {
+        self.inflight += 1;
+        self.spawn(move || {
+            let r = (|| -> Result<ColorImage> {
+                let fetch = |u: &str| -> Result<Vec<u8>> { Ok(crate::source::client().get(u).send()?.error_for_status()?.bytes()?.to_vec()) };
+                let bytes: Vec<u8> = if url.starts_with("file:") || url.starts_with("cbz:") {
+                    downloads::read_local(&url)?
+                } else if cover {
+                    // cache first, so covers work offline; refreshing overwrites the cache entry
+                    match covers::read(&url) {
+                        Some(b) => b,
+                        None => {
+                            let b = fetch(&url)?;
+                            covers::write(&url, &b);
+                            b
+                        }
+                    }
+                } else {
+                    fetch(&url)?
+                };
+                let mut img = match image::load_from_memory(&bytes) {
+                    Ok(i) => i,
+                    Err(e) => {
+                        if cover { covers::remove(&url); } // corrupt cache entry: refetch next time
+                        return Err(e.into());
+                    }
+                };
+                if cover {
+                    img = img.thumbnail(300, 450);
+                } else if img.width() > 1800 {
+                    img = img.resize(1800, u32::MAX, image::imageops::FilterType::Triangle);
+                }
+                let rgba = img.to_rgba8();
+                Ok(ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()))
+            })();
+            Msg::Img(url, r)
+        });
+    }
+
+    fn tex(&mut self, url: &str, cover: bool) -> Option<TextureHandle> {
+        match self.images.get(url) {
+            Some((Img::Ready(t), _)) => Some(t.clone()),
+            Some(_) => None,
+            None => {
+                self.request_image(url, cover);
+                None
+            }
+        }
+    }
+
+    fn poll(&mut self) {
+        while let Ok(m) = self.rx.try_recv() {
+            match m {
+                Msg::Sources(r) => {
+                    self.sources_loading = false;
+                    let mut v = Self::builtin_sources();
+                    match r {
+                        Ok(s) => v.extend(s),
+                        Err(_) => {}
+                    }
+                    self.db.save_sources(&v);
+                    self.sources = v;
+                }
+                Msg::Exts(r) => {
+                    self.exts_loading = false;
+                    match r {
+                        Ok(mut e) => {
+                            e.sort_by(|a, b| b.installed.cmp(&a.installed).then(a.lang.cmp(&b.lang)).then(a.name.cmp(&b.name)));
+                            self.exts = e;
+                        }
+                        Err(e) => self.toast = format!("Extension list failed (is Suwayomi-Server running?): {e}"),
+                    }
+                }
+                Msg::ExtDone(pkg, r) => {
+                    self.ext_busy.retain(|p| *p != pkg);
+                    if let Err(e) = r {
+                        self.toast = format!("Extension action failed: {e}");
+                    }
+                    self.load_exts();
+                    self.load_sources();
+                }
+                Msg::List(req, r) => {
+                    if req != self.list_req {
+                        continue;
+                    }
+                    self.list_loading = false;
+                    match r {
+                        Ok((items, next)) => {
+                            self.list_err = None;
+                            self.results.extend(items);
+                            self.has_next = next;
+                        }
+                        Err(e) => self.list_err = Some(e.to_string()),
+                    }
+                }
+                Msg::Details(id, r) => {
+                    if let Ok(e) = r {
+                        self.apply_details(id, &e);
+                    }
+                }
+                Msg::MetaRefreshed(id, bulk, r) => {
+                    if bulk {
+                        self.meta_pending = self.meta_pending.saturating_sub(1);
+                    }
+                    match r {
+                        Ok((e, cover_updated)) => {
+                            let old_cover = self.db.manga(id).and_then(|m| m.cover);
+                            self.apply_details(id, &e);
+                            if cover_updated {
+                                // the cache now holds the fresh image: drop the old texture so it reloads
+                                for u in [e.cover.clone(), old_cover].into_iter().flatten() {
+                                    self.images.remove(&u);
+                                }
+                            }
+                        }
+                        Err(_) if bulk => self.meta_failed += 1,
+                        Err(e) => self.toast = format!("Refresh failed: {e}"),
+                    }
+                    if bulk && self.meta_pending == 0 {
+                        self.toast = if self.meta_failed == 0 {
+                            format!("Refreshed {} titles", self.meta_total)
+                        } else {
+                            format!("Refreshed {} of {} titles ({} failed — offline or source error)", self.meta_total - self.meta_failed, self.meta_total, self.meta_failed)
+                        };
+                    }
+                }
+                Msg::Chapters(id, r) => {
+                    if self.manga.as_ref().map(|m| m.id) == Some(id) {
+                        self.manga_loading = false;
+                    }
+                    match r {
+                        Ok(c) => {
+                            let _ = self.db.save_chapters(id, &c);
+                            if self.manga.as_ref().map(|m| m.id) == Some(id) {
+                                self.mchapters = self.db.chapters(id);
+                                self.scan_downloaded();
+                            }
+                        }
+                        Err(e) => self.toast = format!("Chapter fetch failed: {e}"),
+                    }
+                    self.refresh_lib();
+                }
+                Msg::Updated(id, r) => {
+                    self.updating = self.updating.saturating_sub(1);
+                    if let Ok(c) = r {
+                        let _ = self.db.save_chapters(id, &c);
+                    }
+                    if self.updating == 0 {
+                        self.toast = "Library updated".into();
+                    }
+                    self.refresh_lib();
+                }
+                Msg::Pages(cid, r) => {
+                    if let Some(rd) = self.reader.as_mut() {
+                        if rd.chapters.get(rd.idx).map(|c| c.id) == Some(cid) {
+                            rd.loading = false;
+                            match r {
+                                Ok(p) if p.is_empty() => rd.error = Some("This chapter has no pages".into()),
+                                Ok(p) => {
+                                    let start = rd.start_page.min(p.len() - 1);
+                                    rd.page = if rd.dual && rd.mode == ReadMode::Paged { clamp_cur(p.len(), start, true) } else { start };
+                                    rd.scroll_to = Some(rd.page);
+                                    rd.pages = p;
+                                }
+                                Err(e) => rd.error = Some(e.to_string()),
+                            }
+                        }
+                    }
+                }
+                Msg::StoreReady(r) => {
+                    match r {
+                        Ok(()) => self.db.set_setting("default_store_done", "1"),
+                        Err(e) => self.toast = format!("Could not add the extension repository: {e}"),
+                    }
+                    self.load_stores();
+                    self.load_sources();
+                    self.load_exts();
+                }
+                Msg::Stores(r) => {
+                    if let Ok(v) = r { self.stores = v; }
+                }
+                Msg::StoreDone(r) => {
+                    if let Err(e) = r {
+                        self.toast = format!("Repository change failed: {e}");
+                    }
+                    self.load_stores();
+                    self.load_exts();
+                    self.load_sources();
+                }
+                Msg::DlDone(id, r) => {
+                    self.dl_running = false;
+                    if let Some(pos) = self.dl_queue.iter().position(|j| j.id == id) {
+                        let cancelled = self.dl_queue[pos].prog.cancel.load(AO::SeqCst);
+                        match r {
+                            Ok(()) => { self.dl_queue.remove(pos); }
+                            Err(_) if cancelled && self.dl_paused => {
+                                let j = &mut self.dl_queue[pos];
+                                j.prog = Arc::new(Progress::default());
+                                j.state = DlState::Queued;
+                            }
+                            Err(_) if cancelled => { self.dl_queue.remove(pos); }
+                            Err(e) => self.dl_queue[pos].state = DlState::Failed(e.to_string()),
+                        }
+                    }
+                    self.scan_downloaded();
+                    self.pump_downloads();
+                }
+                Msg::Img(url, r) => {
+                    self.inflight = self.inflight.saturating_sub(1);
+                    let cover = self.images.get(&url).map(|x| x.1).unwrap_or(false);
+                    match r {
+                        Ok(ci) => {
+                            let t = self.ctx.load_texture(&url, ci, egui::TextureOptions::LINEAR);
+                            self.images.insert(url, (Img::Ready(t), cover));
+                        }
+                        Err(_) => {
+                            self.images.insert(url, (Img::Failed, cover));
+                        }
+                    }
+                    while self.inflight < MAX_INFLIGHT {
+                        match self.queue.pop_front() {
+                            Some((u, c)) => {
+                                if self.images.contains_key(&u) {
+                                    self.start_image(u, c);
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---------- downloads ----------
+    fn source_dir_name(&self, id: &str) -> Option<String> {
+        if id == "mangadex" {
+            return Some("MangaDex (EN)".into());
+        }
+        let (n, l) = self.sources.iter().find(|s| s.id == id).map(|s| (s.name.clone(), s.lang.clone())).or_else(|| self.db.source_info(id))?;
+        Some(format!("{} ({})", n, l.to_uppercase()))
+    }
+
+    fn manga_dl_dir(&self, m: &Manga) -> Option<PathBuf> {
+        Some(downloads::manga_dir(&PathBuf::from(&self.dl_dir), &self.source_dir_name(&m.source)?, &m.title))
+    }
+
+    fn chapter_path(&self, m: &Manga, ch: &Chapter) -> Option<PathBuf> {
+        downloads::find_chapter(&self.manga_dl_dir(m)?, &ch.scanlator, &ch.name)
+    }
+
+    fn scan_downloaded(&mut self) {
+        self.downloaded.clear();
+        if let Some(m) = &self.manga {
+            if let Some(dir) = self.manga_dl_dir(m) {
+                let list: Vec<_> = self.mchapters.iter().map(|c| (c.id, c.scanlator.clone(), c.name.clone())).collect();
+                self.downloaded = downloads::downloaded_set(&dir, &list);
+            }
+        }
+    }
+
+    fn queue_download(&mut self, chs: Vec<Chapter>) {
+        let Some(m) = self.manga.clone() else { return };
+        let Some(src) = self.source(&m.source) else { return };
+        let Some(mdir) = self.manga_dl_dir(&m) else {
+            self.toast = "Unknown source folder name — open Browse once so source names load.".into();
+            return;
+        };
+        let mut added = 0;
+        for c in chs {
+            if self.downloaded.contains(&c.id) || self.dl_queue.iter().any(|j| j.chapter_id == c.id) {
+                continue;
+            }
+            self.dl_next_id += 1;
+            self.dl_queue.push(DlJob {
+                id: self.dl_next_id, chapter_id: c.id, manga_title: m.title.clone(), chapter_name: c.name.clone(),
+                src: src.clone(), mkey: m.key.clone(), ckey: c.key.clone(), mdir: mdir.clone(),
+                dirname: downloads::chapter_dir_name(&c.scanlator, &c.name, false), cbz: self.dl_cbz,
+                prog: Arc::new(Progress::default()), state: DlState::Queued,
+            });
+            added += 1;
+        }
+        if added > 0 {
+            self.toast = format!("Queued {added} chapter(s)");
+        }
+        self.pump_downloads();
+    }
+
+    fn pump_downloads(&mut self) {
+        if self.dl_running || self.dl_paused {
+            return;
+        }
+        let Some(j) = self.dl_queue.iter_mut().find(|j| matches!(j.state, DlState::Queued)) else { return };
+        j.state = DlState::Running;
+        let (id, src, mk, ck, dir, name, cbz, prog) = (j.id, j.src.clone(), j.mkey.clone(), j.ckey.clone(), j.mdir.clone(), j.dirname.clone(), j.cbz, j.prog.clone());
+        self.dl_running = true;
+        self.spawn(move || Msg::DlDone(id, downloads::download_chapter(&*src, &mk, &ck, &dir, &name, cbz, &prog)));
+    }
+
+    fn set_paused(&mut self, paused: bool) {
+        self.dl_paused = paused;
+        if paused {
+            for j in self.dl_queue.iter().filter(|j| matches!(j.state, DlState::Running)) {
+                j.prog.cancel.store(true, AO::SeqCst);
+            }
+        } else {
+            self.pump_downloads();
+        }
+    }
+
+    fn cancel_download(&mut self, id: u64) {
+        if let Some(pos) = self.dl_queue.iter().position(|j| j.id == id) {
+            if matches!(self.dl_queue[pos].state, DlState::Running) {
+                self.dl_queue[pos].prog.cancel.store(true, AO::SeqCst); // removed when the worker returns
+            } else {
+                self.dl_queue.remove(pos);
+            }
+        }
+    }
+
+    fn delete_download(&mut self, ch: &Chapter) {
+        if let Some(m) = self.manga.clone() {
+            if let Some(dir) = self.manga_dl_dir(&m) {
+                if let Err(e) = downloads::delete_chapter(&dir, &ch.scanlator, &ch.name) {
+                    self.toast = format!("Delete failed: {e}");
+                }
+            }
+        }
+        self.scan_downloaded();
+    }
+
+    // ---------- actions ----------
+    fn open_source(&mut self, s: SourceInfo) {
+        self.cur_source = Some(s);
+        self.mode = Mode::Popular;
+        self.query.clear();
+        self.fetch_list(true);
+    }
+
+    fn fetch_list(&mut self, reset: bool) {
+        let Some(info) = self.cur_source.clone() else { return };
+        let Some(src) = self.source(&info.id) else { return };
+        if reset {
+            self.results.clear();
+            self.page = 1;
+            self.has_next = false;
+        } else {
+            self.page += 1;
+        }
+        self.list_req += 1;
+        let (req, page, mode, q) = (self.list_req, self.page, self.mode, self.query.clone());
+        self.list_loading = true;
+        self.list_err = None;
+        self.spawn(move || {
+            Msg::List(req, match mode {
+                Mode::Popular => src.popular(page),
+                Mode::Latest => src.latest(page),
+                Mode::Search => src.search(&q, page),
+            })
+        });
+    }
+
+    fn open_manga(&mut self, id: i64, from: Screen) {
+        self.manga = self.db.manga(id);
+        self.mchapters = self.db.chapters(id);
+        self.scan_downloaded();
+        self.back_to = from;
+        self.screen = Screen::Manga;
+        self.fetch_manga(id, false);
+    }
+
+    fn fetch_manga(&mut self, id: i64, with_cover: bool) {
+        let Some(m) = self.manga.clone() else { return };
+        let Some(src) = self.source(&m.source) else { return };
+        self.manga_loading = true;
+        let key = m.key.clone();
+        let s2 = src.clone();
+        let k2 = key.clone();
+        if with_cover {
+            let cur = m.cover.clone();
+            self.spawn(move || Msg::MetaRefreshed(id, false, refresh_meta(&*s2, &k2, cur)));
+        } else {
+            self.spawn(move || Msg::Details(id, s2.details(&k2)));
+        }
+        self.spawn(move || Msg::Chapters(id, src.chapters(&key)));
+    }
+
+    fn open_entry(&mut self, e: &MangaEntry) {
+        let Some(info) = self.cur_source.clone() else { return };
+        if let Ok(id) = self.db.upsert_manga(&info.id, e) {
+            self.open_manga(id, Screen::Main);
+        }
+    }
+
+    /// Saves refreshed metadata. If the title changed, the download folder is renamed to match
+    /// (like Tachiyomi does) so existing downloads stay attached to the series.
+    fn apply_details(&mut self, id: i64, e: &MangaEntry) {
+        let old = self.db.manga(id);
+        self.db.update_details(id, e);
+        if let Some(o) = old {
+            if !e.title.is_empty() && o.title != e.title {
+                let mut renamed = o.clone();
+                renamed.title = e.title.clone();
+                if let (Some(from), Some(to)) = (self.manga_dl_dir(&o), self.manga_dl_dir(&renamed)) {
+                    if from.exists() && !to.exists() {
+                        let _ = std::fs::rename(from, to);
+                    }
+                }
+            }
+        }
+        if self.manga.as_ref().map(|m| m.id) == Some(id) {
+            self.manga = self.db.manga(id);
+            self.scan_downloaded();
+        }
+        self.refresh_lib();
+    }
+
+    /// Covers that failed (e.g. while offline) are retried instead of staying broken for the session.
+    fn retry_failed_images(&mut self) {
+        self.images.retain(|_, v| !matches!(v.0, Img::Failed));
+    }
+
+    /// Re-fetches details and re-downloads the cover of every library series, one at a time.
+    fn refresh_library_meta(&mut self) {
+        if self.meta_pending > 0 {
+            return;
+        }
+        let mut jobs = vec![];
+        for m in self.db.library() {
+            if let Some(full) = self.db.manga(m.id) {
+                if let Some(src) = self.source(&full.source) {
+                    jobs.push((m.id, src, full.key, full.cover));
+                }
+            }
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        self.meta_pending = jobs.len();
+        self.meta_total = jobs.len();
+        self.meta_failed = 0;
+        self.retry_failed_images();
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            for (id, src, key, cover) in jobs {
+                let r = refresh_meta(&*src, &key, cover);
+                let _ = tx.send(Msg::MetaRefreshed(id, true, r));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn update_library(&mut self) {
+        if self.updating > 0 {
+            return;
+        }
+        for m in self.db.library() {
+            let Some(full) = self.db.manga(m.id) else { continue };
+            let Some(src) = self.source(&full.source) else { continue };
+            self.updating += 1;
+            let (id, key) = (m.id, full.key);
+            self.spawn(move || Msg::Updated(id, src.chapters(&key)));
+        }
+        if self.updating > 0 {
+            self.toast = format!("Updating {} titles…", self.updating);
+        }
+    }
+
+    fn open_reader(&mut self, chapter_idx: usize) {
+        let Some(m) = self.manga.clone() else { return };
+        let Some(ch) = self.mchapters.get(chapter_idx).cloned() else { return };
+        let (mode, rtl, dual, custom) = match self.db.manga_reader(m.id) {
+            Some((md, r, d)) => (if md == "webtoon" { ReadMode::Webtoon } else { ReadMode::Paged }, r, d, true),
+            None => (self.default_mode, self.default_rtl, self.default_dual, false),
+        };
+        self.reader = Some(Reader {
+            chapters: self.mchapters.clone(), idx: chapter_idx, pages: vec![], loading: true, error: None,
+            page: 0, start_page: if ch.read { 0 } else { ch.last_page as usize },
+            mode, rtl, dual, custom, last_visible: 0, scroll_to: None,
+        });
+        self.screen = Screen::Reader;
+        self.load_chapter_pages(&m, &ch);
+    }
+
+    fn load_chapter_pages(&mut self, m: &Manga, ch: &Chapter) {
+        let Some(src) = self.source(&m.source) else { return };
+        let (mk, ck, cid) = (m.key.clone(), ch.key.clone(), ch.id);
+        let local = self.chapter_path(m, ch);
+        self.spawn(move || {
+            let offline = local.and_then(|p| downloads::local_pages(&p).ok()).filter(|v| !v.is_empty());
+            Msg::Pages(cid, match offline { Some(v) => Ok(v), None => src.pages(&mk, &ck) })
+        });
+    }
+
+    fn goto_chapter(&mut self, new_idx: usize, last_page: bool) {
+        let Some(m) = self.manga.clone() else { return };
+        let Some(rd) = self.reader.as_mut() else { return };
+        let Some(ch) = rd.chapters.get(new_idx).cloned() else { return };
+        rd.idx = new_idx;
+        rd.last_visible = 0;
+        rd.pages.clear();
+        rd.loading = true;
+        rd.error = None;
+        rd.page = 0;
+        rd.start_page = if last_page { usize::MAX } else { 0 };
+        self.images.retain(|_, v| v.1);
+        self.load_chapter_pages(&m, &ch);
+    }
+
+    fn close_reader(&mut self) {
+        self.reader = None;
+        self.images.retain(|_, v| v.1);
+        self.queue.clear();
+        if let Some(m) = &self.manga {
+            self.mchapters = self.db.chapters(m.id);
+        }
+        self.refresh_lib();
+        self.screen = Screen::Manga;
+    }
+
+    fn save_progress(&mut self) {
+        if let Some(rd) = &self.reader {
+            if let Some(ch) = rd.chapters.get(rd.idx) {
+                let done = !rd.pages.is_empty() && rd.last_visible + 1 >= rd.pages.len();
+                self.db.set_progress(ch.id, rd.page as i64, done);
+            }
+        }
+    }
+
+    // ---------- widgets ----------
+    /// Cover grid; returns clicked index.
+    fn grid(&mut self, ui: &mut egui::Ui, items: &[(Option<String>, String, i64)]) -> Option<usize> {
+        let mut clicked = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(12.0, 14.0);
+            for (i, (cover, title, badge)) in items.iter().enumerate() {
+                let (rect, resp) = ui.allocate_exact_size(vec2(CARD_W, CARD_H + 34.0), Sense::click());
+                let cover_rect = Rect::from_min_size(rect.min, vec2(CARD_W, CARD_H));
+                let p = ui.painter();
+                p.rect_filled(cover_rect, 6.0, Color32::from_gray(40));
+                if ui.is_rect_visible(rect) {
+                    if let Some(url) = cover {
+                        if let Some(t) = self.tex(url, true) {
+                            let sz = t.size_vec2();
+                            let scale = (CARD_W / sz.x).max(CARD_H / sz.y);
+                            let (iw, ih) = (CARD_W / scale / sz.x, CARD_H / scale / sz.y);
+                            let uv = Rect::from_min_max(pos2((1.0 - iw) / 2.0, (1.0 - ih) / 2.0), pos2((1.0 + iw) / 2.0, (1.0 + ih) / 2.0));
+                            ui.painter().image(t.id(), cover_rect, uv, Color32::WHITE);
+                        }
+                    }
+                    let mut job = egui::text::LayoutJob::simple(title.clone(), egui::FontId::proportional(12.5), ui.visuals().text_color(), CARD_W);
+                    job.wrap.max_rows = 2;
+                    let g = ui.fonts(|f| f.layout_job(job));
+                    ui.painter().galley(rect.min + vec2(2.0, CARD_H + 4.0), g, Color32::WHITE);
+                    if *badge > 0 {
+                        let br = Rect::from_min_size(rect.min + vec2(6.0, 6.0), vec2(8.0 + 8.0 * (badge.to_string().len() as f32), 18.0));
+                        ui.painter().rect_filled(br, 4.0, Color32::from_rgb(40, 120, 220));
+                        ui.painter().text(br.center(), egui::Align2::CENTER_CENTER, badge.to_string(), egui::FontId::proportional(12.0), Color32::WHITE);
+                    }
+                }
+                if resp.hovered() {
+                    ui.painter().rect_stroke(cover_rect, 6.0, egui::Stroke::new(2.0_f32, Color32::from_rgb(90, 160, 255)));
+                }
+                if resp.clicked() {
+                    clicked = Some(i);
+                }
+            }
+        });
+        clicked
+    }
+
+    fn ui_library(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("Library");
+            ui.add(egui::TextEdit::singleline(&mut self.lib_query).hint_text("Search library…").desired_width(220.0));
+            egui::ComboBox::from_id_source("sort")
+                .selected_text(match self.sort { Sort::Title => "Title", Sort::Unread => "Unread", Sort::LastRead => "Last read", Sort::Added => "Date added" })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.sort, Sort::Title, "Title");
+                    ui.selectable_value(&mut self.sort, Sort::Unread, "Unread");
+                    ui.selectable_value(&mut self.sort, Sort::LastRead, "Last read");
+                    ui.selectable_value(&mut self.sort, Sort::Added, "Date added");
+                });
+            ui.checkbox(&mut self.only_unread, "Unread only");
+            if ui.add_enabled(self.updating == 0, egui::Button::new("⟳ Update library")).on_hover_text("Check for new chapters").clicked() {
+                self.update_library();
+            }
+            let label = if self.meta_pending > 0 {
+                format!("Refreshing {}/{}…", self.meta_total - self.meta_pending, self.meta_total)
+            } else {
+                "Refresh metadata & covers".to_string()
+            };
+            if ui.add_enabled(self.meta_pending == 0, egui::Button::new(label)).on_hover_text("Re-fetch details and re-download the cover of every series").clicked() {
+                self.refresh_library_meta();
+            }
+        });
+        ui.separator();
+        let q = self.lib_query.to_lowercase();
+        let mut items: Vec<LibManga> = self.lib.iter().filter(|m| (q.is_empty() || m.title.to_lowercase().contains(&q)) && (!self.only_unread || m.unread > 0)).cloned().collect();
+        match self.sort {
+            Sort::Title => items.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase())),
+            Sort::Unread => items.sort_by(|a, b| b.unread.cmp(&a.unread)),
+            Sort::LastRead => items.sort_by(|a, b| b.last_read.cmp(&a.last_read)),
+            Sort::Added => items.sort_by(|a, b| b.added.cmp(&a.added)),
+        }
+        if self.lib.is_empty() {
+            ui.add_space(40.0);
+            ui.vertical_centered(|ui| ui.label("Your library is empty. Use Browse to find a series and add it."));
+            return;
+        }
+        let cells: Vec<_> = items.iter().map(|m| (m.cover.clone(), m.title.clone(), m.unread)).collect();
+        let mut hit = None;
+        egui::ScrollArea::vertical().show(ui, |ui| hit = self.grid(ui, &cells));
+        if let Some(i) = hit {
+            self.open_manga(items[i].id, Screen::Main);
+        }
+    }
+
+    fn ui_history(&mut self, ui: &mut egui::Ui) {
+        ui.heading("History");
+        ui.separator();
+        let rows = self.history.clone();
+        let mut open = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for r in &rows {
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(vec2(50.0, 72.0), Sense::hover());
+                    ui.painter().rect_filled(rect, 4.0, Color32::from_gray(40));
+                    if let Some(t) = r.cover.as_ref().and_then(|u| self.tex(u, true)) {
+                        ui.painter().image(t.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                    }
+                    ui.vertical(|ui| {
+                        if ui.link(RichText::new(&r.title).strong()).clicked() {
+                            open = Some(r.manga_id);
+                        }
+                        ui.label(format!("{} — {}", r.chapter, fmt_date(r.read_at)));
+                    });
+                });
+                ui.add_space(4.0);
+            }
+            if rows.is_empty() {
+                ui.label("Nothing read yet.");
+            }
+        });
+        if let Some(id) = open {
+            self.open_manga(id, Screen::Main);
+        }
+    }
+
+    fn ui_server_banner(&mut self, ui: &mut egui::Ui) {
+        if !self.manage_server {
+            return;
+        }
+        match self.srv.status() {
+            SrvStatus::Running => return,
+            SrvStatus::NotInstalled => {
+                ui.group(|ui| {
+                    ui.label(RichText::new("Set up extensions").strong());
+                    ui.label("Tachiyomi extensions run through a helper called Suwayomi-Server. The app can download it once (about 330 MB) and then runs it silently in the background — nothing else to install or open.");
+                    if ui.button("Download and set up extensions").clicked() {
+                        self.srv.install();
+                    }
+                });
+            }
+            SrvStatus::Installing { msg, frac } => {
+                ui.add(egui::ProgressBar::new(frac).text(msg).desired_width(420.0));
+            }
+            SrvStatus::Stopped => {
+                ui.horizontal(|ui| {
+                    ui.label("The extension server is stopped.");
+                    if ui.button("Start").clicked() { self.srv.start(); }
+                });
+            }
+            SrvStatus::Starting => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Starting the extension server… the first start can take a minute.");
+                });
+            }
+            SrvStatus::Failed(e) => {
+                ui.colored_label(Color32::LIGHT_RED, e);
+                if ui.button("Try again").clicked() {
+                    if self.srv.installed() { self.srv.start(); } else { self.srv.install(); }
+                }
+            }
+        }
+        ui.separator();
+    }
+
+    fn ui_browse(&mut self, ui: &mut egui::Ui) {
+        if self.cur_source.is_some() {
+            self.ui_listing(ui);
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.heading("Browse");
+            ui.selectable_value(&mut self.browse_tab, BrowseTab::Sources, "Sources");
+            if ui.selectable_value(&mut self.browse_tab, BrowseTab::Extensions, "Extensions").clicked() && self.exts.is_empty() && !self.exts_loading {
+                self.load_exts();
+            }
+            if ui.button("⟳").on_hover_text("Reload from server").clicked() {
+                self.retry_failed_images();
+                self.load_sources();
+                if self.browse_tab == BrowseTab::Extensions { self.load_exts(); }
+            }
+        });
+        ui.separator();
+        self.ui_server_banner(ui);
+        match self.browse_tab {
+            BrowseTab::Sources => {
+                let langs: std::collections::BTreeSet<String> = self.sources.iter().map(|s| s.lang.clone()).filter(|l| l != "all").collect();
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.source_filter).hint_text("Filter sources…"));
+                    let before = self.src_lang.clone();
+                    egui::ComboBox::from_id_source("srclang")
+                        .selected_text(if self.src_lang == "*" { "All languages".to_string() } else { self.src_lang.to_uppercase() })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.src_lang, "*".to_string(), "All languages");
+                            for l in &langs { ui.selectable_value(&mut self.src_lang, l.clone(), l.to_uppercase()); }
+                        });
+                    if before != self.src_lang { self.db.set_setting("src_lang", &self.src_lang); }
+                    if self.sources_loading { ui.spinner(); }
+                });
+                if self.sources.len() <= 1 && !self.sources_loading && self.server_ready() {
+                    ui.weak("No extensions installed yet — open the Extensions tab and install some.");
+                }
+                let f = self.source_filter.to_lowercase();
+                let lang = self.src_lang.clone();
+                let list: Vec<SourceInfo> = self.sources.iter()
+                    .filter(|s| (lang == "*" || s.lang == lang || s.lang == "all" || s.lang == "local") && (f.is_empty() || s.name.to_lowercase().contains(&f)))
+                    .cloned().collect();
+                let mut pick = None;
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for s in &list {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(s.lang.to_uppercase()).monospace().weak());
+                            if ui.link(RichText::new(&s.name).size(15.0)).clicked() {
+                                pick = Some(s.clone());
+                            }
+                            if s.nsfw { ui.colored_label(Color32::LIGHT_RED, "18+"); }
+                        });
+                    }
+                });
+                if let Some(s) = pick { self.open_source(s); }
+            }
+            BrowseTab::Extensions => {
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.ext_filter).hint_text("Filter extensions (name or language)…"));
+                    if self.exts_loading { ui.spinner(); }
+                });
+                let f = self.ext_filter.to_lowercase();
+                let list: Vec<ExtInfo> = self.exts.iter().filter(|e| f.is_empty() || e.name.to_lowercase().contains(&f) || e.lang.to_lowercase() == f).cloned().collect();
+                let mut act: Option<(String, &'static str)> = None;
+                let row_h = ui.spacing().interact_size.y;
+                egui::ScrollArea::vertical().show_rows(ui, row_h, list.len(), |ui, range| {
+                    for e in &list[range] {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(e.lang.to_uppercase()).monospace().weak());
+                            ui.label(RichText::new(&e.name).strong());
+                            ui.weak(&e.version);
+                            if e.nsfw { ui.colored_label(Color32::LIGHT_RED, "18+"); }
+                            if e.obsolete { ui.colored_label(Color32::YELLOW, "obsolete"); }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if self.ext_busy.contains(&e.pkg) {
+                                    ui.spinner();
+                                } else if e.installed {
+                                    if ui.button("Uninstall").clicked() { act = Some((e.pkg.clone(), "uninstall")); }
+                                    if e.has_update && ui.button("Update").clicked() { act = Some((e.pkg.clone(), "update")); }
+                                } else if ui.button("Install").clicked() {
+                                    act = Some((e.pkg.clone(), "install"));
+                                }
+                            });
+                        });
+                    }
+                });
+                if list.is_empty() && !self.exts_loading && self.server_ready() {
+                    ui.weak("No extensions listed yet — press ⟳ above.");
+                }
+                if let Some((pkg, a)) = act {
+                    self.ext_busy.push(pkg.clone());
+                    let base = self.base();
+                    self.spawn(move || Msg::ExtDone(pkg.clone(), suwayomi::extension_action(&base, &pkg, a)));
+                }
+            }
+        }
+    }
+
+    fn ui_listing(&mut self, ui: &mut egui::Ui) {
+        let info = self.cur_source.clone().unwrap();
+        let mut refetch = false;
+        ui.horizontal(|ui| {
+            if ui.button("← Sources").clicked() {
+                self.cur_source = None;
+                self.results.clear();
+                self.list_req += 1;
+                return;
+            }
+            ui.heading(&info.name);
+            if ui.selectable_label(self.mode == Mode::Popular, "Popular").clicked() { self.mode = Mode::Popular; refetch = true; }
+            if info.latest && ui.selectable_label(self.mode == Mode::Latest, "Latest").clicked() { self.mode = Mode::Latest; refetch = true; }
+            let te = ui.add(egui::TextEdit::singleline(&mut self.query).hint_text("Search…").desired_width(240.0));
+            if (te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) || ui.button("🔍").clicked() {
+                if !self.query.trim().is_empty() { self.mode = Mode::Search; refetch = true; }
+            }
+            if self.list_loading { ui.spinner(); }
+        });
+        if refetch { self.fetch_list(true); }
+        ui.separator();
+        if let Some(e) = &self.list_err {
+            ui.colored_label(Color32::LIGHT_RED, format!("Error: {e}"));
+        }
+        let cells: Vec<_> = self.results.iter().map(|m| (m.cover.clone(), m.title.clone(), 0)).collect();
+        let mut hit = None;
+        let mut more = false;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            hit = self.grid(ui, &cells);
+            if self.has_next && !self.list_loading {
+                ui.add_space(8.0);
+                if ui.button("Load more").clicked() { more = true; }
+            }
+        });
+        if more { self.fetch_list(false); }
+        if let Some(i) = hit {
+            let e = self.results[i].clone();
+            self.open_entry(&e);
+        }
+    }
+
+    fn ui_manga(&mut self, ui: &mut egui::Ui) {
+        let Some(m) = self.manga.clone() else { self.screen = Screen::Main; return };
+        let mut read_idx = None;
+        ui.horizontal(|ui| {
+            if ui.button("← Back").clicked() {
+                self.screen = self.back_to;
+                self.refresh_lib();
+            }
+            if self.manga_loading { ui.spinner(); }
+        });
+        ui.separator();
+        ui.horizontal_top(|ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(170.0, 250.0), Sense::hover());
+            ui.painter().rect_filled(rect, 6.0, Color32::from_gray(40));
+            if let Some(t) = m.cover.as_ref().and_then(|u| self.tex(u, true)) {
+                ui.painter().image(t.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            }
+            ui.vertical(|ui| {
+                ui.heading(&m.title);
+                if !m.author.is_empty() { ui.label(format!("Author: {}{}", m.author, if m.artist.is_empty() || m.artist == m.author { String::new() } else { format!("  ·  Artist: {}", m.artist) })); }
+                if !m.status.is_empty() { ui.label(format!("Status: {}", m.status)); }
+                if !m.genres.is_empty() { ui.weak(&m.genres); }
+                ui.horizontal(|ui| {
+                    let label = if m.favorite { "★ In library" } else { "☆ Add to library" };
+                    if ui.button(label).clicked() {
+                        self.db.set_favorite(m.id, !m.favorite);
+                        self.manga = self.db.manga(m.id);
+                        self.refresh_lib();
+                    }
+                    if ui.button("⟳ Refresh").on_hover_text("Re-fetch details, cover and chapters").clicked() { self.fetch_manga(m.id, true); }
+                    if let Some(i) = self.mchapters.iter().rposition(|c| !c.read) {
+                        let any_progress = self.mchapters.iter().any(|c| c.read);
+                        if ui.button(if any_progress { "▶ Resume" } else { "▶ Start reading" }).clicked() { read_idx = Some(i); }
+                    }
+                    ui.menu_button("Download", |ui| {
+                        let oldest_first: Vec<Chapter> = self.mchapters.iter().rev().filter(|c| !c.read).cloned().collect();
+                        let mut pick: Option<Vec<Chapter>> = None;
+                        if ui.button("Next unread chapter").clicked() { pick = Some(oldest_first.iter().take(1).cloned().collect()); }
+                        if ui.button("Next 5 unread").clicked() { pick = Some(oldest_first.iter().take(5).cloned().collect()); }
+                        if ui.button("Next 10 unread").clicked() { pick = Some(oldest_first.iter().take(10).cloned().collect()); }
+                        if ui.button("All unread").clicked() { pick = Some(oldest_first.clone()); }
+                        if ui.button("All chapters").clicked() { pick = Some(self.mchapters.iter().rev().cloned().collect()); }
+                        if let Some(p) = pick { ui.close_menu(); self.queue_download(p); }
+                    });
+                    if ui.button("Mark all read").clicked() {
+                        self.db.mark_all(m.id, true);
+                        self.mchapters = self.db.chapters(m.id);
+                        self.refresh_lib();
+                    }
+                });
+                egui::ScrollArea::vertical().id_source("desc").max_height(130.0).show(ui, |ui| ui.label(&m.description));
+            });
+        });
+        ui.separator();
+        ui.label(RichText::new(format!("{} chapters", self.mchapters.len())).strong());
+        let chs = self.mchapters.clone();
+        let mut toggle = None;
+        let mut prev: Option<(usize, bool)> = None;
+        let mut dl: Option<Chapter> = None;
+        let mut del: Option<Chapter> = None;
+        egui::ScrollArea::vertical().id_source("chapters").show(ui, |ui| {
+            for (i, c) in chs.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    let mut txt = RichText::new(&c.name);
+                    if c.read { txt = txt.weak(); }
+                    if ui.link(txt).clicked() { read_idx = Some(i); }
+                    if !c.scanlator.is_empty() { ui.weak(format!("· {}", c.scanlator)); }
+                    if c.last_page > 0 && !c.read { ui.weak(format!("· page {}", c.last_page + 1)); }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.menu_button("More", |ui| {
+                            if ui.button(if c.read { "Mark as unread" } else { "Mark as read" }).clicked() { toggle = Some((c.id, !c.read)); ui.close_menu(); }
+                            if ui.button("Mark previous as read").on_hover_text("Marks every older chapter as read").clicked() { prev = Some((i, true)); ui.close_menu(); }
+                            if ui.button("Mark previous as unread").on_hover_text("Marks every older chapter as unread").clicked() { prev = Some((i, false)); ui.close_menu(); }
+                        });
+                        ui.weak(fmt_date(c.date));
+                        if self.downloaded.contains(&c.id) {
+                            if ui.small_button("Delete").clicked() { del = Some(c.clone()); }
+                            ui.colored_label(Color32::from_rgb(90, 200, 120), "Downloaded");
+                        } else if let Some(j) = self.dl_queue.iter().find(|j| j.chapter_id == c.id) {
+                            match &j.state {
+                                DlState::Queued => { ui.weak("Queued"); }
+                                DlState::Running => { ui.weak(format!("{}/{}", j.prog.done.load(AO::SeqCst), j.prog.total.load(AO::SeqCst))); }
+                                DlState::Failed(_) => { ui.colored_label(Color32::LIGHT_RED, "Failed"); }
+                            }
+                        } else if ui.small_button("Download").clicked() {
+                            dl = Some(c.clone());
+                        }
+                    });
+                });
+            }
+        });
+        if let Some((id, r)) = toggle {
+            self.db.mark_read(id, r);
+            self.mchapters = self.db.chapters(m.id);
+            self.refresh_lib();
+        }
+        if let Some((i, read)) = prev {
+            let ids = previous_ids(&self.mchapters, i);
+            self.db.mark_ids(&ids, read);
+            self.mchapters = self.db.chapters(m.id);
+            self.refresh_lib();
+            self.toast = format!("Marked {} previous chapter(s) as {}", ids.len(), if read { "read" } else { "unread" });
+        }
+        if let Some(c) = dl { self.queue_download(vec![c]); }
+        if let Some(c) = del { self.delete_download(&c); }
+        if let Some(i) = read_idx { self.open_reader(i); }
+    }
+
+    fn ui_downloads(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("Downloads");
+            let label = if self.dl_paused { "Resume" } else { "Pause" };
+            if ui.button(label).clicked() { self.set_paused(!self.dl_paused); }
+            if ui.button("Cancel all").clicked() {
+                let ids: Vec<u64> = self.dl_queue.iter().map(|j| j.id).collect();
+                for id in ids { self.cancel_download(id); }
+            }
+        });
+        ui.label(format!("Saving to: {}", self.dl_dir));
+        ui.separator();
+        if self.dl_queue.is_empty() { ui.weak("No active downloads."); }
+        let mut cancel = None;
+        let mut retry = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for j in &self.dl_queue {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&j.manga_title).strong());
+                        ui.label(&j.chapter_name);
+                        match &j.state {
+                            DlState::Queued => { ui.weak(if self.dl_paused { "Paused" } else { "Waiting…" }); }
+                            DlState::Running => {
+                                let (d, t) = (j.prog.done.load(AO::SeqCst), j.prog.total.load(AO::SeqCst));
+                                ui.add(egui::ProgressBar::new(if t == 0 { 0.0 } else { d as f32 / t as f32 }).text(format!("{d}/{t} pages")).desired_width(260.0));
+                            }
+                            DlState::Failed(e) => { ui.colored_label(Color32::LIGHT_RED, format!("Failed: {e}")); }
+                        }
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Cancel").clicked() { cancel = Some(j.id); }
+                        if matches!(j.state, DlState::Failed(_)) && ui.button("Retry").clicked() { retry = Some(j.id); }
+                    });
+                });
+                ui.separator();
+            }
+        });
+        if let Some(id) = cancel { self.cancel_download(id); }
+        if let Some(id) = retry {
+            if let Some(j) = self.dl_queue.iter_mut().find(|j| j.id == id) { j.state = DlState::Queued; j.prog = Arc::new(Progress::default()); }
+            self.pump_downloads();
+        }
+    }
+
+    fn ui_reader(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let Some(rd) = self.reader.as_mut() else { self.screen = Screen::Manga; return };
+        let mut back = false;
+        let mut prev_ch = false;
+        let mut next_ch = false;
+        let title = self.manga.as_ref().map(|m| m.title.clone()).unwrap_or_default();
+        let manga_id = self.manga.as_ref().map(|m| m.id);
+        let (def_mode, def_rtl, def_dual) = (self.default_mode, self.default_rtl, self.default_dual);
+        let ch_name = rd.chapters.get(rd.idx).map(|c| c.name.clone()).unwrap_or_default();
+        let shown = compute_spread(&self.images, &rd.pages, rd.page, rd.dual && rd.mode == ReadMode::Paged);
+        let before = (rd.mode, rd.rtl, rd.dual);
+        let mut reset = false;
+        ui.horizontal(|ui| {
+            if ui.button("← Back").clicked() { back = true; }
+            if ui.add_enabled(rd.idx + 1 < rd.chapters.len(), egui::Button::new("⏮")).on_hover_text("Previous chapter").clicked() { prev_ch = true; }
+            if ui.add_enabled(rd.idx > 0, egui::Button::new("⏭")).on_hover_text("Next chapter").clicked() { next_ch = true; }
+            ui.label(RichText::new(format!("{title} — {ch_name}")).strong());
+            if !rd.pages.is_empty() {
+                ui.label(match shown.1 {
+                    Some(b) => format!("{}-{}/{}", shown.0 + 1, b + 1, rd.pages.len()),
+                    None => format!("{}/{}", shown.0 + 1, rd.pages.len()),
+                });
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if rd.custom && ui.small_button("Reset").on_hover_text("Go back to the default reader settings for this series").clicked() {
+                    reset = true;
+                }
+                if rd.mode == ReadMode::Paged {
+                    ui.checkbox(&mut rd.rtl, "Right-to-left");
+                    ui.checkbox(&mut rd.dual, "Two pages");
+                }
+                egui::ComboBox::from_id_source("rm").selected_text(if rd.mode == ReadMode::Paged { "Paged" } else { "Webtoon" }).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut rd.mode, ReadMode::Paged, "Paged");
+                    ui.selectable_value(&mut rd.mode, ReadMode::Webtoon, "Webtoon");
+                });
+            });
+        });
+        if reset {
+            rd.mode = def_mode;
+            rd.rtl = def_rtl;
+            rd.dual = def_dual;
+            rd.custom = false;
+            rd.scroll_to = Some(rd.page);
+            if let Some(id) = manga_id { self.db.clear_manga_reader(id); }
+        } else if before != (rd.mode, rd.rtl, rd.dual) {
+            // Reader settings are remembered per series.
+            rd.custom = true;
+            if before.0 != rd.mode { rd.scroll_to = Some(rd.page); }
+            if rd.dual && !before.2 && rd.pages.len() >= 2 { rd.page = rd.page.min(rd.pages.len() - 2); }
+            if let Some(id) = manga_id {
+                self.db.set_manga_reader(id, if rd.mode == ReadMode::Webtoon { "webtoon" } else { "paged" }, rd.rtl, rd.dual);
+            }
+        }
+        ui.separator();
+        if rd.loading { ui.centered_and_justified(|ui| ui.spinner()); }
+        if let Some(e) = &rd.error { ui.colored_label(Color32::LIGHT_RED, format!("Error: {e}")); }
+
+        let n = rd.pages.len();
+        let pages = rd.pages.clone();
+        let (mode, rtl, dual, cur) = (rd.mode, rd.rtl, rd.dual, rd.page);
+        let mut new_page = cur;
+        let mut lv = cur; // last page currently visible
+        let mut want: Vec<String> = vec![];
+        let mut scroll_to = rd.scroll_to.take();
+        let avail = ui.available_size();
+        let mut chapter_step: i32 = 0;
+
+        if n > 0 {
+            match mode {
+                ReadMode::Paged => {
+                    // `cur` is the first page in reading order; with two pages the next one sits beside it.
+                    let (first, second) = compute_spread(&self.images, &pages, cur, dual);
+                    for k in 0..6 { if cur + k < n { want.push(pages[cur + k].clone()); } }
+                    for k in 1..=2 { if cur >= k { want.push(pages[cur - k].clone()); } }
+                    let (rect, resp) = ui.allocate_exact_size(avail, Sense::click());
+                    match second {
+                        None => draw_page(ui, &self.images, rect, &pages[first], 0.5),
+                        Some(sec) => {
+                            let half = rect.width() / 2.0;
+                            let left_rect = Rect::from_min_size(rect.min, vec2(half, rect.height()));
+                            let right_rect = Rect::from_min_size(rect.min + vec2(half, 0.0), vec2(half, rect.height()));
+                            // RTL: first page on the right, next page on the left. LTR: the opposite.
+                            let (lp, rp) = if rtl { (sec, first) } else { (first, sec) };
+                            draw_page(ui, &self.images, left_rect, &pages[lp], 1.0);
+                            draw_page(ui, &self.images, right_rect, &pages[rp], 0.0);
+                        }
+                    }
+                    let view_last = second.unwrap_or(first);
+                    let mut step: i32 = 0;
+                    if resp.clicked() {
+                        if let Some(p) = resp.interact_pointer_pos() {
+                            let left = p.x < rect.left() + rect.width() / 3.0;
+                            let right = p.x > rect.right() - rect.width() / 3.0;
+                            if left { step = if rtl { 1 } else { -1 }; } else if right { step = if rtl { -1 } else { 1 }; }
+                        }
+                    }
+                    ctx.input(|i| {
+                        let (l, r) = if rtl { (1, -1) } else { (-1, 1) };
+                        if i.key_pressed(Key::ArrowLeft) { step = l; }
+                        if i.key_pressed(Key::ArrowRight) { step = r; }
+                        if i.key_pressed(Key::Space) || i.key_pressed(Key::PageDown) || i.key_pressed(Key::ArrowDown) { step = 1; }
+                        if i.key_pressed(Key::PageUp) || i.key_pressed(Key::ArrowUp) { step = -1; }
+                    });
+                    // Always move by exactly one page.
+                    if step > 0 {
+                        if view_last + 1 < n { new_page = cur + 1; } else { chapter_step = 1; }
+                    } else if step < 0 {
+                        if cur > 0 { new_page = cur - 1; } else { chapter_step = -1; }
+                    }
+                    lv = compute_spread(&self.images, &pages, new_page, dual).1.unwrap_or(new_page);
+                }
+                ReadMode::Webtoon => {
+                    let w = avail.x.min(820.0);
+                    let mut first_visible = None;
+                    let mut sa = egui::ScrollArea::vertical().auto_shrink([false, false]);
+                    if let Some(p) = scroll_to.take() {
+                        // approximate: use stored heights through offset accumulation
+                        let off: f32 = pages.iter().take(p).map(|u| match self.images.get(u) {
+                            Some((Img::Ready(t), _)) => t.size_vec2().y * (w / t.size_vec2().x),
+                            _ => 900.0,
+                        }).sum();
+                        sa = sa.vertical_scroll_offset(off);
+                    }
+                    sa.show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            for (i, url) in pages.iter().enumerate() {
+                                let t = match self.images.get(url) { Some((Img::Ready(t), _)) => Some(t.clone()), _ => None };
+                                let h = t.as_ref().map(|t| t.size_vec2().y * (w / t.size_vec2().x)).unwrap_or(900.0);
+                                let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+                                if ui.is_rect_visible(rect) {
+                                    want.push(url.clone());
+                                    if first_visible.is_none() { first_visible = Some(i); }
+                                    if let Some(t) = t {
+                                        ui.painter().image(t.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                                    } else {
+                                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "Loading…", egui::FontId::proportional(16.0), Color32::GRAY);
+                                    }
+                                }
+                            }
+                            ui.add_space(20.0);
+                            if ui.button("Next chapter ▶").clicked() { chapter_step = 1; }
+                            ui.add_space(40.0);
+                        });
+                    });
+                    if let Some(f) = first_visible { new_page = f; }
+                    // preload a few pages past the last visible one
+                    if let Some(last) = want.last().and_then(|u| pages.iter().position(|p| p == u)) {
+                        for k in 1..=3 { if last + k < n { want.push(pages[last + k].clone()); } }
+                    }
+                    // webtoon: mark finished when the last page is visible
+                    if want.iter().any(|u| *u == pages[n - 1]) { new_page = n - 1; }
+                    lv = new_page;
+                }
+            }
+        }
+
+        // apply
+        let rd = self.reader.as_mut().unwrap();
+        let changed = new_page != rd.page || lv != rd.last_visible;
+        if new_page != rd.page { ctx.request_repaint(); }
+        rd.page = new_page;
+        rd.last_visible = lv;
+        for u in want { self.request_image(&u, false); }
+        if changed { self.save_progress(); }
+        let idx = self.reader.as_ref().unwrap().idx;
+        if back || ctx.input(|i| i.key_pressed(Key::Escape)) { self.save_progress(); self.close_reader(); return; }
+        if prev_ch || chapter_step < 0 { if idx + 1 < self.reader.as_ref().unwrap().chapters.len() { self.goto_chapter(idx + 1, chapter_step < 0); } }
+        else if next_ch || chapter_step > 0 {
+            self.save_progress();
+            if idx > 0 { self.goto_chapter(idx - 1, false); } else if chapter_step > 0 { self.toast = "No more chapters".into(); }
+        }
+        // goto_chapter(.., last_page=true) sets start_page=MAX -> clamped in Msg::Pages
+    }
+
+    fn ui_settings(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Settings");
+        ui.separator();
+        ui.label(RichText::new("Extension server").strong());
+        ui.label("Tachiyomi extensions are Android apps. This app runs them through Suwayomi-Server, which it can download and run for you in the background (hidden, reachable only from this computer).");
+        let mut manage = self.manage_server;
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut manage, true, "Built-in (managed by this app)");
+            ui.radio_value(&mut manage, false, "My own Suwayomi server");
+        });
+        if manage != self.manage_server {
+            self.manage_server = manage;
+            self.db.set_setting("manage_server", if manage { "1" } else { "0" });
+            if manage { if self.srv.installed() { self.srv.start(); } } else { self.srv.stop(); }
+            self.exts.clear();
+            self.stores.clear();
+            self.load_sources();
+            self.load_stores();
+        }
+        if self.manage_server {
+            let st = self.srv.status();
+            let (text, color) = match &st {
+                SrvStatus::NotInstalled => ("Not installed".to_string(), Color32::GRAY),
+                SrvStatus::Installing { msg, .. } => (msg.clone(), Color32::YELLOW),
+                SrvStatus::Stopped => ("Stopped".to_string(), Color32::GRAY),
+                SrvStatus::Starting => ("Starting…".to_string(), Color32::YELLOW),
+                SrvStatus::Running => ("Running".to_string(), Color32::from_rgb(90, 200, 120)),
+                SrvStatus::Failed(e) => (e.clone(), Color32::LIGHT_RED),
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Status:");
+                ui.colored_label(color, text);
+            });
+            ui.horizontal(|ui| match st {
+                SrvStatus::NotInstalled | SrvStatus::Failed(_) if !self.srv.installed() => {
+                    if ui.button("Download and set up (about 330 MB)").clicked() { self.srv.install(); }
+                }
+                SrvStatus::Stopped | SrvStatus::Failed(_) => {
+                    if ui.button("Start").clicked() { self.srv.start(); }
+                }
+                SrvStatus::Running => {
+                    if ui.button("Stop").clicked() { self.srv.stop(); }
+                    if ui.button("Restart").clicked() {
+                        self.srv.stop();
+                        self.srv.start();
+                    }
+                }
+                _ => {}
+            });
+            ui.weak(format!("Server data: {}", self.srv.data_dir().display()));
+            ui.weak(format!("Log file: {}", self.srv.log_path().display()));
+        } else {
+            ui.horizontal(|ui| {
+                ui.label("Server URL:");
+                ui.add(egui::TextEdit::singleline(&mut self.server).desired_width(320.0));
+                if ui.button("Save & reconnect").clicked() {
+                    self.server = suwayomi::norm(&self.server);
+                    self.db.set_setting("server", &self.server);
+                    self.exts.clear();
+                    self.load_sources();
+                    self.load_stores();
+                    self.toast = "Saved".into();
+                }
+            });
+        }
+        if self.server_ready() {
+            ui.add_space(6.0);
+            ui.label(RichText::new("Extension repositories").strong());
+            let mut remove: Option<String> = None;
+            for st in &self.stores {
+                ui.horizontal(|ui| {
+                    ui.label(&st.name);
+                    ui.weak(&st.url);
+                    if ui.small_button("Remove").clicked() { remove = Some(st.url.clone()); }
+                });
+            }
+            let mut add = false;
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.store_input).hint_text("Repository index URL (index.min.json)").desired_width(420.0));
+                if ui.button("Add").clicked() && !self.store_input.trim().is_empty() { add = true; }
+            });
+            if add {
+                let (base, url) = (self.base(), self.store_input.trim().to_string());
+                self.store_input.clear();
+                self.spawn(move || Msg::StoreDone(suwayomi::add_store(&base, &url)));
+            }
+            if let Some(url) = remove {
+                let base = self.base();
+                self.spawn(move || Msg::StoreDone(suwayomi::remove_store(&base, &url)));
+            }
+        }
+        ui.add_space(12.0);
+        ui.label(RichText::new("Downloads").strong());
+        ui.label("Layout: <folder>/<Source (LANG)>/<Series>/<Chapter>/001.jpg — the same as TachiyomiJ2K on Android, so you can sync this folder with your phone's downloads folder.");
+        ui.horizontal(|ui| {
+            ui.label("Folder:");
+            let r = ui.add(egui::TextEdit::singleline(&mut self.dl_dir).desired_width(420.0));
+            if r.lost_focus() { self.db.set_setting("dl_dir", &self.dl_dir); self.scan_downloaded(); }
+            if ui.button("Choose…").clicked() {
+                if let Some(p) = rfd::FileDialog::new().set_directory(&self.dl_dir).pick_folder() {
+                    self.dl_dir = p.to_string_lossy().to_string();
+                    self.db.set_setting("dl_dir", &self.dl_dir);
+                    self.scan_downloaded();
+                }
+            }
+        });
+        if ui.checkbox(&mut self.dl_cbz, "Save new downloads as .cbz (one file per chapter)").changed() {
+            self.db.set_setting("dl_cbz", if self.dl_cbz { "1" } else { "0" });
+        }
+        ui.add_space(12.0);
+        ui.label(RichText::new("Cover cache").strong());
+        ui.label(format!("Covers are saved on this computer so they still show without internet. Size: {:.1} MB", covers::size() as f64 / 1_048_576.0));
+        ui.horizontal(|ui| {
+            if ui.button("Clear cover cache").on_hover_text("Covers are downloaded again the next time you are online").clicked() {
+                covers::clear();
+                self.images.retain(|_, v| !v.1);
+            }
+            ui.weak(covers::dir().display().to_string());
+        });
+        ui.add_space(12.0);
+        ui.label(RichText::new("Reader defaults").strong());
+        ui.weak("Changing the reader mode inside a series is remembered for that series only.");
+        let (m0, r0, d0) = (self.default_mode, self.default_rtl, self.default_dual);
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.default_mode, ReadMode::Paged, "Paged");
+            ui.selectable_value(&mut self.default_mode, ReadMode::Webtoon, "Webtoon");
+            ui.checkbox(&mut self.default_rtl, "Right-to-left (paged)");
+            ui.checkbox(&mut self.default_dual, "Two pages at a time (paged)");
+        });
+        if m0 != self.default_mode || r0 != self.default_rtl || d0 != self.default_dual {
+            self.db.set_setting("dual", if self.default_dual { "1" } else { "0" });
+            self.db.set_setting("mode", if self.default_mode == ReadMode::Webtoon { "webtoon" } else { "paged" });
+            self.db.set_setting("rtl", if self.default_rtl { "1" } else { "0" });
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.srv.stop(); // only stops a server this app started
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _f: &mut eframe::Frame) {
+        self.poll();
+        self.srv.check();
+        let st = self.srv.status();
+        if self.manage_server {
+            if matches!(self.last_srv, SrvStatus::Installing { .. }) && st == SrvStatus::Stopped {
+                self.srv.start(); // finished installing: start straight away
+            }
+            let running = st == SrvStatus::Running;
+            if running && self.last_srv != SrvStatus::Running { self.on_server_up(); }
+            if !running && self.last_srv == SrvStatus::Running { self.load_sources(); }
+            if matches!(st, SrvStatus::Installing { .. } | SrvStatus::Starting) {
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            }
+        }
+        self.last_srv = st;
+        if self.dl_running { ctx.request_repaint_after(std::time::Duration::from_millis(300)); }
+        if self.screen == Screen::Main {
+            egui::SidePanel::left("nav").exact_width(120.0).show(ctx, |ui| {
+                ui.add_space(8.0);
+                for (t, label) in [(Tab::Library, "📚 Library"), (Tab::History, "🕘 History"), (Tab::Browse, "🧭 Browse"), (Tab::Downloads, "⬇ Downloads"), (Tab::Settings, "⚙ Settings")] {
+                    if ui.selectable_label(self.tab == t, RichText::new(label).size(15.0)).clicked() {
+                        self.tab = t;
+                        if t == Tab::Library || t == Tab::History { self.refresh_lib(); }
+                    }
+                    ui.add_space(4.0);
+                }
+            });
+        }
+        if !self.toast.is_empty() {
+            egui::TopBottomPanel::bottom("toast").show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(&self.toast);
+                    if ui.small_button("✕").clicked() { self.toast.clear(); }
+                });
+            });
+        }
+        egui::CentralPanel::default().show(ctx, |ui| match self.screen {
+            Screen::Main => match self.tab {
+                Tab::Library => self.ui_library(ui),
+                Tab::History => self.ui_history(ui),
+                Tab::Browse => self.ui_browse(ui),
+                Tab::Downloads => self.ui_downloads(ui),
+                Tab::Settings => self.ui_settings(ui),
+            },
+            Screen::Manga => self.ui_manga(ui),
+            Screen::Reader => self.ui_reader(ctx, ui),
+        });
+            }
+}
+
+/// Re-fetches a series' details and re-downloads its cover into the cache (keeps the old cover if the
+/// download fails, e.g. offline).
+fn refresh_meta(src: &dyn Source, key: &str, current_cover: Option<String>) -> Result<(MangaEntry, bool)> {
+    let mut e = src.details(key)?;
+    if e.cover.is_none() {
+        e.cover = current_cover;
+    }
+    let mut cover_updated = false;
+    if let Some(url) = e.cover.clone() {
+        if let Ok(resp) = crate::source::client().get(&url).send().and_then(|r| r.error_for_status()).and_then(|r| r.bytes()) {
+            if !resp.is_empty() {
+                covers::write(&url, &resp);
+                cover_updated = true;
+            }
+        }
+    }
+    Ok((e, cover_updated))
+}
+
+/// Ids of the chapters read before chapter `idx`. The list is newest-first, so "previous" = older = later in the list.
+fn previous_ids(chapters: &[Chapter], idx: usize) -> Vec<i64> {
+    chapters.iter().skip(idx + 1).map(|c| c.id).collect()
+}
+
+/// Which pages are shown together. `cur` is the first page in reading order; a second page is
+/// added when two-page mode is on, one exists, and neither page is a wide double-page spread.
+fn spread(n: usize, cur: usize, dual: bool, wide: impl Fn(usize) -> bool) -> (usize, Option<usize>) {
+    if !dual || cur + 1 >= n || wide(cur) || wide(cur + 1) { (cur, None) } else { (cur, Some(cur + 1)) }
+}
+
+/// When two-page mode starts at the end, show the last *two* pages rather than the last one alone.
+fn clamp_cur(n: usize, cur: usize, dual: bool) -> usize {
+    if n == 0 { 0 } else if dual && n >= 2 { cur.min(n - 2) } else { cur.min(n - 1) }
+}
+
+fn compute_spread(images: &HashMap<String, (Img, bool)>, pages: &[String], cur: usize, dual: bool) -> (usize, Option<usize>) {
+    if pages.is_empty() { return (0, None); }
+    spread(pages.len(), cur.min(pages.len() - 1), dual, |i| {
+        matches!(images.get(&pages[i]), Some((Img::Ready(t), _)) if t.size_vec2().x > t.size_vec2().y)
+    })
+}
+
+/// Draws a page fitted inside `rect`; `align_x` 0.0 = hug left, 1.0 = hug right, 0.5 = centre.
+fn draw_page(ui: &egui::Ui, images: &HashMap<String, (Img, bool)>, rect: Rect, url: &str, align_x: f32) {
+    match images.get(url) {
+        Some((Img::Ready(t), _)) => {
+            let sz = t.size_vec2();
+            let s = (rect.width() / sz.x).min(rect.height() / sz.y);
+            let size = sz * s;
+            let min = pos2(rect.left() + (rect.width() - size.x) * align_x, rect.center().y - size.y / 2.0);
+            ui.painter().image(t.id(), Rect::from_min_size(min, size), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        Some((Img::Failed, _)) => {
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "Failed to load page", egui::FontId::proportional(18.0), Color32::LIGHT_RED);
+        }
+        _ => {
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "Loading…", egui::FontId::proportional(18.0), Color32::GRAY);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::Listing;
+
+    /// Simulates pressing "next" repeatedly and records what is shown, mirroring ui_reader's rules.
+    fn walk(n: usize, dual: bool, rtl: bool) -> Vec<(usize, usize)> {
+        let mut out = vec![];
+        let mut cur = 0;
+        loop {
+            let (f, s) = spread(n, cur, dual, |_| false);
+            let (l, r) = if rtl { (s.unwrap_or(f), f) } else { (f, s.unwrap_or(f)) };
+            out.push((l, r));
+            if s.unwrap_or(f) + 1 < n { cur += 1 } else { break }
+        }
+        out
+    }
+
+    struct OneCover(String);
+    impl Source for OneCover {
+        fn name(&self) -> String { "x".into() }
+        fn popular(&self, _: u32) -> Result<Listing> { unimplemented!() }
+        fn latest(&self, _: u32) -> Result<Listing> { unimplemented!() }
+        fn search(&self, _: &str, _: u32) -> Result<Listing> { unimplemented!() }
+        fn details(&self, _: &str) -> Result<MangaEntry> {
+            Ok(MangaEntry { title: "T".into(), cover: Some(self.0.clone()), ..Default::default() })
+        }
+        fn chapters(&self, _: &str) -> Result<Vec<ChapterEntry>> { unimplemented!() }
+        fn pages(&self, _: &str, _: &str) -> Result<Vec<String>> { unimplemented!() }
+    }
+
+    #[test]
+    fn refreshed_cover_stays_available_offline() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/cover.png", l.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            // serve exactly one request, then the "network" is gone
+            if let Ok((mut s, _)) = l.accept() {
+                let mut b = [0u8; 1024];
+                let _ = s.read(&mut b);
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nCOVER");
+            }
+        });
+        covers::remove(&url);
+        let (e, updated) = refresh_meta(&OneCover(url.clone()), "k", None).unwrap();
+        handle.join().unwrap();
+        assert!(updated && e.cover.as_deref() == Some(url.as_str()));
+        assert_eq!(covers::read(&url).unwrap(), b"COVER");
+        // offline refresh: details still work (source is mocked) but the download fails -> old cover is kept
+        let (_, updated) = refresh_meta(&OneCover(url.clone()), "k", None).unwrap();
+        assert!(!updated);
+        assert_eq!(covers::read(&url).unwrap(), b"COVER");
+        covers::remove(&url);
+    }
+
+    #[test]
+    fn previous_means_older_chapters() {
+        let mk = |id| Chapter { id, key: id.to_string(), name: format!("c{id}"), scanlator: String::new(), date: 0, read: false, last_page: 0 };
+        let list = vec![mk(4), mk(3), mk(2), mk(1)]; // newest first
+        assert_eq!(previous_ids(&list, 1), vec![2, 1]); // before chapter 3: chapters 2 and 1
+        assert!(previous_ids(&list, 3).is_empty());
+        assert_eq!(previous_ids(&list, 0), vec![3, 2, 1]);
+    }
+
+    #[test]
+    fn rtl_page_two_moves_to_the_right_one_page_at_a_time() {
+        // (left, right): 1 right/2 left, then 2 right/3 left, ...
+        assert_eq!(walk(4, true, true), vec![(1, 0), (2, 1), (3, 2)]);
+    }
+
+    #[test]
+    fn ltr_is_the_mirror_image() {
+        assert_eq!(walk(4, true, false), vec![(0, 1), (1, 2), (2, 3)]);
+    }
+
+    #[test]
+    fn single_page_mode_unchanged() {
+        assert_eq!(walk(3, false, false), vec![(0, 0), (1, 1), (2, 2)]);
+    }
+
+    #[test]
+    fn wide_spreads_stand_alone() {
+        let wide = |i: usize| i == 2;
+        assert_eq!(spread(6, 1, true, wide), (1, None)); // page 2 is wide -> page 1 alone
+        assert_eq!(spread(6, 2, true, wide), (2, None)); // the spread itself is alone
+        assert_eq!(spread(6, 3, true, wide), (3, Some(4)));
+    }
+
+    #[test]
+    fn end_of_chapter_shows_last_two_pages() {
+        assert_eq!(clamp_cur(10, usize::MAX - 1, true), 8);
+        assert_eq!(clamp_cur(1, 5, true), 0);
+        assert_eq!(clamp_cur(10, 9, false), 9);
+    }
+}

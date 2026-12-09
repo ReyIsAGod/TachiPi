@@ -1,0 +1,23 @@
+[package]
+name = "TachiPi"
+version = "0.1.0"
+edition = "2021"
+description = "Native desktop manga reader inspired by TachiyomiJ2K (library, reader, browse/extensions)"
+
+[dependencies]
+eframe = "0.27"
+egui = "0.27"
+reqwest = { version = "0.11", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
+rusqlite = { version = "0.31", features = ["bundled"] }
+serde_json = "1"
+anyhow = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+dirs = "5"
+flate2 = "1"
+tar = "0.4"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
