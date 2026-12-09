@@ -1,9 +1,17 @@
 use crate::source::{ChapterEntry, MangaEntry};
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 pub struct Db(Connection);
+
+impl Db {
+    /// Opens the app's database (used by background workers that can't use the UI connection).
+    pub fn open_existing() -> Result<Self> {
+        Ok(Self(Connection::open(data_dir().join("library.db"))?))
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Manga {
@@ -59,6 +67,14 @@ pub fn now() -> i64 {
         .unwrap_or(0)
 }
 
+/// Identity used to tell "the same series" apart from a different edition: source + title,
+/// normalised the way downloaded folders are matched (sanitised, then case-folded). Suwayomi
+/// assigns a fresh internal manga id whenever a series is fetched without being cached, so
+/// `(source, key)` alone is NOT a stable identity — the same series reappears under a new key.
+pub fn canonical_key(source: &str, title: &str) -> (String, String) {
+    (source.trim().to_lowercase(), crate::downloads::valid_filename(title.trim()).to_lowercase())
+}
+
 /// The app's data folder (`<os data>/TachiPi`): library.db, covers, managed Suwayomi, logs.
 pub fn data_dir() -> PathBuf {
     dirs::data_dir().unwrap_or_else(|| ".".into()).join("TachiPi")
@@ -97,7 +113,11 @@ impl Db {
         if !has_bookmark {
             c.execute("ALTER TABLE chapter ADD COLUMN bookmark INTEGER DEFAULT 0", [])?;
         }
-        Ok(Self(c))
+        let db = Self(c);
+        // Collapse any series that was stored twice under different source keys
+        // (Suwayomi hands out a new internal id on each uncached fetch).
+        db.dedupe_manga();
+        Ok(db)
     }
 
     pub fn setting(&self, k: &str) -> Option<String> {
@@ -108,6 +128,29 @@ impl Db {
     }
 
     /// Remember source names/languages: they decide the download folder name ("Name (LANG)").
+    /// Maps a manga row (id,source,key,title,cover,description,author,artist,genres,status,favorite).
+    fn manga_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Manga> {
+        Ok(Manga {
+            id: r.get(0)?, source: r.get(1)?, key: r.get(2)?, title: r.get(3)?, cover: r.get(4)?,
+            description: r.get(5)?, author: r.get(6)?, artist: r.get(7)?, genres: r.get(8)?,
+            status: r.get(9)?, favorite: r.get::<_, i64>(10)? != 0,
+        })
+    }
+
+    /// Every known series (library or not), oldest first. Used by the downloads import:
+    /// a series can only be matched to its folder by source + title.
+    pub fn all_manga(&self) -> Vec<Manga> {
+        let mut st = match self.0.prepare(
+            "SELECT id,source,key,title,cover,description,author,artist,genres,status,favorite FROM manga ORDER BY id ASC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return vec![],
+        };
+        st.query_map([], Self::manga_row)
+            .map(|it| it.filter_map(|x| x.ok()).collect())
+            .unwrap_or_default()
+    }
+
     pub fn save_sources(&self, list: &[crate::source::SourceInfo]) {
         for s in list {
             let _ = self.0.execute(
@@ -118,6 +161,18 @@ impl Db {
     }
     pub fn source_info(&self, id: &str) -> Option<(String, String)> {
         self.0.query_row("SELECT name,lang FROM sources WHERE id=?", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional().ok().flatten()
+    }
+
+    /// Every saved source (id, name, lang). Used to map a downloads source folder
+    /// ("Name (LANG)") back to its extension even before sources have (re)loaded.
+    pub fn all_sources(&self) -> Vec<(String, String, String)> {
+        let mut st = match self.0.prepare("SELECT id,name,lang FROM sources ORDER BY id ASC") {
+            Ok(s) => s,
+            Err(_) => return vec![],
+        };
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map(|it| it.filter_map(|x| x.ok()).collect())
+            .unwrap_or_default()
     }
 
     /// Per-series reader overrides: (mode "paged"|"webtoon", right-to-left, two-pages).
@@ -141,7 +196,26 @@ impl Db {
         let _ = self.0.execute("DELETE FROM manga_reader WHERE manga_id=?", [id]);
     }
 
+    /// The id of the existing row for this series (same source + normalised title), if any.
+    /// Checked before inserting so a series that reappears under a new source key (Suwayomi
+    /// behaviour) reuses its row instead of duplicating — chapters and read progress included.
+    pub fn canonical_manga_id(&self, source: &str, title: &str) -> Option<i64> {
+        let (src, ttl) = canonical_key(source, title);
+        self.all_manga()
+            .into_iter()
+            .find(|m| canonical_key(&m.source, &m.title) == (src.clone(), ttl.clone()))
+            .map(|m| m.id)
+    }
+
     pub fn upsert_manga(&self, source: &str, m: &MangaEntry) -> Result<i64> {
+        // Reuse the canonical row when this series is already known under another key.
+        if let Some(id) = self.canonical_manga_id(source, &m.title) {
+            let _ = self.0.execute(
+                "UPDATE manga SET key=?, title=?, cover=COALESCE(?,cover) WHERE id=?",
+                params![m.key, m.title, m.cover, id],
+            );
+            return Ok(id);
+        }
         Ok(self.0.query_row(
             "INSERT INTO manga(source,key,title,cover) VALUES(?,?,?,?)
              ON CONFLICT(source,key) DO UPDATE SET title=excluded.title, cover=COALESCE(excluded.cover,cover)
@@ -152,9 +226,11 @@ impl Db {
     }
 
     pub fn update_details(&self, id: i64, m: &MangaEntry) {
+        // The key follows the freshest fetch too: a healed (re-resolved) series arrives
+        // with a new key, and its cover URL embeds that key.
         let _ = self.0.execute(
-            "UPDATE manga SET title=COALESCE(NULLIF(?,''),title), cover=COALESCE(?,cover), description=?, author=?, artist=?, genres=?, status=? WHERE id=?",
-            params![m.title, m.cover, m.description, m.author, m.artist, m.genres.join(", "), m.status, id],
+            "UPDATE manga SET key=CASE WHEN ?<>'' THEN ? ELSE key END, title=COALESCE(NULLIF(?,''),title), cover=COALESCE(?,cover), description=?, author=?, artist=?, genres=?, status=? WHERE id=?",
+            params![m.key, m.key, m.title, m.cover, m.description, m.author, m.artist, m.genres.join(", "), m.status, id],
         );
     }
 
@@ -170,13 +246,7 @@ impl Db {
             .query_row(
                 "SELECT id,source,key,title,cover,description,author,artist,genres,status,favorite FROM manga WHERE id=?",
                 [id],
-                |r| {
-                    Ok(Manga {
-                        id: r.get(0)?, source: r.get(1)?, key: r.get(2)?, title: r.get(3)?, cover: r.get(4)?,
-                        description: r.get(5)?, author: r.get(6)?, artist: r.get(7)?, genres: r.get(8)?,
-                        status: r.get(9)?, favorite: r.get::<_, i64>(10)? != 0,
-                    })
-                },
+                Self::manga_row,
             )
             .optional()
             .ok()
@@ -194,11 +264,104 @@ impl Db {
             Ok(s) => s,
             Err(_) => return vec![],
         };
-        st.query_map([], |r| {
-            Ok(LibManga { id: r.get(0)?, title: r.get(1)?, cover: r.get(2)?, added: r.get(3)?, unread: r.get(4)?, total: r.get(5)?, last_read: r.get(6)? })
-        })
-        .map(|it| it.filter_map(|x| x.ok()).collect())
-        .unwrap_or_default()
+        let rows: Vec<LibManga> = st
+            .query_map([], |r| {
+                Ok(LibManga { id: r.get(0)?, title: r.get(1)?, cover: r.get(2)?, added: r.get(3)?, unread: r.get(4)?, total: r.get(5)?, last_read: r.get(6)? })
+            })
+            .map(|it| it.filter_map(|x| x.ok()).collect())
+            .unwrap_or_default();
+        // Safety net: never show the same series twice, even if duplicate rows still exist
+        // in the table (dedupe_manga runs at startup; this covers anything created since).
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        rows.into_iter()
+            .filter(|r| {
+                let m = self.manga(r.id);
+                match m {
+                    Some(m) => seen.insert(canonical_key(&m.source, &m.title)),
+                    None => true,
+                }
+            })
+            .collect()
+    }
+
+    /// Collapses duplicate rows for the same series (same source + normalised title,
+    /// different source keys) into one. The survivor is the richest row (favourite,
+    /// then most chapters, then most read); chapters, read progress, bookmarks and
+    /// reader settings from the merged rows are carried over. Runs at startup.
+    pub fn dedupe_manga(&self) {
+        use std::collections::HashMap;
+        let mut groups: HashMap<(String, String), Vec<Manga>> = HashMap::new();
+        for m in self.all_manga() {
+            groups.entry(canonical_key(&m.source, &m.title)).or_default().push(m);
+        }
+        for (_, group) in groups {
+            if group.len() < 2 {
+                continue;
+            }
+            // Richest first: favourite, then has a usable cover (its key still resolves —
+            // Suwayomi deletes uncached manga rows, stranding the old key/cover URL),
+            // then most chapters, then earliest id.
+            let usable = |m: &Manga| -> bool {
+                match &m.cover {
+                    Some(c) if !c.is_empty() => crate::covers::read(c).is_some(),
+                    _ => false,
+                }
+            };
+            let mut ranked: Vec<(Manga, i64)> = group
+                .into_iter()
+                .map(|m| {
+                    let n = self
+                        .0
+                        .query_row("SELECT count(*) FROM chapter WHERE manga_id=?", [m.id], |r| r.get::<_, i64>(0))
+                        .unwrap_or(0);
+                    (m, n)
+                })
+                .collect();
+            ranked.sort_by(|a, b| {
+                b.0.favorite
+                    .cmp(&a.0.favorite)
+                    .then(usable(&b.0).cmp(&usable(&a.0)))
+                    .then(b.1.cmp(&a.1))
+                    .then(a.0.id.cmp(&b.0.id))
+            });
+            let group_favourite = ranked.iter().any(|(m, _)| m.favorite);
+            let (keep, _) = ranked.remove(0);
+            // If the survivor's cover is unusable but a merged twin has a usable one,
+            // adopt the twin's key + cover (a Suwayomi thumbnail URL embeds the key, so
+            // the cover only works with the matching key).
+            let mut keep = keep;
+            let keep_usable = usable(&keep);
+            if !keep_usable {
+                if let Some((dup, _)) = ranked.iter().find(|(m, _)| usable(m)) {
+                    keep.key = dup.key.clone();
+                    keep.cover = dup.cover.clone();
+                }
+            }
+            let Some(tx) = self.0.unchecked_transaction().ok() else { continue };
+            for (dup, _) in &ranked {
+                // chapters the survivor already has keep the survivor's progress;
+                // the rest move over (plain UPDATE would clash on UNIQUE(manga_id,key)).
+                let _ = tx.execute(
+                    "UPDATE chapter SET manga_id=? WHERE manga_id=? AND key NOT IN (SELECT key FROM chapter WHERE manga_id=?)",
+                    params![keep.id, dup.id, keep.id],
+                );
+                let _ = tx.execute("DELETE FROM chapter WHERE manga_id=?", [dup.id]);
+                // survivor's reader settings win; take the duplicate's only if it has none
+                let _ = tx.execute(
+                    "INSERT INTO manga_reader(manga_id,mode,rtl,dual) SELECT ?,mode,rtl,dual FROM manga_reader WHERE manga_id=? \
+                     ON CONFLICT(manga_id) DO NOTHING",
+                    params![keep.id, dup.id],
+                );
+                let _ = tx.execute("DELETE FROM manga WHERE id=?", [dup.id]);
+            }
+            // if any merged row was in the library, the survivor is too; give it a sane added_at.
+            // Also persist an adopted key/cover from a usable twin (covers embed the key).
+            let _ = tx.execute(
+                "UPDATE manga SET favorite=?|favorite, added_at=COALESCE(NULLIF(added_at,0),?), key=?, cover=? WHERE id=?",
+                params![if group_favourite { 1 } else { 0 }, now(), keep.key, keep.cover, keep.id],
+            );
+            let _ = tx.commit();
+        }
     }
 
     pub fn save_chapters(&self, manga_id: i64, chs: &[ChapterEntry]) -> Result<()> {
@@ -341,6 +504,90 @@ mod tests {
         assert!(list[1].bookmark && !list[1].read);
         db.set_bookmark(list[1].id, false);
         assert!(db.chapters(id).iter().all(|c| !c.bookmark));
+    }
+
+    #[test]
+    fn upsert_reuses_row_for_same_series_under_new_key() {
+        // Suwayomi assigns a new internal id when a series is fetched again, so the same
+        // series arrives with a different key. It must reuse the existing row (keeping its
+        // chapters/progress), not insert a duplicate.
+        let db = Db(Connection::open_in_memory().unwrap());
+        db.0.execute_batch("CREATE TABLE manga(id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, description TEXT DEFAULT '', author TEXT DEFAULT '', artist TEXT DEFAULT '', genres TEXT DEFAULT '', status TEXT DEFAULT '', favorite INTEGER DEFAULT 0, added_at INTEGER DEFAULT 0, UNIQUE(source,key));
+          CREATE TABLE chapter(id INTEGER PRIMARY KEY, manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, key TEXT NOT NULL, name TEXT NOT NULL, number REAL DEFAULT -1, scanlator TEXT DEFAULT '', date INTEGER DEFAULT 0, ord INTEGER DEFAULT 0, read INTEGER DEFAULT 0, last_page INTEGER DEFAULT 0, read_at INTEGER DEFAULT 0, bookmark INTEGER DEFAULT 0, UNIQUE(manga_id,key));").unwrap();
+        let src = "tachidesk:1";
+        let first = db.upsert_manga(src, &MangaEntry { key: "33".into(), title: "Frieren".into(), ..Default::default() }).unwrap();
+        db.set_favorite(first, true);
+        db.save_chapters(first, &[ChapterEntry { key: "1".into(), name: "Ch. 1".into(), ..Default::default() }]).unwrap();
+
+        // same series, new Suwayomi key, same title (different case)
+        let second = db.upsert_manga(src, &MangaEntry { key: "51".into(), title: "frieren".into(), ..Default::default() }).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(db.all_manga().len(), 1);
+        assert_eq!(db.library().len(), 1);
+        assert_eq!(db.manga(first).unwrap().key, "51"); // key follows the freshest fetch
+        assert_eq!(db.chapters(first).len(), 1); // existing chapters/progress kept
+
+        // a different series still gets its own row
+        let other = db.upsert_manga(src, &MangaEntry { key: "52".into(), title: "Other".into(), ..Default::default() }).unwrap();
+        assert_ne!(other, first);
+        assert_eq!(db.all_manga().len(), 2);
+    }
+
+    #[test]
+    fn dedupe_merges_duplicate_series() {
+        let db = Db(Connection::open_in_memory().unwrap());
+        db.0.execute_batch("CREATE TABLE manga(id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, description TEXT DEFAULT '', author TEXT DEFAULT '', artist TEXT DEFAULT '', genres TEXT DEFAULT '', status TEXT DEFAULT '', favorite INTEGER DEFAULT 0, added_at INTEGER DEFAULT 0, UNIQUE(source,key));
+          CREATE TABLE chapter(id INTEGER PRIMARY KEY, manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, key TEXT NOT NULL, name TEXT NOT NULL, number REAL DEFAULT -1, scanlator TEXT DEFAULT '', date INTEGER DEFAULT 0, ord INTEGER DEFAULT 0, read INTEGER DEFAULT 0, last_page INTEGER DEFAULT 0, read_at INTEGER DEFAULT 0, bookmark INTEGER DEFAULT 0, UNIQUE(manga_id,key));
+          CREATE TABLE manga_reader(manga_id INTEGER PRIMARY KEY REFERENCES manga(id) ON DELETE CASCADE, mode TEXT NOT NULL, rtl INTEGER NOT NULL, dual INTEGER NOT NULL);").unwrap();
+        let src = "tachidesk:1";
+        let a = db.upsert_manga(src, &MangaEntry { key: "33".into(), title: "Frieren".into(), ..Default::default() }).unwrap();
+        db.set_favorite(a, true);
+        db.save_chapters(a, &[
+            ChapterEntry { key: "147".into(), name: "Chapter 147".into(), ..Default::default() },
+            ChapterEntry { key: "146".into(), name: "Chapter 146".into(), ..Default::default() },
+        ]).unwrap();
+        // the twin: same series, different key (inserted directly, bypassing upsert)
+        let b = {
+            let e = MangaEntry { key: "51".into(), title: "Frieren".into(), ..Default::default() };
+            db.0.query_row("INSERT INTO manga(source,key,title,cover,favorite) VALUES(?,?,?,?,1) RETURNING id", params![src, e.key, e.title, e.cover], |r| r.get::<_, i64>(0)).unwrap()
+        };
+        db.save_chapters(b, &[ChapterEntry { key: "148".into(), name: "Chapter 148".into(), ..Default::default() }]).unwrap();
+        let at = db.chapters(a);
+        db.set_progress(at[0].id, 3, true);
+        db.set_bookmark(at[1].id, true);
+        db.set_manga_reader(b, "webtoon", true, false);
+
+        db.dedupe_manga();
+
+        let all = db.all_manga();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].id, a);
+        assert!(all[0].favorite);
+        assert_eq!(db.library().len(), 1);
+        let chs = db.chapters(a);
+        assert_eq!(chs.len(), 3); // 148 moved over; 147/146 kept with their progress
+        let c147 = chs.iter().find(|c| c.key == "147").unwrap();
+        assert!(c147.read && c147.last_page == 3);
+        assert!(chs.iter().find(|c| c.key == "146").unwrap().bookmark);
+        assert_eq!(db.manga_reader(a), Some(("webtoon".to_string(), true, false))); // borrowed from twin
+    }
+
+    #[test]
+    fn all_manga_includes_non_library_series() {
+        // The downloads import favourites series from this list, so it must include
+        // series that are known (opened once) but not in the library yet.
+        let db = Db(Connection::open_in_memory().unwrap());
+        db.0.execute_batch("CREATE TABLE manga(id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, description TEXT DEFAULT '', author TEXT DEFAULT '', artist TEXT DEFAULT '', genres TEXT DEFAULT '', status TEXT DEFAULT '', favorite INTEGER DEFAULT 0, added_at INTEGER DEFAULT 0, UNIQUE(source,key));").unwrap();
+        let a = db.upsert_manga("mangadex", &MangaEntry { key: "a".into(), title: "A".into(), ..Default::default() }).unwrap();
+        let b = db.upsert_manga("mangadex", &MangaEntry { key: "b".into(), title: "B".into(), ..Default::default() }).unwrap();
+        db.set_favorite(b, true);
+        let all = db.all_manga();
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().any(|m| m.id == a && !m.favorite));
+        assert!(all.iter().any(|m| m.id == b && m.favorite));
+        // library() joins chapter counts, so this minimal schema needs the chapter table
+        db.0.execute_batch("CREATE TABLE chapter(id INTEGER PRIMARY KEY, manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, key TEXT NOT NULL, name TEXT NOT NULL, number REAL DEFAULT -1, scanlator TEXT DEFAULT '', date INTEGER DEFAULT 0, ord INTEGER DEFAULT 0, read INTEGER DEFAULT 0, last_page INTEGER DEFAULT 0, read_at INTEGER DEFAULT 0, bookmark INTEGER DEFAULT 0, UNIQUE(manga_id,key));").unwrap();
+        assert_eq!(db.library().len(), 1); // only the favourite shows in the library
     }
 
 }

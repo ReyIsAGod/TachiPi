@@ -197,6 +197,37 @@ impl Source for Suwayomi {
     fn search(&self, q: &str, page: u32) -> Result<Listing> {
         self.list("SEARCH", page, Some(q))
     }
+    fn resolve_by_title(&self, title: &str) -> Result<Option<MangaEntry>> {
+        // Exact-title hit from a search: gives a live key/cover for a series whose stored
+        // Suwayomi id was deleted server-side. Comparison goes through valid_filename so a
+        // downloads folder name ("Solo Leveling_ Ragnarok") matches the real title
+        // ("Solo Leveling: Ragnarok") — illegal filename chars became '_' on disk.
+        // Some sources don't return the series for its full exact title (or even long
+        // prefixes of it), so fall back to each significant title word, longest first —
+        // the exact-title requirement keeps it from picking a spin-off sharing a word.
+        let want = crate::downloads::valid_filename(title.trim()).to_lowercase();
+        let exact = |items: Vec<MangaEntry>| {
+            items.into_iter().find(|m| crate::downloads::valid_filename(m.title.trim()).to_lowercase() == want)
+        };
+        let (items, _) = self.list("SEARCH", 1, Some(title))?;
+        if let Some(m) = exact(items) {
+            return Ok(Some(m));
+        }
+        let stop = ["the", "a", "an", "and", "of", "to", "in", "on", "is", "i'm", "im"];
+        let mut words: Vec<&str> = title
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() >= 3 && !stop.contains(&w.to_lowercase().as_str()))
+            .collect();
+        words.sort_by_key(|w| std::cmp::Reverse(w.len()));
+        words.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        for w in words {
+            let (items, _) = self.list("SEARCH", 1, Some(w))?;
+            if let Some(m) = exact(items) {
+                return Ok(Some(m));
+            }
+        }
+        Ok(None)
+    }
     fn details(&self, key: &str) -> Result<MangaEntry> {
         let d = gql(
             &self.base,

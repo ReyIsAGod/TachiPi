@@ -44,6 +44,11 @@ pub trait Source: Send + Sync {
     fn latest(&self, page: u32) -> Result<Listing>;
     fn search(&self, query: &str, page: u32) -> Result<Listing>;
     fn details(&self, key: &str) -> Result<MangaEntry>;
+    /// Re-resolve a series after its stored key stops working (Suwayomi deletes uncached
+    /// rows, stranding the old key). Default: no recovery.
+    fn resolve_by_title(&self, _title: &str) -> Result<Option<MangaEntry>> {
+        Ok(None)
+    }
     fn chapters(&self, key: &str) -> Result<Vec<ChapterEntry>>;
     /// Absolute, directly fetchable image URLs.
     fn pages(&self, manga_key: &str, chapter_key: &str) -> Result<Vec<String>>;

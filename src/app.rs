@@ -19,6 +19,10 @@ const CARD_H: f32 = 215.0;
 
 enum Msg {
     Sources(Result<Vec<SourceInfo>>),
+    // Background downloads-import progress: (done folders, total folders, current folder label)
+    ImportProgress(usize, usize, String),
+    // Downloads import finished: (folders found, series added to the library, unresolved folder titles)
+    ImportDone(usize, Vec<String>, Vec<String>),
     Exts(Result<Vec<ExtInfo>>),
     ExtDone(String, Result<()>),
     List(u64, Result<Listing>),
@@ -177,6 +181,8 @@ pub struct App {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     ctx: egui::Context,
+    cover_retry_after: HashMap<String, std::time::Instant>,
+    heal_started: bool,
     tab: Tab,
     screen: Screen,
     toast: String,
@@ -238,12 +244,36 @@ pub struct App {
     nav_hidden: HashSet<Tab>,
     // downloads
     dl_dir: String,
+    import_progress: Option<(usize, usize, String)>, // (done, total, current label) while importing
     dl_cbz: bool,
     dl_queue: Vec<DlJob>,
     dl_running: bool,
     dl_paused: bool,
     dl_next_id: u64,
     downloaded: HashSet<i64>,
+}
+
+/// Default downloads folder: `<Documents>/TachiyomiJ2K/downloads`. On Windows, Documents
+/// is often redirected (e.g. OneDrive) and `dirs::document_dir()` doesn't see it, so also
+/// probe the OneDrive known-folder locations and prefer whichever actually contains a
+/// downloaded series tree.
+fn default_downloads_dir() -> PathBuf {
+    let mut candidates: Vec<PathBuf> = vec![];
+    if let Some(d) = dirs::document_dir() {
+        candidates.push(d.join("TachiyomiJ2K").join("downloads"));
+    }
+    if let Ok(od) = std::env::var("OneDrive") {
+        candidates.push(PathBuf::from(od).join("Documents").join("TachiyomiJ2K").join("downloads"));
+    }
+    if let Some(h) = dirs::home_dir() {
+        candidates.push(h.join("OneDrive").join("Documents").join("TachiyomiJ2K").join("downloads"));
+    }
+    for c in &candidates {
+        if crate::downloads::scan_downloaded_series(c).iter().any(|s| s.chapters > 0) {
+            return c.clone();
+        }
+    }
+    candidates.into_iter().next().unwrap_or_else(|| PathBuf::from(".").join("TachiyomiJ2K").join("downloads"))
 }
 
 fn setup_fonts(ctx: &egui::Context) {
@@ -274,15 +304,13 @@ impl App {
         let default_mode = if db.setting("mode").as_deref() == Some("webtoon") { ReadMode::Webtoon } else { ReadMode::Paged };
         let default_rtl = db.setting("rtl").as_deref() == Some("1");
         let default_dual = db.setting("dual").as_deref() != Some("0");
-        let dl_dir = db.setting("dl_dir").unwrap_or_else(|| {
-            dirs::document_dir().unwrap_or_else(|| ".".into()).join("TachiyomiJ2K").join("downloads").to_string_lossy().to_string()
-        });
+        let dl_dir = db.setting("dl_dir").unwrap_or_else(|| default_downloads_dir().to_string_lossy().to_string());
         let manage_server = db.setting("manage_server").as_deref() != Some("0");
         let src_lang = db.setting("src_lang").unwrap_or_else(|| "en".into());
         let dl_cbz = db.setting("dl_cbz").as_deref() == Some("1");
         let (nav_order, nav_hidden) = parse_nav_order(db.setting("nav_order").as_deref(), db.setting("nav_hidden").as_deref());
         let mut app = Self {
-            lib: db.library(), history: db.history(), db, tx, rx, ctx: cc.egui_ctx.clone(),
+            lib: db.library(), history: db.history(), db, tx, rx, ctx: cc.egui_ctx.clone(), cover_retry_after: HashMap::new(), heal_started: false,
             tab: Tab::Library, screen: Screen::Main, toast: String::new(),
             lib_query: String::new(), sort: Sort::Title, only_unread: false, updating: 0,
             browse_tab: BrowseTab::Sources, sources: vec![], sources_loading: false, source_filter: String::new(),
@@ -296,7 +324,7 @@ impl App {
             srv: ServerManager::new(cc.egui_ctx.clone()), manage_server, last_srv: SrvStatus::NotInstalled,
             stores: vec![], store_input: String::new(), src_lang,
             nav_order, nav_hidden,
-            dl_dir, dl_cbz, dl_queue: vec![], dl_running: false, dl_paused: false, dl_next_id: 0, downloaded: HashSet::new(),
+            dl_dir, import_progress: None, dl_cbz, dl_queue: vec![], dl_running: false, dl_paused: false, dl_next_id: 0, downloaded: HashSet::new(),
         };
         // Start on the first visible tab (usually Library, unless the user hid it).
         app.tab = first_visible_tab(&app.nav_order, &app.nav_hidden);
@@ -305,6 +333,9 @@ impl App {
         }
         app.last_srv = app.srv.status();
         app.load_sources();
+        // Downloads import runs once sources finish loading / the server comes up
+        // (see Msg::Sources and on_server_up) — searching an extension before the
+        // server is reachable would fail and strand folders as "unresolved".
         app
     }
 
@@ -369,6 +400,9 @@ impl App {
     /// Called once each time the managed server becomes reachable.
     fn on_server_up(&mut self) {
         self.retry_failed_images();
+        self.heal_missing_covers_once();
+        // Extensions are reachable now: fold in any downloaded series not yet catalogued.
+        self.import_downloaded(false);
         let base = self.base();
         // The Keiyoushi repository is added once, on first run; removing it later sticks.
         let done = self.db.setting("default_store_done").as_deref() == Some("1");
@@ -445,6 +479,19 @@ impl App {
     fn tex(&mut self, url: &str, cover: bool) -> Option<TextureHandle> {
         match self.images.get(url) {
             Some((Img::Ready(t), _)) => Some(t.clone()),
+            // Failed covers are retried (the metadata refresh may have re-resolved a dead
+            // Suwayomi key and cached a fresh cover), but throttled so a permanently
+            // broken URL doesn't hammer the server on every frame. Failed *pages* are
+            // left alone — the reader re-requests visible pages on its own.
+            Some((Img::Failed, true)) => {
+                let now = std::time::Instant::now();
+                if self.cover_retry_after.get(url).map(|t| now >= *t).unwrap_or(true) {
+                    self.cover_retry_after.insert(url.to_string(), now + std::time::Duration::from_secs(30));
+                    self.images.remove(url);
+                    self.request_image(url, cover);
+                }
+                None
+            }
             Some(_) => None,
             None => {
                 self.request_image(url, cover);
@@ -465,6 +512,9 @@ impl App {
                     }
                     self.db.save_sources(&v);
                     self.sources = v;
+                    // Source folder names are known now: retry the downloads import so
+                    // Suwayomi-backed series can be matched too.
+                    self.import_downloaded(false);
                 }
                 Msg::Exts(r) => {
                     self.exts_loading = false;
@@ -528,6 +578,13 @@ impl App {
                             format!("Refreshed {} of {} titles ({} failed — offline or source error)", self.meta_total - self.meta_failed, self.meta_total, self.meta_failed)
                         };
                     }
+                }
+                Msg::ImportProgress(done, total, label) => {
+                    self.import_progress = Some((done, total, label));
+                }
+                Msg::ImportDone(found, added, unresolved) => {
+                    self.import_progress = None;
+                    self.apply_downloaded_import(found, added, unresolved);
                 }
                 Msg::Chapters(id, r) => {
                     if self.manga.as_ref().map(|m| m.id) == Some(id) {
@@ -646,6 +703,25 @@ impl App {
         Some(format!("{} ({})", n, l.to_uppercase()))
     }
 
+    /// Maps an on-disk source folder ("Weeb Central (EN)") back to its extension/source id,
+    /// using the live source list first, then the saved sources table.
+    fn source_id_for_dir(&self, source_dir: &str) -> Option<String> {
+        let want = source_dir.to_lowercase();
+        if want == "mangadex (en)" {
+            return Some("mangadex".to_string());
+        }
+        if let Some(s) = self.sources.iter().find(|s| self.source_dir_name(&s.id).map(|d| d.to_lowercase()) == Some(want.clone())) {
+            return Some(s.id.clone());
+        }
+        self.db.all_sources().into_iter().find_map(|(id, name, lang)| {
+            if format!("{} ({})", name, lang.to_uppercase()).to_lowercase() == want {
+                Some(id)
+            } else {
+                None
+            }
+        })
+    }
+
     fn manga_dl_dir(&self, m: &Manga) -> Option<PathBuf> {
         Some(downloads::manga_dir(&PathBuf::from(&self.dl_dir), &self.source_dir_name(&m.source)?, &m.title))
     }
@@ -661,6 +737,120 @@ impl App {
                 let list: Vec<_> = self.mchapters.iter().map(|c| (c.id, c.scanlator.clone(), c.name.clone())).collect();
                 self.downloaded = downloads::downloaded_set(&dir, &list);
             }
+        }
+    }
+
+    /// Scans the downloads folder and brings every series found there into the library:
+    /// known series are favourited; unknown ones are looked up on the *same* extension
+    /// (resolved from the source folder) by exact title and added if found.
+    /// Background worker with per-folder progress; results apply on the UI thread.
+    fn import_downloaded(&mut self, _announce: bool) {
+        if self.import_progress.is_some() {
+            return; // already running
+        }
+        let root = PathBuf::from(&self.dl_dir);
+        let known: Vec<(String, String, bool, String)> = self
+            .db
+            .all_manga()
+            .into_iter()
+            .map(|m| (m.source.clone(), downloads::valid_filename(&m.title).to_lowercase(), m.favorite, m.title.clone()))
+            .collect();
+        let saved_map: Vec<(String, String)> = self
+            .db
+            .all_sources()
+            .into_iter()
+            .map(|(id, name, lang)| (format!("{} ({})", name, lang.to_uppercase()).to_lowercase(), id))
+            .collect();
+        let live_map: Vec<(String, String)> =
+            self.sources.iter().filter_map(|s| self.source_dir_name(&s.id).map(|d| (d.to_lowercase(), s.id.clone()))).collect();
+        let mut src_cache: HashMap<String, Option<Arc<dyn Source>>> = HashMap::new();
+        for dir in live_map.iter().chain(saved_map.iter()) {
+            src_cache.entry(dir.0.clone()).or_insert_with(|| self.source(&dir.1));
+        }
+        src_cache.entry("mangadex (en)".into()).or_insert_with(|| self.source("mangadex"));
+        self.import_progress = Some((0, 0, "Scanning downloads…".into()));
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let found = downloads::scan_downloaded_series(&root);
+            let total = found.len();
+            let mut added: Vec<String> = vec![];
+            let mut unresolved: Vec<String> = vec![];
+            for (i, s) in found.iter().enumerate() {
+                let _ = tx.send(Msg::ImportProgress(i, total, format!("{} — {}", s.source_dir, s.title_dir)));
+                ctx.request_repaint();
+                let src_key = s.source_dir.to_lowercase();
+                let want_id = live_map.iter().chain(saved_map.iter()).find(|(d, _)| *d == src_key).map(|(_, id)| id.clone());
+                let matches: Vec<&(String, String, bool, String)> = known
+                    .iter()
+                    .filter(|(src, ttl, _, _)| ttl == &s.title_dir.to_lowercase() && want_id.as_deref() == Some(src.as_str()))
+                    .collect();
+                if let Some((_, _, favorite, title)) = matches.iter().find(|m| m.2).or_else(|| matches.first()) {
+                    if !favorite {
+                        added.push(title.clone());
+                    }
+                    continue;
+                }
+                let Some(src) = src_cache.get(&src_key).cloned().flatten() else {
+                    unresolved.push(s.title_dir.clone());
+                    continue;
+                };
+                match src.resolve_by_title(&s.title_dir) {
+                    Ok(Some(entry)) => {
+                        let stored = want_id.as_ref().and_then(|sid| {
+                            let db = Db::open_existing().ok()?;
+                            let id = db.upsert_manga(sid, &entry).ok()?;
+                            db.set_favorite(id, true);
+                            db.update_details(id, &entry);
+                            Some(entry.title.clone())
+                        });
+                        match stored {
+                            Some(t) => added.push(t),
+                            None => unresolved.push(s.title_dir.clone()),
+                        }
+                    }
+                    _ => unresolved.push(s.title_dir.clone()),
+                }
+            }
+            let _ = tx.send(Msg::ImportProgress(total, total, String::new()));
+            let _ = tx.send(Msg::ImportDone(total, added, unresolved));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Reports an import outcome. `added` titles that were already-known rows are
+    /// favourited here (search-and-add already persisted on the worker thread).
+    fn apply_downloaded_import(&mut self, found: usize, added: Vec<String>, unresolved: Vec<String>) {
+        if found == 0 {
+            self.toast = format!("No downloaded chapters found in {} (check Settings → Downloads → Folder).", self.dl_dir);
+            return;
+        }
+        let known = self.db.all_manga();
+        for title in &added {
+            if let Some(m) = known.iter().find(|m| !m.favorite && &m.title == title) {
+                self.db.set_favorite(m.id, true);
+            }
+        }
+        self.scan_downloaded();
+        self.refresh_lib();
+        let mut parts: Vec<String> = vec![];
+        if !added.is_empty() {
+            parts.push(format!("Added {} series to your library: {}", added.len(), added.join(", ")));
+        }
+        if !unresolved.is_empty() {
+            parts.push(format!("{} folder(s) had no exact match on their extension: {}", unresolved.len(), unresolved.join(", ")));
+        }
+        self.toast = if parts.is_empty() {
+            format!("Checked {found} downloaded series — all already in your library.")
+        } else {
+            parts.join(" · ")
+        };
+    }
+
+    /// Progress bar shown while a downloads import runs (Library toolbar + Settings).
+    fn ui_import_progress(&mut self, ui: &mut egui::Ui) {
+        if let Some((done, total, label)) = &self.import_progress {
+            let frac = if *total == 0 { 0.0 } else { *done as f32 / *total as f32 };
+            ui.add(egui::ProgressBar::new(frac).text(format!("Importing downloads… {done}/{total} {label}")).desired_width(420.0));
         }
     }
 
@@ -783,7 +973,8 @@ impl App {
         let k2 = key.clone();
         if with_cover {
             let cur = m.cover.clone();
-            self.spawn(move || Msg::MetaRefreshed(id, false, refresh_meta(&*s2, &k2, cur)));
+            let title = m.title.clone();
+            self.spawn(move || Msg::MetaRefreshed(id, false, refresh_meta_title(&*s2, &k2, &title, cur)));
         } else {
             self.spawn(move || Msg::Details(id, s2.details(&k2)));
         }
@@ -825,6 +1016,42 @@ impl App {
         self.images.retain(|_, v| !matches!(v.0, Img::Failed));
     }
 
+    /// One-shot repair for series whose stored key/cover went dead server-side (Suwayomi
+    /// deletes uncached manga rows, stranding the old key). Runs when the extension server
+    /// becomes reachable: any library series whose cover is missing or uncached gets its
+    /// metadata refreshed, which re-resolves the key by title and re-downloads the cover.
+    /// Cheap and self-limiting — healthy covers are already cached and are skipped.
+    fn heal_missing_covers_once(&mut self) {
+        if self.heal_started || self.meta_pending > 0 {
+            return;
+        }
+        let mut jobs = vec![];
+        for m in self.db.library() {
+            let Some(full) = self.db.manga(m.id) else { continue };
+            let usable = full.cover.as_ref().map(|c| covers::read(c).is_some()).unwrap_or(false);
+            if usable {
+                continue;
+            }
+            let Some(src) = self.source(&full.source) else { continue };
+            jobs.push((full.id, src, full.key, full.title, full.cover));
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        self.heal_started = true;
+        self.meta_pending = jobs.len();
+        self.meta_total = jobs.len();
+        self.meta_failed = 0;
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            for (id, src, key, title, cover) in jobs {
+                let r = refresh_meta_title(&*src, &key, &title, cover);
+                let _ = tx.send(Msg::MetaRefreshed(id, true, r));
+                ctx.request_repaint();
+            }
+        });
+    }
+
     /// Re-fetches details and re-downloads the cover of every library series, one at a time.
     fn refresh_library_meta(&mut self) {
         if self.meta_pending > 0 {
@@ -834,7 +1061,7 @@ impl App {
         for m in self.db.library() {
             if let Some(full) = self.db.manga(m.id) {
                 if let Some(src) = self.source(&full.source) {
-                    jobs.push((m.id, src, full.key, full.cover));
+                    jobs.push((m.id, src, full.key, full.title, full.cover));
                 }
             }
         }
@@ -847,8 +1074,8 @@ impl App {
         self.retry_failed_images();
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
-            for (id, src, key, cover) in jobs {
-                let r = refresh_meta(&*src, &key, cover);
+            for (id, src, key, title, cover) in jobs {
+                let r = refresh_meta_title(&*src, &key, &title, cover);
                 let _ = tx.send(Msg::MetaRefreshed(id, true, r));
                 ctx.request_repaint();
             }
@@ -998,6 +1225,12 @@ impl App {
             if ui.add_enabled(self.meta_pending == 0, egui::Button::new(label)).on_hover_text("Re-fetch details and re-download the cover of every series").clicked() {
                 self.refresh_library_meta();
             }
+            if ui.add_enabled(self.import_progress.is_none(), egui::Button::new("Import downloaded"))
+                .on_hover_text("Add series found in the downloads folder to your library (searching the same extension for unknown ones)")
+                .clicked() {
+                self.import_downloaded(true);
+            }
+            self.ui_import_progress(ui);
         });
         ui.separator();
         let q = self.lib_query.to_lowercase();
@@ -1746,18 +1979,27 @@ impl App {
         ui.horizontal(|ui| {
             ui.label("Folder:");
             let r = ui.add(egui::TextEdit::singleline(&mut self.dl_dir).desired_width(420.0));
-            if r.lost_focus() { self.db.set_setting("dl_dir", &self.dl_dir); self.scan_downloaded(); }
+            if r.lost_focus() { self.db.set_setting("dl_dir", &self.dl_dir); self.scan_downloaded(); self.import_downloaded(true); }
             if ui.button("Choose…").clicked() {
                 if let Some(p) = rfd::FileDialog::new().set_directory(&self.dl_dir).pick_folder() {
                     self.dl_dir = p.to_string_lossy().to_string();
                     self.db.set_setting("dl_dir", &self.dl_dir);
                     self.scan_downloaded();
+                    self.import_downloaded(true);
                 }
             }
         });
         if ui.checkbox(&mut self.dl_cbz, "Save new downloads as .cbz (one file per chapter)").changed() {
             self.db.set_setting("dl_cbz", if self.dl_cbz { "1" } else { "0" });
         }
+        ui.horizontal(|ui| {
+            if ui.add_enabled(self.import_progress.is_none(), egui::Button::new("Import downloaded"))
+                .on_hover_text("Scan this folder and add any series with downloaded chapters to your library, searching the same extension for unknown ones")
+                .clicked() {
+                self.import_downloaded(true);
+            }
+            self.ui_import_progress(ui);
+        });
         ui.add_space(12.0);
         ui.label(RichText::new("Cover cache").strong());
         ui.label(format!("Covers are saved on this computer so they still show without internet. Size: {:.1} MB", covers::size() as f64 / 1_048_576.0));
@@ -1845,9 +2087,32 @@ impl eframe::App for App {
 }
 
 /// Re-fetches a series' details and re-downloads its cover into the cache (keeps the old cover if the
-/// download fails, e.g. offline).
+/// download fails, e.g. offline). If the stored key no longer resolves (Suwayomi deleted the
+/// uncached row), the series is re-resolved by exact-title search so it gets a live key/cover.
 fn refresh_meta(src: &dyn Source, key: &str, current_cover: Option<String>) -> Result<(MangaEntry, bool)> {
-    let mut e = src.details(key)?;
+    refresh_meta_title(src, key, "", current_cover)
+}
+
+fn refresh_meta_title(src: &dyn Source, key: &str, title: &str, current_cover: Option<String>) -> Result<(MangaEntry, bool)> {
+    let mut e = match src.details(key) {
+        Ok(e) => e,
+        Err(err) => {
+            // dead key: try to heal it by exact-title search before giving up
+            if !title.trim().is_empty() {
+                if let Ok(Some(found)) = src.resolve_by_title(title) {
+                    if !found.key.is_empty() && found.key != key {
+                        found
+                    } else {
+                        return Err(err);
+                    }
+                } else {
+                    return Err(err);
+                }
+            } else {
+                return Err(err);
+            }
+        }
+    };
     if e.cover.is_none() {
         e.cover = current_cover;
     }
@@ -1943,6 +2208,7 @@ mod tests {
         fn details(&self, _: &str) -> Result<MangaEntry> {
             Ok(MangaEntry { title: "T".into(), cover: Some(self.0.clone()), ..Default::default() })
         }
+        fn resolve_by_title(&self, _: &str) -> anyhow::Result<Option<MangaEntry>> { Ok(None) }
         fn chapters(&self, _: &str) -> Result<Vec<ChapterEntry>> { unimplemented!() }
         fn pages(&self, _: &str, _: &str) -> Result<Vec<String>> { unimplemented!() }
     }
@@ -1970,6 +2236,29 @@ mod tests {
         assert!(!updated);
         assert_eq!(covers::read(&url).unwrap(), b"COVER");
         covers::remove(&url);
+    }
+
+    /// A series whose stored key died (Suwayomi deleted the uncached row) must be
+    /// re-resolved by exact-title search during a metadata refresh.
+    struct DeadKey;
+    impl Source for DeadKey {
+        fn name(&self) -> String { "x".into() }
+        fn popular(&self, _: u32) -> Result<Listing> { unimplemented!() }
+        fn latest(&self, _: u32) -> Result<Listing> { unimplemented!() }
+        fn search(&self, _: &str, _: u32) -> Result<Listing> { unimplemented!() }
+        fn details(&self, _: &str) -> Result<MangaEntry> { Err(anyhow::anyhow!("Collection is empty")) }
+        fn resolve_by_title(&self, title: &str) -> anyhow::Result<Option<MangaEntry>> {
+            Ok(Some(MangaEntry { key: "65".into(), title: title.into(), cover: Some("http://127.0.0.1:4567/api/v1/manga/65/thumbnail".into()), ..Default::default() }))
+        }
+        fn chapters(&self, _: &str) -> Result<Vec<ChapterEntry>> { unimplemented!() }
+        fn pages(&self, _: &str, _: &str) -> Result<Vec<String>> { unimplemented!() }
+    }
+
+    #[test]
+    fn refresh_meta_heals_a_dead_key_by_title() {
+        let (e, _) = refresh_meta_title(&DeadKey, "34", "Mushoku Tensei - Jobless Reincarnation", Some("http://127.0.0.1:4567/api/v1/manga/34/thumbnail".into())).unwrap();
+        assert_eq!(e.key, "65"); // healed to the live key…
+        assert_eq!(e.cover.as_deref(), Some("http://127.0.0.1:4567/api/v1/manga/65/thumbnail")); // …and its cover
     }
 
     #[test]

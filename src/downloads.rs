@@ -101,6 +101,57 @@ pub fn downloaded_set(mdir: &Path, chapters: &[(i64, String, String)]) -> HashSe
         .collect()
 }
 
+/// One downloaded series found on disk: source folder name, series folder name, chapter count.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OnDiskSeries {
+    pub source_dir: String,
+    pub title_dir: String,
+    pub chapters: usize,
+}
+
+fn has_images(path: &Path) -> bool {
+    listing(path).iter().any(|n| is_image(n) && !n.ends_with(".part"))
+}
+
+/// A completed chapter on disk: an image folder with at least one page, or a .cbz file.
+/// Interrupted downloads live in `<name>_tmp` folders and never count.
+fn is_downloaded_chapter(path: &Path) -> bool {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    if name.starts_with('.') || name.ends_with(TMP_SUFFIX) {
+        return false;
+    }
+    if path.is_dir() {
+        has_images(path)
+    } else {
+        name.to_lowercase().ends_with(".cbz")
+    }
+}
+
+/// Walks `<root>/<Source (LANG)>/<Series>/<Chapter…>` and reports every series that has at
+/// least one downloaded chapter. Used to auto-add downloaded series to the library.
+pub fn scan_downloaded_series(root: &Path) -> Vec<OnDiskSeries> {
+    let mut out = vec![];
+    let Ok(sources) = std::fs::read_dir(root) else { return out };
+    for s in sources.flatten() {
+        if !s.path().is_dir() {
+            continue;
+        }
+        let source_dir = s.file_name().to_string_lossy().to_string();
+        let Ok(titles) = std::fs::read_dir(s.path()) else { continue };
+        for t in titles.flatten() {
+            if !t.path().is_dir() {
+                continue;
+            }
+            let Ok(chs) = std::fs::read_dir(t.path()) else { continue };
+            let chapters = chs.flatten().filter(|c| is_downloaded_chapter(&c.path())).count();
+            if chapters > 0 {
+                out.push(OnDiskSeries { source_dir: source_dir.clone(), title_dir: t.file_name().to_string_lossy().to_string(), chapters });
+            }
+        }
+    }
+    out
+}
+
 pub fn delete_chapter(mdir: &Path, scanlator: &str, name: &str) -> Result<()> {
     if let Some(p) = find_chapter(mdir, scanlator, name) {
         if p.is_dir() {
@@ -355,6 +406,38 @@ mod tests {
         assert!(!read_local(&pages[2]).unwrap().is_empty());
         delete_chapter(&mdir, "", "Ch.2").unwrap();
         assert!(!cbz.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_finds_downloaded_series_and_ignores_junk() {
+        let root = std::env::temp_dir().join(format!("tachipi-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let done = root.join("MangaDex (EN)/Some Manga/Ch. 1");
+        std::fs::create_dir_all(&done).unwrap();
+        std::fs::write(done.join("001.jpg"), b"x").unwrap();
+        // finished .cbz chapter for another series
+        let other = root.join("MangaDex (EN)/Other Manga");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("Ch. 9.cbz"), b"x").unwrap();
+        // interrupted download and empty/plain folders must not count
+        std::fs::create_dir_all(root.join("MangaDex (EN)/Partial Manga/Ch. 1_tmp")).unwrap();
+        std::fs::write(root.join("MangaDex (EN)/Partial Manga/Ch. 1_tmp/001.part"), b"x").unwrap();
+        std::fs::create_dir_all(root.join("MangaDex (EN)/Empty Manga")).unwrap();
+        std::fs::create_dir_all(root.join("MangaDex (EN)/NotAChapter")).unwrap();
+        std::fs::write(root.join("MangaDex (EN)/NotAChapter/readme.txt"), b"x").unwrap();
+        std::fs::write(root.join(".nomedia"), b"").unwrap();
+
+        let mut found = scan_downloaded_series(&root);
+        found.sort_by(|a, b| a.title_dir.cmp(&b.title_dir));
+        assert_eq!(
+            found,
+            vec![
+                OnDiskSeries { source_dir: "MangaDex (EN)".into(), title_dir: "Other Manga".into(), chapters: 1 },
+                OnDiskSeries { source_dir: "MangaDex (EN)".into(), title_dir: "Some Manga".into(), chapters: 1 },
+            ]
+        );
+        assert!(scan_downloaded_series(&root.join("does-not-exist")).is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

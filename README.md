@@ -24,6 +24,13 @@ Files are stored exactly like TachiyomiJ2K:
 Illegal characters become `_`, pages are numbered `001, 002, …`, a `.nomedia` file is created in the root,
 and unfinished chapters live in a `*_tmp` folder (an interrupted download resumes). Chapters already
 present in the folder (downloaded on Android, or as .cbz) are detected and readable.
+Series that already have downloaded chapters are added to the library automatically on startup
+(and when you change the downloads folder, or press **Import downloaded** in the Library or
+Settings → Downloads) — known series are favourited, and unknown ones are looked up on the
+same extension (resolved from the `<Source name (LANG)>` folder) by exact title and added if
+found. The import shows a progress bar while it runs. Chapters still downloading (`*_tmp`)
+don't count. On Windows with OneDrive-redirected Documents, the default folder also probes
+the OneDrive location.
 Point both devices' sync tool (e.g. Syncthing) at this folder and your Android downloads folder.
 Android only recognises a chapter if the series title, the source name/language and the chapter name match.
 
