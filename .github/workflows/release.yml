@@ -1,0 +1,41 @@
+name: Release
+
+# Push a version tag (e.g. v0.2.0) to build the Windows binary and publish a GitHub Release.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package TachiPi.exe
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}".TrimStart('v')
+          $stage = "dist/TachiPi-$version-windows-x64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target/release/TachiPi.exe $stage/
+          Copy-Item README.md $stage/
+          Compress-Archive -Path "$stage/*" -DestinationPath "TachiPi-$version-windows-x64.zip"
+          Get-FileHash "TachiPi-$version-windows-x64.zip" -Algorithm SHA256 | Format-List
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: TachiPi-*-windows-x64.zip
+          generate_release_notes: true
+          name: TachiPi ${{ github.ref_name }}

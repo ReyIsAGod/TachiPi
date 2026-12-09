@@ -47,6 +47,11 @@ Adding another native source = implement `Source` and register it in `App::sourc
     cargo run --release
 Data lives in the OS data dir under `TachiPi/library.db`.
 
+## Releases
+Pushing a `v*` tag (e.g. `v0.2.0`) builds the Windows release binary and publishes it as a
+GitHub Release asset (`TachiPi-<version>-windows-x64.zip`, containing `TachiPi.exe`).
+The version comes from `Cargo.toml`, so bump it there before tagging.
+
 ## Tests
     cargo test
     tools/live_test.sh     # optional: real Suwayomi tests (download ~330 MB, need network)
