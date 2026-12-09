@@ -38,6 +38,8 @@ enum Msg {
     TrackerWhoami(String, Result<String>),                            // service, username
     TrackerPushed(String, Result<crate::trackers::Progress>),         // service, remote progress after push
     BackupDone(String, Result<String>),                               // "export"|"restore", summary
+    MigrateSearch(String, String, Result<Vec<MangaEntry>>),           // source id, query, hits
+    MigrateChapters(i64, Vec<Chapter>, Result<Vec<ChapterEntry>>),    // new manga id, old chapters snapshot, fetched chapters
     Stores(Result<Vec<StoreInfo>>),
     StoreDone(Result<()>),
 }
@@ -258,6 +260,13 @@ pub struct App {
     tracker_hits: Vec<crate::trackers::Hit>,
     tracker_loading: bool,
     tracker_status: HashMap<i64, HashMap<String, crate::trackers::Progress>>,
+    // migration
+    migrate_open: bool,
+    migrate_from: i64,
+    migrate_source: String,
+    migrate_query: String,
+    migrate_hits: Vec<MangaEntry>,
+    migrate_loading: bool,
     // sidebar (nav_order: sidebar order; nav_hidden: tabs hidden from the sidebar)
     nav_order: Vec<Tab>,
     nav_hidden: HashSet<Tab>,
@@ -353,6 +362,7 @@ impl App {
             srv: ServerManager::new(cc.egui_ctx.clone()), manage_server, last_srv: SrvStatus::NotInstalled,
             stores: vec![], store_input: String::new(), src_lang,
             tracker_tokens, tracker_service: crate::trackers::ANILIST.to_string(), tracker_open: false, tracker_manga_id: 0, tracker_query: String::new(), tracker_hits: vec![], tracker_loading: false, tracker_status: HashMap::new(),
+            migrate_open: false, migrate_from: 0, migrate_source: "mangadex".into(), migrate_query: String::new(), migrate_hits: vec![], migrate_loading: false,
             nav_order, nav_hidden,
             dl_dir, import_progress: None, dl_cbz, auto_download, auto_dl_unread_only, dl_queue: vec![], dl_running: false, dl_paused: false, dl_next_id: 0, downloaded: HashSet::new(),
         };
@@ -730,6 +740,29 @@ impl App {
                             }
                         }
                         Err(e) => self.toast = format!("Backup {kind} failed: {e}"),
+                    }
+                }
+                Msg::MigrateSearch(_, _, r) => {
+                    self.migrate_loading = false;
+                    match r {
+                        Ok(hits) => self.migrate_hits = hits,
+                        Err(e) => self.toast = format!("Migration search failed: {e}"),
+                    }
+                }
+                Msg::MigrateChapters(new_id, snapshot, r) => {
+                    match r {
+                        Ok(c) => {
+                            let _ = self.db.save_chapters(new_id, &c);
+                            let news = self.db.chapters(new_id);
+                            self.db.apply_migration_progress(new_id, &snapshot, &news);
+                            self.toast = format!("Migrated — read progress carried over to the new source ({} chapters read)", self.db.read_chapter_count(new_id));
+                        }
+                        Err(e) => self.toast = format!("Migrated, but chapters could not be fetched ({e}); opening the series will load them"),
+                    }
+                    self.migrate_open = false;
+                    self.refresh_lib();
+                    if self.manga.as_ref().map(|m| m.id) == Some(self.migrate_from) || self.migrate_from != new_id {
+                        self.open_manga(new_id, Screen::Main);
                     }
                 }
                 Msg::Stores(r) => {
@@ -1537,6 +1570,75 @@ impl App {
         }
     }
 
+    /// Migration window: find the same series on another source and move to it.
+    fn ui_migrate(&mut self, ctx: &egui::Context) {
+        let mut open = self.migrate_open;
+        let mut search_req: Option<(String, String)> = None;
+        let mut do_migrate: Option<MangaEntry> = None;
+        let from_title = self.db.manga(self.migrate_from).map(|m| m.title.clone()).unwrap_or_default();
+        egui::Window::new("Migrate series").open(&mut open).show(ctx, |ui| {
+            ui.label(format!("Move \"{from_title}\" to another source. Library membership, category, read progress, bookmarks, reader settings and tracker links carry over. Downloaded files stay under the old source folder."));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("To source:");
+                let cur = self.migrate_source.clone();
+                egui::ComboBox::from_id_source("migsrc")
+                    .selected_text(self.sources.iter().find(|s| s.id == cur).map(|s| s.name.clone()).unwrap_or_else(|| cur.clone()))
+                    .show_ui(ui, |ui| {
+                        for s in &self.sources {
+                            if ui.selectable_label(cur == s.id, format!("{} ({})", s.name, s.lang.to_uppercase())).clicked() {
+                                self.migrate_source = s.id.clone();
+                            }
+                        }
+                    });
+                if ui.button("Search").clicked() {
+                    search_req = Some((self.migrate_source.clone(), if self.migrate_query.trim().is_empty() { from_title.clone() } else { self.migrate_query.clone() }));
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Query:");
+                ui.add(egui::TextEdit::singleline(&mut self.migrate_query).hint_text(&from_title).desired_width(300.0));
+            });
+            if self.migrate_loading { ui.spinner(); }
+            let hits = self.migrate_hits.clone();
+            for h in &hits {
+                ui.horizontal(|ui| {
+                    if ui.button("Migrate here").clicked() {
+                        do_migrate = Some(h.clone());
+                    }
+                    ui.label(&h.title);
+                    if !h.status.is_empty() { ui.weak(&h.status); }
+                });
+            }
+        });
+        self.migrate_open = open;
+        if let Some((sid, q)) = search_req {
+            self.migrate_loading = true;
+            self.migrate_hits.clear();
+            let Some(src) = self.source(&sid) else {
+                self.migrate_loading = false;
+                self.toast = "That source is not available right now.".into();
+                return;
+            };
+            self.spawn(move || Msg::MigrateSearch(sid.clone(), q.clone(), src.search(&q, 1).map(|(items, _)| items)));
+        }
+        if let Some(entry) = do_migrate {
+            let snapshot = self.db.chapters(self.migrate_from);
+            match self.db.migrate_manga(self.migrate_from, &self.migrate_source.clone(), &entry.key) {
+                Ok(new_id) => {
+                    self.migrate_hits.clear();
+                    let Some(m) = self.db.manga(new_id) else { return };
+                    let Some(src) = self.source(&m.source) else { return };
+                    let (mk, snap2) = (m.key.clone(), snapshot.clone());
+                    self.migrate_from = new_id;
+                    self.spawn(move || Msg::MigrateChapters(new_id, snap2, src.chapters(&mk)));
+                    self.toast = "Migrating…".into();
+                }
+                Err(e) => self.toast = format!("Migration failed: {e}"),
+            }
+        }
+    }
+
     /// Tracker link window: search a service, pick the right entry, link it.
     fn ui_tracker_link(&mut self, ctx: &egui::Context) {
         let mut open = self.tracker_open;
@@ -1875,6 +1977,17 @@ impl App {
                     }
                 });
                 egui::ScrollArea::vertical().id_source("desc").max_height(130.0).show(ui, |ui| ui.label(&m.description));
+                ui.horizontal(|ui| {
+                    if ui.small_button("Migrate…").on_hover_text("Move this series to another source, carrying your progress over").clicked() {
+                        self.migrate_from = m.id;
+                        self.migrate_open = true;
+                        self.migrate_hits.clear();
+                        self.migrate_query.clear();
+                        if m.source != "mangadex" {
+                            self.migrate_source = "mangadex".into();
+                        }
+                    }
+                });
                 ui.horizontal(|ui| {
                     ui.label("Trackers:");
                     let mid = m.id;
@@ -2536,6 +2649,9 @@ impl eframe::App for App {
         }
         if self.tracker_open {
             self.ui_tracker_link(ctx);
+        }
+        if self.migrate_open {
+            self.ui_migrate(ctx);
         }
         egui::CentralPanel::default().show(ctx, |ui| match self.screen {
             Screen::Main => match self.tab {

@@ -101,6 +101,33 @@ pub struct Category {
     pub sort_order: i64,
 }
 
+/// Chapter-number matching key for migration: the numeric part of a chapter row's
+/// identity ("Ch. 12.5" -> 1250 tenths). Rows without a parseable number fall back
+/// to name matching instead (i64::MIN sentinel never matches).
+fn chap_number_key(c: &Chapter) -> i64 {
+    // Chapter rows don't store the parsed number; recover it from the name.
+    let name = c.name.to_lowercase();
+    let mut num = String::new();
+    let mut seen_digit = false;
+    let mut seen_dot = false;
+    for ch in name.chars() {
+        if ch.is_ascii_digit() {
+            seen_digit = true;
+            if num.len() < 12 { num.push(ch); }
+        } else if seen_digit && ch == '.' && !seen_dot {
+            seen_dot = true;
+            if num.len() < 12 { num.push(ch); }
+        } else if seen_digit {
+            break;
+        }
+    }
+    if !seen_digit { return i64::MIN; }
+    match num.parse::<f64>() {
+        Ok(v) if v >= 0.0 => (v * 10.0).round() as i64,
+        _ => i64::MIN,
+    }
+}
+
 pub fn normalize_category_name(s: &str) -> Result<String> {
     let name = s.trim().trim_matches(|c| c == '.' || c == ' ').to_string();
     if name.is_empty() {
@@ -673,6 +700,82 @@ impl Db {
         let _ = self.0.execute("DELETE FROM tracker_link WHERE manga_id=? AND service=?", params![manga_id, service]);
     }
 
+    /// Migration: re-point a series at a different source entry (new source + key),
+    /// carrying library membership, category, progress, bookmarks, reader settings
+    /// and tracker links over. Chapter rows are matched by number-or-name in
+    /// `apply_migration_progress`; this only moves the series-level data.
+    pub fn migrate_manga(&self, manga_id: i64, new_source: &str, new_key: &str) -> Result<i64> {
+        let old = self.manga(manga_id).ok_or_else(|| anyhow::anyhow!("series not found"))?;
+        if old.source == new_source && old.key == new_key {
+            return Ok(manga_id);
+        }
+        // reuse the destination row if the same series already exists there
+        let dest = self.0.query_row(
+            "SELECT id FROM manga WHERE source=? AND key=?",
+            params![new_source, new_key],
+            |r| r.get::<_, i64>(0),
+        ).optional().ok().flatten();
+        let fav = old.favorite;
+        let cat = self.manga_category(manga_id);
+        let ad = self.manga_auto_download(manga_id);
+        let title = old.title.clone();
+        let tx = self.0.unchecked_transaction()?;
+        let target = match dest {
+            Some(id) => {
+                tx.execute(
+                    "UPDATE manga SET favorite=favorite|?, category_id=?, auto_download=?, title=? WHERE id=?",
+                    params![fav as i64, cat, ad as i64, title, id],
+                )?;
+                id
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO manga(source,key,title,cover,description,author,artist,genres,status,favorite,added_at,category_id,auto_download) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    params![new_source, new_key, old.title, old.cover, old.description, old.author, old.artist, old.genres, old.status, fav as i64, crate::db::now(), cat, ad as i64],
+                )?;
+                tx.last_insert_rowid()
+            }
+        };
+        // reader settings + tracker links follow the series
+        let _ = tx.execute(
+            "INSERT INTO manga_reader(manga_id,mode,rtl,dual) SELECT ?,mode,rtl,dual FROM manga_reader WHERE manga_id=?
+             ON CONFLICT(manga_id) DO NOTHING",
+            params![target, manga_id],
+        );
+        let _ = tx.execute(
+            "INSERT INTO tracker_link(manga_id,service,remote_id,remote_title) SELECT ?,service,remote_id,remote_title FROM tracker_link WHERE manga_id=?
+             ON CONFLICT(manga_id,service) DO NOTHING",
+            params![target, manga_id],
+        );
+        if target != manga_id {
+            // old row + its chapters are dropped by the caller after progress transfer
+            let _ = tx.execute("DELETE FROM manga_reader WHERE manga_id=?", [manga_id]);
+            let _ = tx.execute("DELETE FROM tracker_link WHERE manga_id=?", [manga_id]);
+            let _ = tx.execute("DELETE FROM manga WHERE id=?", [manga_id]);
+        }
+        tx.commit()?;
+        Ok(target)
+    }
+
+    /// Copies read state / progress / bookmarks from the old series' chapters onto
+    /// the new series' chapter rows, matched by chapter number first, then name.
+    /// `old_chapters` are the rows captured before migration; `new_chapters` the
+    /// destination's rows after its chapter list was fetched.
+    pub fn apply_migration_progress(&self, new_id: i64, old_chapters: &[Chapter], new_chapters: &[Chapter]) {
+        use std::collections::HashMap;
+        let by_number: HashMap<i64, &Chapter> = new_chapters.iter().map(|c| (chap_number_key(c), c)).filter(|(k, _)| *k != i64::MIN).collect();
+        let by_name: HashMap<String, &Chapter> = new_chapters.iter().map(|c| (c.name.trim().to_lowercase(), c)).collect();
+        for o in old_chapters {
+            let target = by_number.get(&chap_number_key(o)).copied()
+                .or_else(|| by_name.get(&o.name.trim().to_lowercase()).copied());
+            let Some(t) = target else { continue };
+            let _ = self.0.execute(
+                "UPDATE chapter SET read=MAX(read,?), last_page=MAX(last_page,?), bookmark=MAX(bookmark,?) WHERE id=?",
+                params![o.read as i64, o.last_page, o.bookmark as i64, t.id],
+            );
+        }
+    }
+
     pub fn all_tracker_links(&self) -> Vec<(i64, String, String, String)> {
         let mut st = match self.0.prepare("SELECT manga_id,service,remote_id,COALESCE(remote_title,'') FROM tracker_link") {
             Ok(s) => s,
@@ -849,7 +952,8 @@ mod tests {
           CREATE TABLE manga(id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, description TEXT DEFAULT '', author TEXT DEFAULT '', artist TEXT DEFAULT '', genres TEXT DEFAULT '', status TEXT DEFAULT '', favorite INTEGER DEFAULT 0, added_at INTEGER DEFAULT 0, category_id INTEGER DEFAULT 0, auto_download INTEGER DEFAULT 0, UNIQUE(source,key));
           CREATE TABLE chapter(id INTEGER PRIMARY KEY, manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, key TEXT NOT NULL, name TEXT NOT NULL, number REAL DEFAULT -1, scanlator TEXT DEFAULT '', date INTEGER DEFAULT 0, ord INTEGER DEFAULT 0, read INTEGER DEFAULT 0, last_page INTEGER DEFAULT 0, read_at INTEGER DEFAULT 0, bookmark INTEGER DEFAULT 0, first_seen INTEGER DEFAULT 0, UNIQUE(manga_id,key));
           CREATE TABLE category(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, sort_order INTEGER DEFAULT 0);
-          CREATE TABLE settings(k TEXT PRIMARY KEY, v TEXT);").unwrap();
+          CREATE TABLE settings(k TEXT PRIMARY KEY, v TEXT);
+          CREATE TABLE manga_reader(manga_id INTEGER PRIMARY KEY REFERENCES manga(id) ON DELETE CASCADE, mode TEXT NOT NULL, rtl INTEGER NOT NULL, dual INTEGER NOT NULL);").unwrap();
         db
     }
 
@@ -946,6 +1050,54 @@ mod tests {
         assert!(db.tracker_link(a, "anilist").is_none());
         db.set_tracker_token("anilist", "   ");
         assert!(db.tracker_token("anilist").is_none());
+    }
+
+    #[test]
+    fn migration_moves_series_and_progress() {
+        let db = test_db();
+        db.0.execute_batch("CREATE TABLE tracker_link(manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, service TEXT NOT NULL, remote_id TEXT NOT NULL, remote_title TEXT DEFAULT '', PRIMARY KEY(manga_id, service));").unwrap();
+        let (a, _, _) = seed_two_library_series(&db);
+        let cat = db.create_category("Reading").unwrap();
+        db.set_manga_category(a, cat);
+        db.set_manga_auto_download(a, true);
+        db.save_chapters(a, &[
+            ChapterEntry { key: "o3".into(), name: "Chapter 3".into(), ..Default::default() },
+            ChapterEntry { key: "o2".into(), name: "Chapter 2".into(), ..Default::default() },
+            ChapterEntry { key: "o1".into(), name: "Chapter 1".into(), ..Default::default() },
+        ]).unwrap();
+        let old_chs = db.chapters(a);
+        db.set_progress(old_chs[0].id, 2, true); // Chapter 3 read
+        db.set_bookmark(old_chs[2].id, true); // Chapter 1 bookmarked
+        db.set_manga_reader(a, "webtoon", false, true);
+        db.set_tracker_link(a, "anilist", "42", "Frieren");
+        let snapshot = db.chapters(a);
+
+        let new_id = db.migrate_manga(a, "mangadex", "newkey").unwrap();
+        assert_ne!(new_id, a);
+        assert!(db.manga(a).is_none());
+        let m = db.manga(new_id).unwrap();
+        assert_eq!((m.source.as_str(), m.key.as_str()), ("mangadex", "newkey"));
+        assert!(m.favorite);
+        assert_eq!(db.manga_category(new_id), cat);
+        assert!(db.manga_auto_download(new_id));
+        assert_eq!(db.manga_reader(new_id), Some(("webtoon".into(), false, true)));
+        assert_eq!(db.tracker_link(new_id, "anilist").map(|x| x.0), Some("42".into()));
+
+        // destination source's chapter list (different keys/names for the same numbers)
+        db.save_chapters(new_id, &[
+            ChapterEntry { key: "n3".into(), name: "Ch. 3".into(), ..Default::default() },
+            ChapterEntry { key: "n2".into(), name: "Ch. 2".into(), ..Default::default() },
+            ChapterEntry { key: "n1".into(), name: "Ch. 1".into(), ..Default::default() },
+        ]).unwrap();
+        let new_chs = db.chapters(new_id);
+        db.apply_migration_progress(new_id, &snapshot, &new_chs);
+        let after = db.chapters(new_id);
+        let by_name = |n: &str| after.iter().find(|c| c.name == n).unwrap();
+        assert!(by_name("Ch. 3").read);
+        assert!(!by_name("Ch. 2").read);
+        assert!(by_name("Ch. 1").bookmark);
+        assert_eq!(db.read_chapter_count(new_id), 1);
+        assert_eq!(db.library().len(), 2); // a migrated + b untouched
     }
 
     #[test]
