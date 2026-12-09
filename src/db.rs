@@ -50,6 +50,9 @@ pub struct LibManga {
     pub id: i64,
     pub title: String,
     pub cover: Option<String>,
+    pub author: String,
+    pub artist: String,
+    pub genres: String,
     pub unread: i64,
     pub total: i64,
     pub last_read: i64,
@@ -366,7 +369,7 @@ impl Db {
 
     pub fn library(&self) -> Vec<LibManga> {
         let mut st = match self.0.prepare(
-            "SELECT m.id,m.title,m.cover,m.added_at,
+            "SELECT m.id,m.title,m.cover,m.added_at,m.author,m.artist,m.genres,
                (SELECT COUNT(*) FROM chapter c WHERE c.manga_id=m.id AND c.read=0),
                (SELECT COUNT(*) FROM chapter c WHERE c.manga_id=m.id),
                COALESCE((SELECT MAX(read_at) FROM chapter c WHERE c.manga_id=m.id),0)
@@ -377,7 +380,7 @@ impl Db {
         };
         let rows: Vec<LibManga> = st
             .query_map([], |r| {
-                Ok(LibManga { id: r.get(0)?, title: r.get(1)?, cover: r.get(2)?, added: r.get(3)?, unread: r.get(4)?, total: r.get(5)?, last_read: r.get(6)? })
+                Ok(LibManga { id: r.get(0)?, title: r.get(1)?, cover: r.get(2)?, added: r.get(3)?, author: r.get(4)?, artist: r.get(5)?, genres: r.get(6)?, unread: r.get(7)?, total: r.get(8)?, last_read: r.get(9)? })
             })
             .map(|it| it.filter_map(|x| x.ok()).collect())
             .unwrap_or_default();

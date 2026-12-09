@@ -1521,7 +1521,7 @@ impl App {
         let mut items: Vec<LibManga> = self
             .lib
             .iter()
-            .filter(|m| (self.lib_cat == -1 || self.db.manga_category(m.id) == self.lib_cat) && (q.is_empty() || m.title.to_lowercase().contains(&q)) && (!self.only_unread || m.unread > 0))
+            .filter(|m| (self.lib_cat == -1 || self.db.manga_category(m.id) == self.lib_cat) && lib_matches(m, &q) && (!self.only_unread || m.unread > 0))
             .cloned()
             .collect();
         match self.sort {
@@ -2933,6 +2933,16 @@ fn open_url(url: &str) -> std::io::Result<()> {
     }
 }
 
+/// Does a library row match a search term in its title, author, artist or genres?
+/// (Author/tag clicks rely on this — a plain title-only filter would miss them.)
+fn lib_matches(m: &LibManga, q_lower: &str) -> bool {
+    q_lower.is_empty()
+        || m.title.to_lowercase().contains(q_lower)
+        || m.author.to_lowercase().contains(q_lower)
+        || m.artist.to_lowercase().contains(q_lower)
+        || m.genres.to_lowercase().contains(q_lower)
+}
+
 /// Splits the stored genres string ("Action, Adventure, Fantasy") into tags.
 fn genre_tags(genres: &str) -> Vec<String> {
     genres.split(',').map(|g| g.trim().to_string()).filter(|g| !g.is_empty()).collect()
@@ -3156,6 +3166,16 @@ mod tests {
         let chs = vec![mk(1, false), mk(2, true), mk(3, false), mk(4, true)];
         assert_eq!(displayed_chapters(&chs, false).iter().map(|(i, c)| (*i, c.id)).collect::<Vec<_>>(), vec![(0, 1), (1, 2), (2, 3), (3, 4)]);
         assert_eq!(displayed_chapters(&chs, true).iter().map(|(i, c)| (*i, c.id)).collect::<Vec<_>>(), vec![(1, 2), (3, 4)]);
+    }
+
+    #[test]
+    fn library_search_matches_meta_fields() {
+        let m = LibManga { id: 1, title: "One Piece".into(), cover: None, author: "Eiichiro Oda".into(), artist: String::new(), genres: "Action, Adventure".into(), unread: 0, total: 0, last_read: 0, added: 0 };
+        assert!(lib_matches(&m, "oda"));
+        assert!(lib_matches(&m, "action"));
+        assert!(lib_matches(&m, "one piece"));
+        assert!(!lib_matches(&m, "naruto"));
+        assert!(lib_matches(&m, ""));
     }
 
     #[test]
