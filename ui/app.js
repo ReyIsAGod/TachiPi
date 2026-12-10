@@ -1168,7 +1168,7 @@ function renderManga() {
           ${m.hidden
             ? `<button class="btn" id="m-fav" disabled>${icon("visibilityOff")} Hidden</button><button class="btn" id="m-unhide">${icon("visibility")} Unhide</button>`
             : m.favorite
-              ? `<button class="btn primary" id="m-fav">${icon("star")} In library</button><button class="btn danger" id="m-remove-toggle">Remove…</button>`
+              ? `<button class="btn primary" id="m-fav" title="In your library — click for shelf / remove options">${icon("star")} In library ${icon("arrowDropDown", { cls: "ic ic-sm" })}</button>`
               : `<button class="btn primary" id="m-fav">${icon("star", { outline: true })} Add to library</button>`}
           ${unreadIdx !== undefined && unreadIdx >= 0 ? `<button class="btn" id="m-resume">${icon("play")} ${anyRead ? "Resume" : "Start reading"}</button>` : ""}
           <button class="btn" id="m-download-menu">${icon("download")} Download ${icon("arrowDropDown", { cls: "ic ic-sm" })}</button>
@@ -1218,33 +1218,51 @@ function bindMangaActions(unreadIdx) {
     if (page) { S.manga = page.manga; S.chapters = page.chapters; }
     S.mangaLoading = false; renderManga();
   };
-  $("#m-fav", root)?.addEventListener("click", async () => {
-    if (m.hidden) return;
-    await invoke("set_favorite", { id: m.id, favorite: !m.favorite });
-    const page = await invoke("get_manga", { id: m.id });
-    S.manga = page.manga; S.chapters = page.chapters; renderManga();
-    refreshLibraryData();
-  });
-  $("#m-remove-toggle", root)?.addEventListener("click", () => {
-    $("#m-remove-box", root).innerHTML = `
+  const favBtn = $("#m-fav", root);
+  if (favBtn && m.favorite && !m.hidden) {
+    // In library: clicking opens a small menu instead of removing the series.
+    favBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const catName = (id) => (id === 0 ? "Uncategorised" : (S.categories.find((c) => c.id === id)?.name ?? "Uncategorised"));
+      const cur = catName(m.categoryId);
+      const items = [
+        { label: `Shelf: ${cur} — change…`, icon: "label", onClick: () => {
+          const sel = $("#m-cat", root);
+          if (sel) { sel.focus(); sel.scrollIntoView({ block: "center", behavior: "smooth" }); }
+        } },
+        { sep: true },
+        { label: "Remove from library", icon: "delete", onClick: () => openRemoveConfirm(root, m) },
+      ];
+      openMenu(favBtn, items);
+    });
+  } else if (favBtn && !m.favorite) {
+    favBtn.addEventListener("click", async () => {
+      await invoke("set_favorite", { id: m.id, favorite: true });
+      const page = await invoke("get_manga", { id: m.id });
+      S.manga = page.manga; S.chapters = page.chapters; renderManga();
+      refreshLibraryData();
+    });
+  }
+  function openRemoveConfirm(rootEl, manga) {
+    $("#m-remove-box", rootEl).innerHTML = `
       <div class="banner warn" style="margin-top:10px">
-        <div class="grow">Remove options:</div>
+        <div class="grow">Remove “${esc(manga.title)}” from your library?</div>
         <button class="btn small" id="m-remove-keep">Remove from library (keep files)</button>
         <button class="btn small danger" id="m-remove-del">Remove + delete downloads</button>
       </div>`;
-    $("#m-remove-keep", root).onclick = async () => {
-      await invoke("remove_from_library", { id: m.id, deleteDownloads: false });
-      S.undoRemove = { id: m.id, deleted: false };
+    $("#m-remove-keep", rootEl).onclick = async () => {
+      await invoke("remove_from_library", { id: manga.id, deleteDownloads: false });
+      S.undoRemove = { id: manga.id, deleted: false };
       toast("Removed from library — use Undo to bring it back", { undo: undoRemoveSeries });
-      const page = await invoke("get_manga", { id: m.id }); S.manga = page.manga; renderManga();
+      const page = await invoke("get_manga", { id: manga.id }); S.manga = page.manga; renderManga();
     };
-    $("#m-remove-del", root).onclick = async () => {
-      await invoke("remove_from_library", { id: m.id, deleteDownloads: true });
-      S.undoRemove = { id: m.id, deleted: true };
+    $("#m-remove-del", rootEl).onclick = async () => {
+      await invoke("remove_from_library", { id: manga.id, deleteDownloads: true });
+      S.undoRemove = { id: manga.id, deleted: true };
       toast("Removed and downloads deleted — Undo restores the entry only", { undo: undoRemoveSeries });
-      const page = await invoke("get_manga", { id: m.id }); S.manga = page.manga; renderManga();
+      const page = await invoke("get_manga", { id: manga.id }); S.manga = page.manga; renderManga();
     };
-  });
+  }
   $("#m-unhide", root)?.addEventListener("click", async () => {
     await invoke("set_hidden", { id: m.id, hidden: false });
     toast("Series unhidden — back in your Library");
