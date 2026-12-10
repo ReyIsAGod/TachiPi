@@ -2160,6 +2160,18 @@ async function renderSettings() {
 
 function settingsTailHtml(s) {
   return `
+    <div class="set-section"><h2>${icon("download")} Downloads</h2>
+      <p class="hint">Chapters download to this folder (TachiyomiJ2K layout). Changing the folder imports whatever is already there. Covers are cached separately below.</p>
+      <div class="field"><label>Folder</label>
+        <input type="text" id="set-dldir" value="${esc(s.dlDir || "")}" style="flex:1;max-width:380px">
+        <button class="btn small" id="set-dldir-choose">${icon("folderOpen")} Choose…</button></div>
+      <div class="field"><label class="chk"><input type="checkbox" id="set-cbz" ${s.dlCbz ? "checked" : ""}> Save chapters as .cbz</label></div>
+      <div class="field"><label class="chk"><input type="checkbox" id="set-autodl" ${s.autoDownload ? "checked" : ""}> Auto-download new chapters (per-series opt-in also required)</label></div>
+      <div class="field"><label class="chk"><input type="checkbox" id="set-autodl-unread" ${s.autoDlUnreadOnly ? "checked" : ""} ${s.autoDownload ? "" : "disabled"}> …unread chapters only</label></div>
+      <div class="field"><label>Import</label>
+        <button class="btn" id="set-import">${icon("download")} Import downloaded</button>
+        <span id="set-import-progress" class="spin-row"></span></div>
+    </div>
     <div class="set-section"><h2>${icon("visibilityOff", { outline: true })} Hidden section</h2>
       <p class="hint">Series hidden with Hide move to the locked Hidden tab and vanish from Library, History and Browse — nothing on disk changes. It locks again whenever the app closes.</p>
       <div id="set-hidden-pin">${hiddenPinSettingsHtml(s)}</div>
@@ -2608,6 +2620,8 @@ async function boot() {
     updateImportProgressUi();
     const el = $("#set-import-progress");
     if (el && p) el.innerHTML = `<span class="spinner"></span> ${p.done}/${p.total} ${esc(p.label || "")}`;
+    const libBtn = $("#lib-import");
+    if (libBtn) libBtn.disabled = true;
   });
   await listen("tracker-pushed", (p) => {
     if (p && !p.error) toast(`${p.service} updated: chapter ${p.chaptersRead}`);

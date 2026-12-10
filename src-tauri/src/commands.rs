@@ -686,7 +686,10 @@ pub fn import_downloaded_blocking(state: &Arc<AppState>) -> anyhow::Result<Strin
         match src.resolve_by_title(&s.title_dir) {
             Ok(Some(entry)) => {
                 let stored = want_id.as_ref().and_then(|sid| {
-                    let db = Db::open_existing().ok()?;
+                    // Use the app's own guarded connection: opening a second
+                    // SQLite connection here deadlocks/hangs against the
+                    // main one (the "keeps loading forever" import bug).
+                    let db = state.db();
                     let id = db.upsert_manga(sid, &entry).ok()?;
                     db.set_favorite(id, true);
                     db.update_details(id, &entry);

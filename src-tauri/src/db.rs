@@ -26,7 +26,12 @@ impl Db {
 
     /// Opens the app's database (used by background workers that can't use the UI connection).
     pub fn open_existing() -> Result<Self> {
-        Ok(Self(Connection::open(data_dir().join("library.db"))?))
+        let c = Connection::open(data_dir().join("library.db"))?;
+        // Without a busy timeout the second connection blocks indefinitely
+        // when the app's own connection holds a write transaction — this
+        // made "Import downloaded" hang forever (spinner, no completion).
+        let _ = c.busy_timeout(std::time::Duration::from_secs(10));
+        Ok(Self(c))
     }
 }
 
@@ -204,6 +209,7 @@ impl Db {
         let dir = data_dir();
         std::fs::create_dir_all(&dir)?;
         let c = Connection::open(dir.join("library.db"))?;
+        let _ = c.busy_timeout(std::time::Duration::from_secs(10));
         c.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
              CREATE TABLE IF NOT EXISTS manga(
