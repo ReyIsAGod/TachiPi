@@ -36,8 +36,13 @@ button { font-family: inherit; cursor: pointer; }
 input, select, textarea { font-family: inherit; }
 
 /* ---------- titlebar ---------- */
-#titlebar { display: flex; align-items: center; height: 46px; padding: 0 8px 0 10px; gap: 8px;
+#titlebar { display: flex; align-items: center; height: 46px; padding: 0 0 0 10px; gap: 8px;
   background: var(--bg-2); border-bottom: 1px solid var(--border); -webkit-user-select: none; user-select: none; flex: 0 0 auto; }
+/* Close button reaches the corner: full titlebar height, flush right edge,
+   square on the outer corner, red hover only on the button itself. */
+.tb-controls { align-self: stretch; display: flex; gap: 0; padding-right: 8px; }
+.tb-controls .tb-btn { align-self: center; }
+#win-close.tb-close { align-self: stretch; width: 52px; height: auto; border-radius: 0; margin-right: -8px; }
 .tb-left { display: flex; align-items: center; gap: 10px; }
 .tb-brand { display: flex; align-items: baseline; gap: 7px; }
 .tb-logo { display: inline-flex; align-items: center; line-height: 0; }
@@ -64,7 +69,6 @@ input, select, textarea { font-family: inherit; }
 .tb-name { font-weight: 700; font-size: 15px; letter-spacing: .2px; }
 .tb-version { color: var(--faint); font-size: 11px; }
 .tb-drag { flex: 1; height: 100%; }
-.tb-controls { display: flex; gap: 2px; }
 .tb-btn { background: transparent; border: none; color: var(--muted); width: 34px; height: 32px; border-radius: 8px;
   display: inline-flex; align-items: center; justify-content: center; font-size: 13px; transition: background .15s, color .15s; }
 .tb-btn:hover { background: var(--panel-2); color: var(--text); }
