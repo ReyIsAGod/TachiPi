@@ -45,9 +45,6 @@ pub struct Hit {
 #[derive(Clone, Debug, Default)]
 pub struct Progress {
     pub chapters_read: i64,
-    pub score: i64,
-    pub status: String,
-    pub remote_title: String,
 }
 
 fn http() -> &'static reqwest::blocking::Client {
@@ -179,23 +176,17 @@ pub fn read_progress(service: &str, token: &str, remote_id: &str) -> Result<Prog
     match service {
         ANILIST => {
             let id: i64 = remote_id.parse().map_err(|_| anyhow!("bad id"))?;
-            match anilist(token, "query($id: Int!) { MediaList(mediaId: $id) { progress score status } }", json!({ "id": id })) {
+            match anilist(token, "query($id: Int!) { MediaList(mediaId: $id) { progress } }", json!({ "id": id })) {
                 Ok(v) if v["MediaList"].is_object() => Ok(Progress {
                     chapters_read: v["MediaList"]["progress"].as_i64().unwrap_or(0),
-                    score: v["MediaList"]["score"].as_i64().unwrap_or(0),
-                    status: jstr(&v["MediaList"]["status"]),
-                    remote_title: String::new(),
                 }),
                 _ => Ok(Progress::default()),
             }
         }
         MAL => {
-            let d = mal(token, reqwest::Method::GET, &format!("/manga/{remote_id}?fields=num_chapters,my_list_status"), None)?;
+            let d = mal(token, reqwest::Method::GET, &format!("/manga/{remote_id}?fields=my_list_status"), None)?;
             Ok(Progress {
                 chapters_read: d["my_list_status"]["num_chapters_read"].as_i64().unwrap_or(0),
-                score: d["my_list_status"]["score"].as_i64().unwrap_or(0),
-                status: jstr(&d["my_list_status"]["status"]),
-                remote_title: jstr(&d["title"]),
             })
         }
         KITSU => {
@@ -210,9 +201,6 @@ pub fn read_progress(service: &str, token: &str, remote_id: &str) -> Result<Prog
                     let a = &e["attributes"];
                     Ok(Progress {
                         chapters_read: a["progress"].as_i64().unwrap_or(0),
-                        score: a["score"].as_i64().unwrap_or(0),
-                        status: jstr(&a["status"]),
-                        remote_title: String::new(),
                     })
                 }
                 None => Ok(Progress::default()),

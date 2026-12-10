@@ -17,7 +17,7 @@ mod updates;
 
 use state::AppState;
 use tauri::http::{header, Response};
-use tauri::{Manager, UriSchemeContext};
+use tauri::Manager;
 
 pub fn run() {
     // Without a console in release builds, panics would vanish silently; keep them in a file.

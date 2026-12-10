@@ -6,7 +6,6 @@
 use anyhow::{anyhow, Result};
 use serde_json::Value;
 
-pub const REPO: &str = "ReyIsAGod/TachiPi";
 pub const RELEASES_URL: &str = "https://github.com/ReyIsAGod/TachiPi/releases";
 pub const LATEST_API: &str = "https://api.github.com/repos/ReyIsAGod/TachiPi/releases/latest";
 
@@ -14,7 +13,6 @@ pub const LATEST_API: &str = "https://api.github.com/repos/ReyIsAGod/TachiPi/rel
 pub struct ReleaseInfo {
     pub version: String,
     pub tag: String,
-    pub name: String,
     pub url: String,
     pub body: String,
     pub asset_url: Option<String>,
@@ -60,7 +58,7 @@ fn pick_asset(v: &Value) -> Option<String> {
             }
         }
     }
-    assets.iter().find_map(|a| url(a))
+    assets.iter().find_map(url)
 }
 
 fn parse_release(v: &Value) -> ReleaseInfo {
@@ -69,7 +67,6 @@ fn parse_release(v: &Value) -> ReleaseInfo {
     ReleaseInfo {
         version: tag.trim_start_matches('v').to_string(),
         tag,
-        name: v["name"].as_str().unwrap_or_default().to_string(),
         url: v["html_url"].as_str().unwrap_or(RELEASES_URL).to_string(),
         body: v["body"].as_str().unwrap_or_default().to_string(),
         asset_url: asset,

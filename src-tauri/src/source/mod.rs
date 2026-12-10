@@ -44,7 +44,6 @@ pub type Listing = (Vec<MangaEntry>, bool);
 
 /// Chapter lists must be returned newest-first.
 pub trait Source: Send + Sync {
-    fn name(&self) -> String;
     fn popular(&self, page: u32) -> Result<Listing>;
     fn latest(&self, page: u32) -> Result<Listing>;
     fn search(&self, query: &str, page: u32) -> Result<Listing>;
@@ -99,30 +98,12 @@ pub fn parse_iso(s: &str) -> i64 {
     (era * 146097 + doe - 719468) * 86400 + h * 3600 + mi * 60 + se
 }
 
-pub fn fmt_date(ts: i64) -> String {
-    if ts <= 0 {
-        return String::new();
-    }
-    let z = ts.div_euclid(86400) + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
-    format!("{y:04}-{m:02}-{d:02}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn dates_roundtrip() {
-        let ts = parse_iso("2021-03-01T12:00:00+00:00");
-        assert_eq!(ts, 1614600000);
-        assert_eq!(fmt_date(ts), "2021-03-01");
-        assert_eq!(fmt_date(parse_iso("2024-02-29T00:00:00Z")), "2024-02-29");
+        assert_eq!(parse_iso("2021-03-01T12:00:00+00:00"), 1614600000);
+        assert_eq!(parse_iso("2024-02-29T00:00:00Z"), 1709164800);
     }
 }

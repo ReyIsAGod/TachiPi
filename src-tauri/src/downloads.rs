@@ -350,7 +350,6 @@ mod tests {
 
     struct Fake(String);
     impl Source for Fake {
-        fn name(&self) -> String { "fake".into() }
         fn popular(&self, _: u32) -> Result<Listing> { unimplemented!() }
         fn latest(&self, _: u32) -> Result<Listing> { unimplemented!() }
         fn search(&self, _: &str, _: u32) -> Result<Listing> { unimplemented!() }

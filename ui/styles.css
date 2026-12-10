@@ -2,7 +2,7 @@
 :root {
   --bg: #000000; --bg-2: #0a0a0a; --panel: #141414; --panel-2: #1e1e1e;
   --border: #262626; --text: #f5f5f5; --muted: #a3a3a3; --faint: #737373;
-  --accent: #ffffff; --accent-2: #d4d4d4; --accent-grad: #ffffff;
+  --accent: #ffffff; --accent-2: #d4d4d4;
   --good: #4ade80; --warn: #fbbf24; --bad: #f87171;
   --sidebar-w: 232px; --sidebar-rail: 72px; --radius: 14px;
   --shadow: 0 18px 50px rgba(0,0,0,.6);
@@ -11,7 +11,7 @@
 [data-theme="light"] {
   --bg: #f5f5f2; --bg-2: #ffffff; --panel: #eceae4; --panel-2: #dfddd4;
   --border: #d4d1c7; --text: #1c1b17; --muted: #5f5b52; --faint: #98938a;
-  --accent: #1c1b17; --accent-2: #44403a; --accent-grad: #1c1b17;
+  --accent: #1c1b17; --accent-2: #44403a;
   --shadow: 0 18px 50px rgba(60,55,40,.18);
 }
 * { box-sizing: border-box; margin: 0; padding: 0; }
