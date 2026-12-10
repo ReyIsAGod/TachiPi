@@ -1569,8 +1569,6 @@ function bindMangaActions(unreadIdx) {
     toast(e.target.checked ? "Auto-download on for this series" : "Auto-download off for this series");
   };
   $("#m-migrate", root).onclick = () => openMigrateModal();
-  // Tracker card removed from the series page (Trackers section gone);
-  // tracker linking remains available via the backend commands.
   $("#m-bm-only", root).onchange = (e) => { S.bookmarkedOnly = e.target.checked; renderChapterList(); };
   const chQ = $("#m-ch-q", root);
   if (chQ) {
@@ -1948,100 +1946,6 @@ async function toggleReaderBookmark() {
 
 /* ---- trackers ---- */
 const TRACKER_SVCS = [["anilist", "AniList"], ["mal", "MyAnimeList"], ["kitsu", "Kitsu"]];
-async function loadTrackerStatus(mangaId) {
-  const host = $("#m-trackers"); if (!host) return;
-  const settings = S.settings || (S.settings = await invoke("get_settings").catch(() => ({})));
-  const tokens = settings?.trackers || {};
-  let links = {};
-  try { links = (await invoke("tracker_links", { mangaId })) || {}; } catch {}
-  S.trackerLinks = S.trackerLinks || {};
-  S.trackerLinks[mangaId] = links;
-  const html = TRACKER_SVCS.map(([svc, label]) => {
-    const link = links[svc];
-    const has = !!(tokens[svc] && String(tokens[svc]).trim());
-    const tip = link ? `${label}: ${link.title} (#${link.id})` : has ? `${label}: token set, not linked` : `${label}: no token (Settings → Trackers)`;
-    return `<span class="tag ${link ? "ok" : "lang"}" title="${esc(tip)}">${esc(label)}: ${link ? icon("checkCircle", { cls: "ic ic-xs" }) : "—"}</span>`;
-  }).join(" ");
-  host.innerHTML = html;
-}
-function openTrackerModal() {
-  const m = S.manga; if (!m) return;
-  const tokens = S.settings?.trackers || {};
-  const body = `
-    <p><strong style="color:var(--text)">“${esc(m.title)}”</strong> — link to AniList/MyAnimeList/Kitsu so reading progress syncs there.</p>
-    <div id="tr-rows" style="margin-top:12px">
-      ${TRACKER_SVCS.map(([svc, label]) => `
-        <div class="row" data-svc="${svc}">
-          <strong style="min-width:110px">${esc(label)}</strong>
-          <span class="row-main faint" data-tr-state="${svc}">not linked</span>
-          ${tokens[svc] ? `<button class="btn small" data-tr-search="${svc}">${icon("search")} Search</button>` : `<span class="faint small">add a token in Settings → Trackers</span>`}
-          <button class="btn small danger" data-tr-unlink="${svc}" style="display:none">${icon("link")} Unlink</button>
-        </div>`).join("")}
-    </div>
-    <div class="field" style="margin-top:14px"><label style="min-width:auto">Query</label>
-      <input type="text" id="tr-q" placeholder="${esc(m.title)}" style="flex:1">
-      <span id="tr-spin"></span></div>
-    <div id="tr-hits"></div>`;
-  const back = openModal("Trackers", body);
-  refreshTrackerLinks(back, m.id);
-  back.addEventListener("click", async (e) => {
-    const searchBtn = e.target.closest("[data-tr-search]");
-    const unlinkBtn = e.target.closest("[data-tr-unlink]");
-    const linkBtn = e.target.closest("[data-tr-link]");
-    if (searchBtn) {
-      const svc = searchBtn.dataset.trSearch;
-      back.querySelectorAll(".row[data-svc]").forEach((r) => r.style.outline = "");
-      const sel = back.querySelector(`[data-svc="${svc}"]`);
-      if (sel) sel.style.outline = "2px solid var(--accent)";
-      await runTrackerSearch(back, svc);
-    } else if (unlinkBtn) {
-      await invoke("tracker_unlink", { mangaId: m.id, service: unlinkBtn.dataset.trUnlink });
-      toast("Unlinked");
-      refreshTrackerLinks(back, m.id); loadTrackerStatus(m.id);
-    } else if (linkBtn) {
-      const [svc, rid, rt] = linkBtn.dataset.trLink.split("|");
-      await invoke("tracker_link", { mangaId: m.id, service: svc, remoteId: rid, remoteTitle: rt });
-      toast(`Linked to ${rt}`);
-      refreshTrackerLinks(back, m.id); loadTrackerStatus(m.id);
-    }
-  });
-}
-async function refreshTrackerLinks(back, mangaId) {
-  let links = {};
-  try { links = (await invoke("tracker_links", { mangaId })) || {}; } catch {}
-  S.trackerLinks = S.trackerLinks || {};
-  S.trackerLinks[mangaId] = links;
-  for (const [svc] of TRACKER_SVCS) {
-    const st = back.querySelector(`[data-tr-state="${svc}"]`);
-    const un = back.querySelector(`[data-tr-unlink="${svc}"]`);
-    const link = links[svc];
-    if (st) st.innerHTML = link ? `${icon("checkCircle", { cls: "ic ic-xs" })} ${esc(link.title)} (#${esc(link.id)})` : "not linked";
-    if (un) un.style.display = link ? "" : "none";
-  }
-}
-async function runTrackerSearch(back, svc) {
-  const m = S.manga; if (!m) return;
-  const q = back.querySelector("#tr-q").value.trim() || m.title;
-  const spin = back.querySelector("#tr-spin");
-  const hitsHost = back.querySelector("#tr-hits");
-  spin.innerHTML = `<span class="spinner"></span>`;
-  hitsHost.innerHTML = "";
-  try {
-    const hits = (await invoke("tracker_search", { mangaId: m.id, service: svc, query: q })) || [];
-    spin.innerHTML = "";
-    if (!hits.length) { hitsHost.innerHTML = `<p class="faint" style="padding:10px">No hits.</p>`; return; }
-    hitsHost.innerHTML = `<div class="list">${hits.map((h) => `
-      <div class="row">
-        ${h.cover ? `<img class="thumb" loading="lazy" src="${esc(imgUrl(h.cover))}" alt="">` : thumbFallbackHtml()}
-        <div class="row-main"><strong>${esc(h.title)}</strong>
-          <div class="row-sub">${h.chapters ? h.chapters + " ch · " : ""}#${esc(h.id)}</div></div>
-        <button class="btn small primary" data-tr-link="${esc(svc)}|${esc(h.id)}|${esc(h.title)}">${icon("link")} Link</button>
-      </div>`).join("")}</div>`;
-  } catch (e) {
-    spin.innerHTML = "";
-    hitsHost.innerHTML = `<p style="color:var(--bad);padding:10px">${esc(e)}</p>`;
-  }
-}
 
 
 /* ---- migration ---- */
