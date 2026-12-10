@@ -87,7 +87,36 @@ input, select, textarea { font-family: inherit; }
 .tb-btn { background: transparent; border: none; color: var(--muted); width: 34px; height: 32px; border-radius: 8px;
   display: inline-flex; align-items: center; justify-content: center; font-size: 13px; transition: background .15s, color .15s; }
 .tb-btn:hover { background: var(--panel-2); color: var(--text); }
+/* Close hover stays red with white X (its own background, theme-independent). */
 .tb-close:hover { background: #e81123; color: #fff; }
+/* Light mode: every icon follows the (dark) text colour — never a hard-coded
+   light fill. `.ic` uses currentColor already; this also covers context
+   colours (muted buttons), outline icons, hero/faint glyphs and the sidebar
+   nav, whose fills were hard-coded white. Reader stays dark in both themes,
+   so its bar is explicitly excluded. */
+[data-theme="light"] .ic,
+[data-theme="light"] .nav-svg,
+[data-theme="light"] #titlebar svg,
+[data-theme="light"] .banner-ic svg,
+[data-theme="light"] .tb-btn svg { fill: currentColor; }
+[data-theme="light"] .ic-faint { color: var(--muted); opacity: 1; }
+[data-theme="light"] .icon-btn { color: var(--muted); }
+[data-theme="light"] .icon-btn:hover { color: var(--text); }
+[data-theme="light"] .tb-btn { color: var(--muted); }
+[data-theme="light"] .tb-btn:hover { color: var(--text); }
+[data-theme="light"] .nav-item { color: var(--muted); }
+[data-theme="light"] .nav-item:hover { color: var(--text); }
+[data-theme="light"] .nav-item.active { color: var(--text); }
+[data-theme="light"] .nav-item .nav-svg { fill: currentColor; opacity: .8; }
+[data-theme="light"] .server-pill { color: var(--muted); }
+[data-theme="light"] .server-pill:hover { color: var(--text); }
+[data-theme="light"] .section-title .ic { color: var(--text); }
+[data-theme="light"] .set-section h2 .ic { color: var(--text); }
+[data-theme="light"] .thumb-fallback { color: var(--muted); opacity: 1; }
+[data-theme="light"] .cover-fallback { color: var(--muted); }
+[data-theme="light"] .manga-cover-fallback { color: var(--muted); }
+[data-theme="light"] .reader-bar .ic { fill: currentColor; color: inherit; }
+[data-theme="light"] .bm-mark { color: var(--gold-text); }
 
 /* ---------- shell + sidebar ---------- */
 #shell { display: flex; flex: 1; min-height: 0; }
@@ -104,8 +133,8 @@ body.sidebar-collapsed #sidebar { width: var(--sidebar-rail); }
 .nav-item.active::before { content:""; position:absolute; left:-10px; top:20%; height:60%; width:3px; border-radius:3px; background: var(--gold-nav-bar); }
 .nav-icon { width: 24px; height: 20px; flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; line-height: 0; }
 .nav-svg { width: 20px; height: 20px; display: block; }
-.nav-item .nav-svg { fill: #fff; stroke: none; opacity: .62; transition: opacity .15s; }
-.nav-item:hover .nav-svg { opacity: .85; }
+.nav-item .nav-svg { fill: currentColor; stroke: none; opacity: .72; transition: opacity .15s; }
+.nav-item:hover .nav-svg { opacity: .95; }
 .nav-item.active .nav-svg { opacity: 1; }
 .nav-row .nav-svg { fill: currentColor; stroke: none; opacity: .75; }
 .nav-label { overflow: hidden; text-overflow: ellipsis; transition: opacity .15s; }
