@@ -97,7 +97,7 @@ Data lives in the OS data dir under `TachiPi/library.db` (unchanged from the egu
 existing libraries, covers and downloads carry over).
 
 ## Releases
-The current release is **v1.2.4**. To cut a new one, either open **Actions → Release → Run
+The current release is **v1.2.5**. To cut a new one, either open **Actions → Release → Run
 workflow** and pick a bump (patch/minor) or type an explicit version — it bumps
 `Cargo.toml` + `Cargo.lock`, commits, tags `vX.Y.Z`, builds Windows, Linux, and macOS
 binaries, and publishes installers (plus portable archives) on the same GitHub Release.
@@ -130,15 +130,12 @@ first (which holds a single `version = "..."` line, bumped by the automation).
 ## License
 
 TachiPi is open source under the
-[Mozilla Public License 2.0 (MPL-2.0)](LICENSE) — the same license used by
-[Suwayomi-Server](https://github.com/Suwayomi/Suwayomi-Server) and
-[Syncthing](https://github.com/syncthing/syncthing), so the two can be combined
-freely (including in a future Syncthing-based sync feature). Commercial use is
+[Mozilla Public License 2.0 (MPL-2.0)](LICENSE). Commercial use is
 allowed; modifications to MPL-covered files must stay under the MPL-2.0 and
 keep the license notice, while your own larger works may use other terms.
 
 This applies to TachiPi's own code and assets. Third-party components keep
-their own licenses (e.g. the Tachiyomi/Mihon extensions and Suwayomi-Server
-downloaded at runtime, and the Rust/npm dependencies in Cargo.lock /
+their own licenses (e.g. the Tachiyomi/Mihon extensions and the extension
+server downloaded at runtime, and the Rust/npm dependencies in Cargo.lock /
 package-lock.json).
 
