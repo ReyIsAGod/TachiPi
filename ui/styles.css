@@ -321,6 +321,9 @@ img.cover-broken { display: none !important; }
 .menu button.item { display: flex; width: 100%; align-items: center; gap: 9px; padding: 9px 11px; border-radius: 8px;
   background: none; border: none; color: var(--text); font-size: 13px; text-align: left; }
 .menu button.item:hover { background: var(--panel-2); }
+/* Library sort dropdown: direction arrow pinned to the right edge. */
+.menu button.item .sort-dir { margin-left: auto; color: var(--gold-text); display: inline-flex; align-items: center; padding-left: 18px; }
+.menu button.item.sort-selected { background: var(--gold-soft); }
 .menu button.item.danger { color: #fca5a5; }
 .menu .sep { height: 1px; background: var(--border); margin: 5px 4px; }
 .lock-icon { font-size: 56px; margin-bottom: 16px; }
