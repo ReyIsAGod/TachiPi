@@ -588,6 +588,7 @@ impl AppState {
         let st = self.clone();
         std::thread::spawn(move || {
             let mut last = st.srv.status();
+            let mut reconciled_once = false;
             let mut last_install_emit = std::time::Instant::now();
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(500));
@@ -606,7 +607,12 @@ impl AppState {
                 // repositories: ensure the default Keiyoushi store is present,
                 // and re-add any user-added repository missing from the server
                 // so installed repositories persist across restarts/resets.
-                if state_changed && cur == SrvStatus::Running {
+                // Also reconcile on the FIRST observation of Running (watcher
+                // starts after the server may already be up — e.g. users whose
+                // default Keiyoushi store was stripped by older builds must
+                // get it back on upgrade, not just on a later restart).
+                if (state_changed && cur == SrvStatus::Running) || (last == cur && cur == SrvStatus::Running && !reconciled_once) {
+                    reconciled_once = true;
                     reconcile_user_stores(&st);
                 }
                 let progress_tick = matches!(cur, SrvStatus::Installing { .. } | SrvStatus::Starting)
