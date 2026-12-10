@@ -251,33 +251,32 @@ jobs:
           cp "$src_bin" "$stage/"
           cp README.md "$stage/"
           tar -czf "TachiPi-${version}-${ARCHIVE_NAME}" -C dist "TachiPi-${version}-${archive_base}"
-          # App bundle -> component pkg; flag-only pkg for the optional choice.
+          # App bundle -> single component pkg. The Suwayomi opt-in flag rides
+          # along as a plain file (Library/Application Support/TachiPi/...),
+          # which Installer delivers to the same location the old second
+          # component package used.
           app="dist/TachiPi.app"
           mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
           install -m 0755 "$src_bin" "$app/Contents/MacOS/TachiPi"
           install -m 0644 README.md "$app/Contents/Resources/README.md"
           sed "s/__VERSION__/${version}/g" packaging/macos/Info.plist.tmpl > "$app/Contents/Info.plist"
           pkgroot="dist/pkgroot"
-          mkdir -p "$pkgroot/Applications"
+          mkdir -p "$pkgroot/Applications" "$pkgroot/Library/Application Support/TachiPi"
           cp -R "$app" "$pkgroot/Applications/TachiPi.app"
-          suwayroot="dist/suwayroot/Library/Application Support/TachiPi"
-          mkdir -p "$suwayroot"
-          printf 'macos:%s:%s\n' "$version" "$(date +%s)" > "$suwayroot/setup-suwayomi.flag"
-          chmod 0644 "$suwayroot/setup-suwayomi.flag"
-          app_kb=$(du -sk "$pkgroot/Applications/TachiPi.app" | cut -f1)
-          # Build the component packages next to the distribution file and run
-          # productbuild from that directory with a bare --package-path .
-          # (Splitting pkgs and distribution.xml across directories made
-          # productbuild silently omit them: the product contained only the
-          # Distribution file, ~850 bytes - seen in v0.4.3/v1.1.1/v1.1.2.)
-          # The tar check below fails the job if embedding ever breaks again.
+          printf 'macos:%s:%s\n' "$version" "$(date +%s)" > "$pkgroot/Library/Application Support/TachiPi/setup-suwayomi.flag"
+          chmod 0644 "$pkgroot/Library/Application Support/TachiPi/setup-suwayomi.flag"
+          # Single-package product via --package mode: productbuild synthesizes
+          # the distribution AND embeds the component by construction. NOTE:
+          # the previous two-choice hand-written distribution.xml (productbuild
+          # --distribution) silently produced empty installers (only the
+          # Distribution file, ~850 bytes) in v0.4.3/v1.1.1/v1.1.2/v1.1.3 - the
+          # referenced component pkgs were never embedded. The tar check below
+          # fails the job if that ever happens again.
           pkgbuild --root "$pkgroot" --identifier io.github.reyisagod.tachipi.app --version "$version" --install-location / dist/app.pkg
-          pkgbuild --root "dist/suwayroot" --identifier io.github.reyisagod.tachipi.suwayomi --version "$version" --install-location / dist/suwayomi.pkg
-          sed -e "s/__VERSION__/${version}/g" -e "s/__APP_KBYTES__/${app_kb}/g" packaging/macos/distribution.xml.tmpl > dist/distribution.xml
-          (cd dist && productbuild --distribution distribution.xml --package-path . "../TachiPi-${version}-${archive_base}.pkg")
-          # Fail loudly if the component packages did not get embedded (the
+          productbuild --package dist/app.pkg "TachiPi-${version}-${archive_base}.pkg"
+          # Fail loudly if the component package did not get embedded (a
           # product pkg is a xar/bsdtar archive: Distribution + *.pkg members).
-          for member in Distribution app.pkg suwayomi.pkg; do
+          for member in Distribution app.pkg; do
             if ! tar -tf "TachiPi-${version}-${archive_base}.pkg" | grep -qx "$member"; then
               echo "::error::${member} missing from TachiPi-${version}-${archive_base}.pkg - productbuild did not embed it"
               exit 1

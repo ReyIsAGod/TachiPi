@@ -1,6 +1,6 @@
 [package]
 name = "tachipi"
-version = "1.1.3"
+version = "1.1.4"
 edition = "2021"
 description = "Native desktop manga reader inspired by TachiyomiJ2K (library, reader, browse/extensions)"
 
