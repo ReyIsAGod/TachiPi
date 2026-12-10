@@ -6,7 +6,7 @@ use crate::db::{self, Db};
 use crate::downloads::{self, Progress};
 use crate::server::{ServerManager, Status as SrvStatus};
 use crate::source::{mangadex::MangaDex, suwayomi::{self, Suwayomi}, Source, SourceInfo};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AO};
 use std::sync::{Arc, Mutex};
@@ -169,27 +169,6 @@ impl AppState {
             })
     }
 
-    /// Like `source_info`, but uses an already-held db guard for the fallback
-    /// (for callers that hold one — re-locking would deadlock).
-    pub fn source_info_with(&self, db: &Db, id: &str) -> Option<SourceInfo> {
-        let live = {
-            let guard = self.sources.lock().unwrap();
-            guard.iter().find(|s| s.id == id).cloned()
-        };
-        live.or_else(|| db.source_info(id).map(|(name, lang)| SourceInfo { id: id.into(), name, lang, latest: true, nsfw: false }))
-            .or_else(|| {
-                if id == "mangadex" {
-                    Some(SourceInfo { id: id.into(), name: "MangaDex".into(), lang: "en".into(), latest: true, nsfw: false })
-                } else {
-                    None
-                }
-            })
-    }
-
-    pub fn source_display_name(&self, id: &str) -> String {
-        self.source_info(id).map(|s| s.name).unwrap_or_else(|| id.to_string())
-    }
-
     pub fn source_display_name_with(&self, db: &Db, id: &str) -> String {
         let live = self.sources.lock().unwrap().clone();
         resolve_source_name(&live, db, id)
@@ -201,30 +180,6 @@ impl AppState {
         }
         let s = self.source_info(id)?;
         Some(format!("{} ({})", s.name, s.lang.to_uppercase()))
-    }
-
-    /// Maps an on-disk source folder ("Weeb Central (EN)") back to its source id,
-    /// using the live source list first, then the saved sources table.
-    pub fn source_id_for_dir(&self, source_dir: &str) -> Option<String> {
-        let want = source_dir.to_lowercase();
-        if want == "mangadex (en)" {
-            return Some("mangadex".to_string());
-        }
-        // Clone the list first: source_dir_name() re-locks `sources` (and maybe
-        // the db), and std Mutex is not reentrant.
-        let live: Vec<SourceInfo> = self.sources.lock().unwrap().clone();
-        for s in &live {
-            if self.source_dir_name(&s.id).map(|d| d.to_lowercase()) == Some(want.clone()) {
-                return Some(s.id.clone());
-            }
-        }
-        self.db().all_sources().into_iter().find_map(|(id, name, lang)| {
-            if format!("{} ({})", name, lang.to_uppercase()).to_lowercase() == want {
-                Some(id)
-            } else {
-                None
-            }
-        })
     }
 
     pub fn manga_dl_dir(&self, m: &db::Manga) -> Option<PathBuf> {

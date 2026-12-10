@@ -136,14 +136,6 @@ pub fn remove_store(base: &str, url: &str) -> Result<()> {
     Ok(())
 }
 
-/// Adds `default_url` when the server has no extension store yet.
-pub fn ensure_default_store(base: &str, default_url: &str) -> Result<()> {
-    if list_stores(base)?.is_empty() {
-        add_store(base, default_url)?;
-    }
-    Ok(())
-}
-
 impl Suwayomi {
     pub fn new(base: &str, sid: &str) -> Self {
         Self { base: norm(base), sid: sid.to_string() }
@@ -187,9 +179,6 @@ impl Suwayomi {
 }
 
 impl Source for Suwayomi {
-    fn name(&self) -> String {
-        format!("Suwayomi source {}", self.sid)
-    }
     fn popular(&self, page: u32) -> Result<Listing> {
         self.list("POPULAR", page, None)
     }
@@ -284,7 +273,6 @@ mod tests {
     #[ignore]
     fn live_server() {
         let b = "http://127.0.0.1:4567";
-        ensure_default_store(b, "https://raw.githubusercontent.com/keiyoushi/extensions/repo/index.min.json").unwrap();
         assert!(!list_stores(b).unwrap().is_empty());
         let exts = list_extensions(b).unwrap();
         assert!(exts.len() > 100, "got {}", exts.len());

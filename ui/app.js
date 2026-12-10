@@ -13,7 +13,6 @@ const fmtDate = (ts) => {
 const debounce = (fn, ms = 220) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
 
 /* ---- Tauri bridge (falls back to a stub for plain-browser previews) ---- */
-const T = () => window.__TAURI__;
 const inTauri = () => !!window.__TAURI__;
 async function invoke(cmd, args = {}) {
   if (inTauri()) return window.__TAURI__.core.invoke(cmd, args);

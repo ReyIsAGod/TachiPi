@@ -1027,7 +1027,7 @@ impl Db {
     /// the new series' chapter rows, matched by chapter number first, then name.
     /// `old_chapters` are the rows captured before migration; `new_chapters` the
     /// destination's rows after its chapter list was fetched.
-    pub fn apply_migration_progress(&self, new_id: i64, old_chapters: &[Chapter], new_chapters: &[Chapter]) {
+    pub fn apply_migration_progress(&self, _new_id: i64, old_chapters: &[Chapter], new_chapters: &[Chapter]) {
         use std::collections::HashMap;
         let by_number: HashMap<i64, &Chapter> = new_chapters.iter().map(|c| (chap_number_key(c), c)).filter(|(k, _)| *k != i64::MIN).collect();
         let by_name: HashMap<String, &Chapter> = new_chapters.iter().map(|c| (c.name.trim().to_lowercase(), c)).collect();
@@ -1040,16 +1040,6 @@ impl Db {
                 params![o.read as i64, o.last_page, o.bookmark as i64, t.id],
             );
         }
-    }
-
-    pub fn all_tracker_links(&self) -> Vec<(i64, String, String, String)> {
-        let mut st = match self.0.prepare("SELECT manga_id,service,remote_id,COALESCE(remote_title,'') FROM tracker_link") {
-            Ok(s) => s,
-            Err(_) => return vec![],
-        };
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-            .map(|it| it.filter_map(|x| x.ok()).collect())
-            .unwrap_or_default()
     }
 
     /// Read-chapters count for a series (chapters marked read) — the number trackers show.
@@ -1075,10 +1065,6 @@ impl Db {
             .execute("UPDATE manga SET auto_download=? WHERE id=?", params![on as i64, manga_id]);
     }
 
-    /// Favourites in one shelf (0 = "Uncategorised") with chapter counts, like `library()`.
-    pub fn library_in_category(&self, category_id: i64) -> Vec<LibManga> {
-        self.library().into_iter().filter(|m| self.manga_category(m.id) == category_id).collect()
-    }
 }
 
 #[cfg(test)]
@@ -1239,7 +1225,7 @@ mod tests {
         let db = test_db();
         let (a, _, _) = seed_two_library_series(&db);
         assert_eq!(db.manga_category(a), 0);
-        assert_eq!(db.library_in_category(0).len(), 2);
+        assert_eq!(db.library().iter().filter(|m| db.manga_category(m.id) == 0).count(), 2);
 
         let id = db.create_category("  Reading  ").unwrap();
         assert_eq!(db.categories(), vec![Category { id, name: "Reading".into(), sort_order: 0 }]);
@@ -1248,8 +1234,8 @@ mod tests {
         assert!(db.create_category(&"x".repeat(121)).is_err());
         db.set_manga_category(a, id);
         assert_eq!(db.manga_category(a), id);
-        assert_eq!(db.library_in_category(id).len(), 1);
-        assert_eq!(db.library_in_category(0).len(), 1);
+        assert_eq!(db.library().iter().filter(|m| db.manga_category(m.id) == id).count(), 1);
+        assert_eq!(db.library().iter().filter(|m| db.manga_category(m.id) == 0).count(), 1);
 
         db.rename_category(id, "In progress").unwrap();
         assert_eq!(db.categories()[0].name, "In progress");
@@ -1264,7 +1250,7 @@ mod tests {
         db.delete_category(id);
         assert!(db.categories().iter().all(|c| c.id != id));
         assert_eq!(db.manga_category(a), 0);
-        assert_eq!(db.library_in_category(0).len(), 2);
+        assert_eq!(db.library().iter().filter(|m| db.manga_category(m.id) == 0).count(), 2);
         assert_eq!(db.library().len(), 2);
     }
 
@@ -1371,7 +1357,7 @@ mod tests {
     #[test]
     fn stats_and_recents_exclude_hidden() {
         let db = test_db();
-        let (a, b, _) = seed_two_library_series(&db);
+        let (a, _, _) = seed_two_library_series(&db);
         db.save_chapters(a, &[ChapterEntry { key: "1".into(), name: "c1".into(), ..Default::default() }, ChapterEntry { key: "2".into(), name: "c2".into(), ..Default::default() }]).unwrap();
         let chs = db.chapters(a);
         db.set_progress(chs[0].id, 1, true);
@@ -1419,7 +1405,6 @@ mod tests {
         assert_eq!(db.tracker_link(a, "anilist"), Some(("123".into(), "Frieren".into())));
         db.set_tracker_link(a, "anilist", "456", "Frieren (fixed)"); // re-link replaces
         assert_eq!(db.tracker_link(a, "anilist").map(|x| x.0), Some("456".into()));
-        assert_eq!(db.all_tracker_links().len(), 1);
         db.save_chapters(a, &[ChapterEntry { key: "1".into(), name: "c1".into(), ..Default::default() }, ChapterEntry { key: "2".into(), name: "c2".into(), ..Default::default() }]).unwrap();
         let chs = db.chapters(a);
         db.set_progress(chs[0].id, 1, true);

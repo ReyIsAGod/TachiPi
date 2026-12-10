@@ -5,11 +5,10 @@
 use crate::covers;
 use crate::db::{self, Db};
 use crate::downloads;
-use crate::logic::{self, Sort};
+use crate::logic;
 use crate::models::*;
-use crate::server::Status as SrvStatus;
-use crate::source::suwayomi::{self, ExtInfo};
-use crate::source::{fmt_date, ChapterEntry, MangaEntry, Source, SourceInfo};
+use crate::source::suwayomi::{self};
+use crate::source::{MangaEntry, Source, SourceInfo};
 use crate::state::{self, AppState};
 use anyhow::Result;
 use serde::Deserialize;
@@ -18,20 +17,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering as AO;
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, State};
+use tauri::State;
 
 pub type CmdResult<T> = Result<T, String>;
-
-fn blocking<T, F>(f: F) -> CmdResult<T>
-where
-    F: FnOnce() -> Result<T> + Send + 'static,
-    T: Send + 'static,
-{
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
-        Ok(r) => r.map_err(|e| e.to_string()),
-        Err(_) => Err("internal error".into()),
-    }
-}
 
 async fn run_blocking<T, F>(f: F) -> CmdResult<T>
 where
@@ -866,12 +854,9 @@ pub async fn update_library(state: State<'_, Arc<S>>) -> CmdResult<String> {
         for m in &lib {
             let Some(full) = st.db().manga(m.id) else { continue };
             let Some(src) = st.source(&full.source) else { continue };
-            match src.chapters(&full.key) {
-                Ok(chs) => {
-                    let _ = st.db().save_chapters(m.id, &chs);
-                    updated += 1;
-                }
-                Err(_) => {}
+            if let Ok(chs) = src.chapters(&full.key) {
+                let _ = st.db().save_chapters(m.id, &chs);
+                updated += 1;
             }
         }
         for m in &lib {
@@ -1256,8 +1241,7 @@ pub async fn tracker_unlink(state: State<'_, Arc<S>>, manga_id: i64, service: St
 }
 
 #[tauri::command]
-pub async fn tracker_whoami(state: State<'_, Arc<S>>, service: String, token: String) -> CmdResult<String> {
-    let st = state.inner().clone();
+pub async fn tracker_whoami(_state: State<'_, Arc<S>>, service: String, token: String) -> CmdResult<String> {
     run_blocking(move || crate::trackers::whoami(&service, token.trim())).await
 }
 

@@ -98,9 +98,6 @@ fn list(extra: &str, query: Option<&str>, page: u32) -> Result<Listing> {
 }
 
 impl Source for MangaDex {
-    fn name(&self) -> String {
-        "MangaDex".into()
-    }
     fn popular(&self, page: u32) -> Result<Listing> {
         list("&order[followedCount]=desc", None, page)
     }

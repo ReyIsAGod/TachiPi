@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 /// The Suwayomi release this app was built and tested against (its GraphQL API changes between majors).
 pub const VERSION: &str = "v2.4.2373";
 pub const PORT: u16 = 4567;
-pub const DEFAULT_STORE: &str = "https://raw.githubusercontent.com/keiyoushi/extensions/repo/index.min.json";
 /// Marker dropped by the optional installer component ("Set up Suwayomi on first
 /// launch"). Its trimmed contents act as a one-shot request key: the app consumes
 /// it once, remembers the key in settings, and starts the normal download.
@@ -146,14 +145,10 @@ impl ServerManager {
         find_java(&d).is_some() && d.join("bin").join("Suwayomi-Server.jar").exists()
     }
 
-    /// Per-user installer flag (in the app data dir the server also lives in).
-    pub fn installer_flag_path(&self) -> PathBuf {
-        self.root.join(INSTALLER_FLAG)
-    }
-
     /// Marker paths system-wide installers may drop (per-user path first).
     fn installer_flag_candidates(&self) -> Vec<PathBuf> {
-        let mut v = vec![self.installer_flag_path()];
+        #[allow(unused_mut)]
+        let mut v = vec![self.root.join(INSTALLER_FLAG)];
         #[cfg(target_os = "linux")]
         v.push(PathBuf::from("/etc/tachipi").join(INSTALLER_FLAG));
         #[cfg(target_os = "macos")]
@@ -424,7 +419,6 @@ mod tests {
         }
         assert_eq!(m.status(), Status::Running, "{}", log_tail(&m.log_path()));
         assert!(is_up(&m.base_url()));
-        crate::source::suwayomi::ensure_default_store(&m.base_url(), DEFAULT_STORE).unwrap();
         m.stop();
         assert_eq!(m.status(), Status::Stopped);
         std::thread::sleep(Duration::from_secs(1));
@@ -440,10 +434,10 @@ mod tests {
         // Only assert absence when no system marker leaked in from a real install.
         if m.installer_setup_request().is_none() {
             fs::create_dir_all(&root).unwrap();
-            fs::write(m.installer_flag_path(), "windows:0.4.3:123\n").unwrap();
+            fs::write(m.root.join(INSTALLER_FLAG), "windows:0.4.3:123\n").unwrap();
             assert_eq!(m.installer_setup_request().as_deref(), Some("windows:0.4.3:123"));
             m.clear_installer_setup_requests();
-            assert!(!m.installer_flag_path().exists());
+            assert!(!m.root.join(INSTALLER_FLAG).exists());
         }
         let _ = fs::remove_dir_all(&root);
     }

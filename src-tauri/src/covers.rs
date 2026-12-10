@@ -41,6 +41,7 @@ pub fn read(url: &str) -> Option<Vec<u8>> {
 pub fn write(url: &str, bytes: &[u8]) {
     write_in(&dir(), url, bytes)
 }
+#[cfg(test)]
 pub fn remove(url: &str) {
     let _ = fs::remove_file(file_in(&dir(), url));
 }
