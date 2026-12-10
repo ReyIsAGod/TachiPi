@@ -177,6 +177,8 @@ const ICON_PATHS = {
   check: '<path d="M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/>',
   moreHoriz: '<path d="M6 10c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm12 0c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm-6 0c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z"/>',
   dragVertical: '<path d="M7 15.5c0 .28.22.5.5.5s.5-.22.5-.5-.22-.5-.5-.5-.5.22-.5.5zm0-9C7 6.78 7.22 7 7.5 7S8 6.78 8 6.5 7.78 6 7.5 6 7 6.22 7 6.5zm0 4.5c0 .28.22.5.5.5s.5-.22.5-.5S7.78 10 7.5 10 7 10.22 7 10.5zM7 19c-.28 0-.5.22-.5.5s.22.5.5.5.5-.22.5-.5S7.78 19 7.5 19zm9-12.5c0-.28-.22-.5-.5-.5s-.5.22-.5.5.22.5.5.5.5-.22.5-.5zm0 4.5c0-.28-.22-.5-.5-.5s-.5.22-.5.5.22.5.5.5.5-.22.5-.5zm0 4.5c0-.28-.22-.5-.5-.5s-.5.22-.5.5.22.5.5.5.5-.22.5-.5zm0 4.5c0-.28-.22-.5-.5-.5s-.5.22-.5.5.22.5.5.5.5-.22.5-.5z"/>',
+  // ≡ two horizontal lines: the universal "drag me" handle hint.
+  dragHandle: '<path d="M3 8h18v2H3V8zm0 6h18v2H3v-2z"/>',
   pin: '<path d="M16 9V4h1c.55 0 1-.45 1-1V2c0-.55-.45-1-1-1H7c-.55 0-1 .45-1 1v1c0 .55.45 1 1 1h1v5c0 1.66-1.34 3-3 3H4c-.55 0-1 .45-1 1v1c0 .55.45 1 1 1h7v5c0 .55.45 1 1 1h2c.55 0 1-.45 1-1v-5h7c.55 0 1-.45 1-1v-1c0-.55-.45-1-1-1h-1c-1.66 0-3-1.34-3-3z"/>',
   play: '<path d="M8 5v14l11-7z"/>',
   pause: '<path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/>',
@@ -2120,8 +2122,8 @@ async function renderSettings() {
   const navRows = S.navOrder.map((key, i) => {
     const t = TABS[key]; if (!t) return "";
     const hideable = key !== "settings" && key !== "hidden";
-    return `<div class="nav-row" data-navrow="${key}">
-      <span class="nav-grip" title="Drag to reorder" aria-hidden="true">${icon("dragVertical")}</span>
+    return `<div class="nav-row" data-navrow="${key}" draggable="true">
+      <span class="nav-grip" title="Drag to reorder" aria-label="Drag to reorder">${icon("dragHandle")}</span>
       <div class="grow"><span class="nav-icon">${navIcon(key, S.tab === key)}</span><span>${esc(t.label)}</span></div>
       ${hideable
         ? `<label class="chk"><input type="checkbox" data-navshow="${key}" ${S.navHidden.has(key) ? "" : "checked"}> Show</label>`
@@ -2261,66 +2263,89 @@ function bindSettings(root) {
   const set = (key, value) => invoke("set_setting", { key, value }).catch(() => {});
   const navRowsHost = $("#nav-rows", root);
   if (navRowsHost) {
-    // Drag & drop reorder: enable dragging only from the grip handle so the
-    // Show checkbox and row text stay normally clickable.
-    let dragKey = null;
-    navRowsHost.addEventListener("mousedown", (e) => {
-      const grip = e.target.closest(".nav-grip");
-      const row = grip?.closest("[data-navrow]");
-      navRowsHost.querySelectorAll("[data-navrow]").forEach((r) => r.removeAttribute("draggable"));
-      if (row) row.setAttribute("draggable", "true");
-    });
-    navRowsHost.addEventListener("dragstart", (e) => {
-      const row = e.target.closest("[data-navrow]");
-      if (!row) return;
-      dragKey = row.dataset.navrow;
-      row.classList.add("dragging");
-      if (e.dataTransfer) {
-        e.dataTransfer.setData("text/plain", dragKey);
-        e.dataTransfer.effectAllowed = "move";
+    // Drag & drop reorder for the sidebar rows.
+    //
+    // The previous attempt armed `draggable` on grip-mousedown and drove
+    // HTML5 drag events; in WebView2 the drag never starts reliably that
+    // way (the attribute must already be set before the gesture, and the
+    // grip is a <span> inside a draggable row). This version marks every
+    // row draggable up-front and implements the reorder with pointer
+    // events (mousedown on the grip → drag threshold → pointermove hit-test
+    // → pointerup commits), which works identically in browsers and
+    // WebView2 and keeps the Show checkbox clickable (drag only starts
+    // from the grip, and only after moving ~4px).
+    let dragKey = null;      // nav key being dragged (pointer path)
+    let dragFrom = null;     // original index
+    let dragRow = null;      // dragged row element
+    let dragStartY = 0;
+    let dragActive = false;
+    const clearMarks = () => navRowsHost.querySelectorAll("[data-navrow]").forEach((x) => x.classList.remove("dragging", "drop-before", "drop-after"));
+    function markDrop(clientY) {
+      const rows = navRowsHost.querySelectorAll("[data-navrow]");
+      let target = null, after = false;
+      for (const r of rows) {
+        if (r.dataset.navrow === dragKey) continue;
+        const rect = r.getBoundingClientRect();
+        if (clientY < rect.bottom) { target = r; after = clientY > rect.top + rect.height / 2; break; }
+        target = r; after = true;
       }
-    });
-    navRowsHost.addEventListener("dragover", (e) => {
-      const row = e.target.closest("[data-navrow]");
-      if (!row || !dragKey || row.dataset.navrow === dragKey) return;
-      e.preventDefault();
-      const r = row.getBoundingClientRect();
-      const after = e.clientY > r.top + r.height / 2;
-      navRowsHost.querySelectorAll("[data-navrow]").forEach((x) => x.classList.remove("drop-before", "drop-after"));
-      row.classList.add(after ? "drop-after" : "drop-before");
-    });
-    navRowsHost.addEventListener("dragleave", (e) => {
-      if (!navRowsHost.contains(e.relatedTarget)) {
-        navRowsHost.querySelectorAll("[data-navrow]").forEach((x) => x.classList.remove("drop-before", "drop-after"));
-      }
-    });
-    navRowsHost.addEventListener("drop", async (e) => {
-      e.preventDefault();
-      const row = e.target.closest("[data-navrow]");
-      const fromKey = dragKey || (e.dataTransfer ? e.dataTransfer.getData("text/plain") : "");
-      navRowsHost.querySelectorAll("[data-navrow]").forEach((x) => {
-        x.classList.remove("dragging", "drop-before", "drop-after");
-        x.removeAttribute("draggable");
-      });
-      dragKey = null;
-      if (!row || !fromKey || fromKey === row.dataset.navrow) return;
-      const from = S.navOrder.indexOf(fromKey);
-      let to = S.navOrder.indexOf(row.dataset.navrow);
-      if (from < 0 || to < 0) return;
-      const rect = row.getBoundingClientRect();
-      const after = e.clientY > rect.top + rect.height / 2;
-      const [moved] = S.navOrder.splice(from, 1);
-      to = S.navOrder.indexOf(row.dataset.navrow);
+      clearMarks();
+      if (dragRow) dragRow.classList.add("dragging");
+      if (target && target.dataset.navrow !== dragKey) target.classList.add(after ? "drop-after" : "drop-before");
+      return { targetKey: target?.dataset.navrow || null, after };
+    }
+    async function commitDrop(targetKey, after) {
+      clearMarks();
+      if (!targetKey || targetKey === dragKey || dragFrom < 0) return;
+      const [moved] = S.navOrder.splice(dragFrom, 1);
+      const to = S.navOrder.indexOf(targetKey);
+      if (to < 0) { S.navOrder.splice(dragFrom, 0, moved); return; }
       S.navOrder.splice(after ? to + 1 : to, 0, moved);
       await saveNavAndRerender();
+    }
+    navRowsHost.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      const grip = e.target.closest(".nav-grip");
+      if (!grip) return; // checkbox / label area stays a normal click
+      const row = grip.closest("[data-navrow]");
+      if (!row) return;
+      dragKey = row.dataset.navrow;
+      dragFrom = S.navOrder.indexOf(dragKey);
+      dragRow = row;
+      dragStartY = e.clientY;
+      dragActive = false;
     });
-    navRowsHost.addEventListener("dragend", () => {
-      dragKey = null;
-      navRowsHost.querySelectorAll("[data-navrow]").forEach((x) => {
-        x.classList.remove("dragging", "drop-before", "drop-after");
-        x.removeAttribute("draggable");
-      });
+    navRowsHost.addEventListener("pointermove", (e) => {
+      if (!dragKey || !dragRow) return;
+      if (!dragActive && Math.abs(e.clientY - dragStartY) < 4) return;
+      dragActive = true;
+      markDrop(e.clientY);
+    }, { passive: true });
+    navRowsHost.addEventListener("pointerup", async (e) => {
+      if (!dragKey) return;
+      const wasActive = dragActive;
+      const key = dragKey, from = dragFrom;
+      dragKey = null; dragActive = false; dragFrom = null; dragRow = null;
+      if (!wasActive) { clearMarks(); return; }
+      const { targetKey, after } = markDrop(e.clientY);
+      dragKey = key; dragFrom = from;
+      await commitDrop(targetKey, after);
+      dragKey = null; dragFrom = null; dragRow = null;
     });
+    navRowsHost.addEventListener("pointercancel", () => {
+      dragKey = null; dragActive = false; dragFrom = null; dragRow = null;
+      clearMarks();
+    });
+    // Pointer capture keeps move/up flowing to the host even off-row.
+    navRowsHost.addEventListener("pointerdown", (e) => {
+      if (e.target.closest(".nav-grip") && e.pointerType !== "touch") {
+        try { navRowsHost.setPointerCapture(e.pointerId); } catch {}
+      }
+    });
+    // Keep HTML5 drag available too (rows are draggable from the grip),
+    // but prevent the native drag image/selection interference in WebView2.
+    navRowsHost.addEventListener("dragstart", (e) => { e.preventDefault(); });
+    navRowsHost.addEventListener("selectstart", (e) => { if (dragKey) e.preventDefault(); });
   }
   $("#nav-rows", root)?.addEventListener("click", async (e) => {
     const show = e.target.closest("[data-navshow]");
