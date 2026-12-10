@@ -553,6 +553,7 @@ async function renderLibrary() {
   };
   $("#lib-cats", root).onclick = () => openCategoriesModal();
   bindLibraryBody(items, manual);
+  bindServerBanner();
   updateImportProgressUi();
 }
 function libraryBodyHtml(items, manual, catLabel) {
@@ -599,11 +600,46 @@ function serverBannerHtml() {
   return "";
 }
 function bindServerBanner() {
-  $("#banner-setup")?.addEventListener("click", async () => { await invoke("server_install"); toast("Setting up Suwayomi-Server…"); });
-  $("#banner-start")?.addEventListener("click", async () => { await invoke("server_start"); });
-  $("#banner-retry")?.addEventListener("click", async () => {
-    if (S.server?.installed) await invoke("server_start"); else await invoke("server_install");
-  });
+  // The banner is rendered by Library/Browse; bindServerBanner must be
+  // called after every render that includes it (renderLibrary does now).
+  // Previously only Browse bound it, so the Library "Download & set up"
+  // button looked dead while the same action worked from Settings.
+  const setup = $("#banner-setup");
+  if (setup && !setup.dataset.bound) {
+    setup.dataset.bound = "1";
+    setup.addEventListener("click", async () => {
+      if (setup.disabled) return;
+      setup.disabled = true;
+      try {
+        await invoke("server_install");
+        toast("Setting up Suwayomi-Server…");
+      } catch (e) {
+        toast(`Could not start Suwayomi setup: ${e}`, { err: true });
+        setup.disabled = false;
+      }
+    });
+  }
+  const start = $("#banner-start");
+  if (start && !start.dataset.bound) {
+    start.dataset.bound = "1";
+    start.addEventListener("click", async () => {
+      if (start.disabled) return;
+      start.disabled = true;
+      try { await invoke("server_start"); }
+      catch (e) { toast(`Could not start the server: ${e}`, { err: true }); start.disabled = false; }
+    });
+  }
+  const retry = $("#banner-retry");
+  if (retry && !retry.dataset.bound) {
+    retry.dataset.bound = "1";
+    retry.addEventListener("click", async () => {
+      if (retry.disabled) return;
+      retry.disabled = true;
+      try {
+        if (S.server?.installed) await invoke("server_start"); else await invoke("server_install");
+      } catch (e) { toast(`Could not retry server setup: ${e}`, { err: true }); retry.disabled = false; }
+    });
+  }
 }
 
 async function openCategoriesModal() {
