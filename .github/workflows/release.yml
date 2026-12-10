@@ -27,6 +27,11 @@ on:
 permissions:
   contents: write
 
+# Tags are unique, so group runs by ref and cancel superseded ones.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   tag:
     name: Bump + tag
@@ -96,13 +101,18 @@ jobs:
             archive_name: linux-x64.tar.gz
             binary_name: TachiPi
             shell: bash
+          # NOTE: GitHub retired the macos-13 (Intel) runner label — jobs queued
+          # forever. Build both macOS arches on macos-latest (Apple Silicon) by
+          # cross-compiling with an explicit Rust target instead.
           - label: macOS x64
-            runner: macos-13
+            runner: macos-latest
+            target: x86_64-apple-darwin
             archive_name: macos-x64.tar.gz
             binary_name: TachiPi
             shell: bash
           - label: macOS arm64
             runner: macos-latest
+            target: aarch64-apple-darwin
             archive_name: macos-arm64.tar.gz
             binary_name: TachiPi
             shell: bash
@@ -114,8 +124,11 @@ jobs:
 
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - name: Verify Cargo.toml version matches the tag
+        if: matrix.shell == 'pwsh'
         shell: pwsh
         run: |
           $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ needs.tag.outputs.tag }}" } else { "${{ github.ref_name }}" }
@@ -124,8 +137,19 @@ jobs:
           if ($cargo -ne $ver) { throw "Cargo.toml version $cargo does not match tag $tag - bump Cargo.toml first (or use workflow_dispatch)" }
           Write-Host "Version $ver OK"
 
+      - name: Verify Cargo.toml version matches the tag (Unix)
+        if: matrix.shell == 'bash'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then tag="${{ needs.tag.outputs.tag }}"; else tag="${{ github.ref_name }}"; fi
+          ver="${tag#v}"
+          cargo_ver=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          if [ "$cargo_ver" != "$ver" ]; then echo "::error::Cargo.toml version $cargo_ver does not match tag $tag - bump Cargo.toml first"; exit 1; fi
+          echo "Version $ver OK"
+
       - name: Build release binary
-        run: cargo build --release --locked
+        run: cargo build --release --locked ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
 
       - name: Package Windows archive
         if: matrix.shell == 'pwsh'
@@ -140,6 +164,7 @@ jobs:
           $stage = "dist/TachiPi-$version-$archiveBase"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target/release/$env:BINARY_NAME" $stage/
+          # (Windows builds are native: no --target, binary at target/release/)
           Copy-Item README.md $stage/
           Compress-Archive -Path "$stage/*" -DestinationPath "TachiPi-$version-$env:ARCHIVE_NAME"
           Get-FileHash "TachiPi-$version-$env:ARCHIVE_NAME" -Algorithm SHA256 | Format-List
@@ -160,7 +185,12 @@ jobs:
           archive_base="${ARCHIVE_NAME%.tar.gz}"
           stage="dist/TachiPi-${version}-${archive_base}"
           mkdir -p "$stage"
-          cp "target/release/${BINARY_NAME}" "$stage/"
+          # Cross-compiled macOS builds land under target/<triple>/release/.
+          src_bin="target/release/${BINARY_NAME}"
+          if [ -n "${{ matrix.target }}" ]; then
+            src_bin="target/${{ matrix.target }}/release/${BINARY_NAME}"
+          fi
+          cp "$src_bin" "$stage/"
           cp README.md "$stage/"
           tar -czf "TachiPi-${version}-${ARCHIVE_NAME}" -C dist "TachiPi-${version}-${archive_base}"
           shasum -a 256 "TachiPi-${version}-${ARCHIVE_NAME}"
