@@ -54,7 +54,12 @@ body.sidebar-collapsed #sidebar { width: var(--sidebar-rail); }
 .nav-item:hover { background: var(--panel); color: var(--text); }
 .nav-item.active { background: var(--panel-2); color: var(--text); border-color: var(--border); }
 .nav-item.active::before { content:""; position:absolute; left:-10px; top:20%; height:60%; width:3px; border-radius:3px; background: var(--accent); }
-.nav-icon { font-size: 17px; width: 24px; text-align: center; flex: 0 0 auto; line-height: 1; }
+.nav-icon { width: 24px; height: 20px; flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; line-height: 0; }
+.nav-svg { width: 20px; height: 20px; display: block; }
+.nav-item .nav-svg { fill: #fff; stroke: none; opacity: .62; transition: opacity .15s; }
+.nav-item:hover .nav-svg { opacity: .85; }
+.nav-item.active .nav-svg { opacity: 1; }
+.nav-row .nav-svg { fill: currentColor; stroke: none; opacity: .75; }
 .nav-label { overflow: hidden; text-overflow: ellipsis; transition: opacity .15s; }
 body.sidebar-collapsed .nav-label, body.sidebar-collapsed .side-foot-text { display: none; }
 body.sidebar-collapsed .nav-item { justify-content: center; padding: 11px 0; gap: 0; }

@@ -90,15 +90,65 @@ const S = {
   filterOpen: false,
 };
 
+/* Minimal monochrome nav icons (hand-drawn 24x24 SVGs, no icon library):
+   each glyph is drawn twice — a thin white outline for the unselected state
+   and a solid white fill for the selected state (.nav-item.active). */
+const NAV_ICON_PATHS = {
+  // Library: stacked books (Material "library_books").
+  library: {
+    outline: '<path d="M4 6H2v14c0 1.1.9 2 2 2h14v-2H4V6zm16-4H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm0 14H8V4h12v12zM10 9h8v2h-8zm0 3h4v2h-4zm0-6h8v2h-8z"/>',
+    fill: '<path d="M4 6H2v14c0 1.1.9 2 2 2h14v-2H4V6zm16-4H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm-1 9H9V9h10v2zm-4 4H9v-2h6v2zm4-8H9V5h10v2z"/>',
+  },
+  // Recents: clock (Material "schedule").
+  recents: {
+    outline: '<path d="M11.99 2C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zM12 20c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8zm.5-13H11v6l5.25 3.15.75-1.23-4.5-2.67z"/>',
+    fill: '<path d="M11.99 2C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zM12 20c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8z"/><path d="M12.5 7H11v6l5.25 3.15.75-1.23-4.5-2.67z"/>',
+  },
+  // History: counter-clockwise arrow around a clock (Material "history").
+  history: {
+    outline: '<path d="M13 3a9 9 0 0 0-9 9H1l3.89 3.89.07.14L9 12H6c0-3.87 3.13-7 7-7s7 3.13 7 7-3.13 7-7 7c-1.93 0-3.68-.79-4.94-2.06l-1.42 1.42A8.954 8.954 0 0 0 13 21a9 9 0 0 0 0-18zm-1 5v5l4.25 2.52.77-1.28-3.52-2.09V8z"/>',
+    fill: '<path d="M13 3a9 9 0 0 0-9 9H1l3.89 3.89.07.14L9 12H6c0-3.87 3.13-7 7-7s7 3.13 7 7-3.13 7-7 7c-1.93 0-3.68-.79-4.94-2.06l-1.42 1.42A8.954 8.954 0 0 0 13 21a9 9 0 0 0 0-18zm-1 5v5l4.28 2.54.72-1.21-3.5-2.08V8H12z"/>',
+  },
+  // Browse: compass (Material "explore").
+  browse: {
+    outline: '<path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8zm-5.5-2.5 7.51-3.49L17.5 6.5 9.99 9.99 6.5 17.5zm5.5-6.6c.61 0 1.1.49 1.1 1.1s.49 1.1 1.1 1.1c.61 0 1.1-.49 1.1-1.1s-.49-1.1-1.1-1.1z"/>',
+    fill: '<path d="M12 10.9c-.61 0-1.1.49-1.1 1.1s.49 1.1 1.1 1.1c.61 0 1.1-.49 1.1-1.1s-.49-1.1-1.1-1.1zM12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm2.19 12.19L6 18l3.81-8.19L18 6l-3.81 8.19z"/>',
+  },
+  // Downloads: down arrow over a base line (Material "download").
+  downloads: {
+    outline: '<path d="M19 9h-4V3H9v6H5l7 7 7-7zm-8 2V5h2v6h1.17L12 13.17 9.83 11H11zm-6 7h14v2H5z"/>',
+    fill: '<path d="M5 20h14v-2H5v2zM19 9h-4V3H9v6H5l7 7 7-7z"/>',
+  },
+  // Stats: bar chart (Material "bar_chart"; single-weight glyph, used for both states).
+  stats: {
+    outline: '<path d="M4 9h4v11H4zm12 4h4v7h-4zm-6-9h4v16h-4z"/>',
+    fill: '<path d="M4 9h4v11H4zm12 4h4v7h-4zm-6-9h4v16h-4z"/>',
+  },
+  // Hidden: padlock (Material "lock").
+  hidden: {
+    outline: '<path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zM9 6c0-1.66 1.34-3 3-3s3 1.34 3 3v2H9V6zm9 14H6V10h12v10zm-6-3c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2-2 2z"/>',
+    fill: '<path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z"/>',
+  },
+  // Settings: cog (Material "settings").
+  settings: {
+    outline: '<path d="M19.43 12.98c.04-.32.07-.64.07-.98 0-.34-.03-.66-.07-.98l2.11-1.65c.19-.15.24-.42.12-.64l-2-3.46a.5.5 0 0 0-.61-.22l-2.49 1c-.52-.4-1.08-.73-1.69-.98l-.38-2.65A.488.488 0 0 0 14 2h-4c-.25 0-.46.18-.49.42l-.38 2.65c-.61.25-1.17.59-1.69.98l-2.49-1a.566.566 0 0 0-.18-.03c-.17 0-.34.09-.43.25l-2 3.46c-.13.22-.07.49.12.64l2.11 1.65c-.04.32-.07.65-.07.98 0 .33.03.66.07.98l-2.11 1.65c-.19.15-.24.42-.12.64l2 3.46a.5.5 0 0 0 .61.22l2.49-1c.52.4 1.08.73 1.69.98l.38 2.65c.03.24.24.42.49.42h4c.25 0 .46-.18.49-.42l.38-2.65c.61-.25 1.17-.59 1.69-.98l2.49 1c.06.02.12.03.18.03.17 0 .34-.09.43-.25l2-3.46c.12-.22.07-.49-.12-.64l-2.11-1.65zm-1.98-1.71c.04.31.05.52.05.73 0 .21-.02.43-.05.73l-.14 1.13.89.7 1.08.84-.7 1.21-1.27-.51-1.04-.42-.9.68c-.43.32-.84.56-1.25.73l-1.06.43-.16 1.13-.2 1.35h-1.4l-.19-1.35-.16-1.13-1.06-.43c-.43-.18-.83-.41-1.23-.71l-.91-.7-1.06.43-1.27.51-.7-1.21 1.08-.84.89-.7-.14-1.13c-.03-.31-.05-.54-.05-.74s.02-.43.05-.73l.14-1.13-.89-.7-1.08-.84.7-1.21 1.27.51 1.04.42.9-.68c.43-.32.84-.56 1.25-.73l1.06-.43.16-1.13.2-1.35h1.39l.19 1.35.16 1.13 1.06.43c.43.18.83.41 1.23.71l.91.7 1.06-.43 1.27-.51.7 1.21-1.07.85-.89.7.14 1.13zM12 8c-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4-1.79-4-4-4zm0 6c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2z"/>',
+    fill: '<path d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.488.488 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.484.484 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z"/>',
+  },
+};
+function navIcon(key, filled) {
+  const p = NAV_ICON_PATHS[key];
+  if (!p) return "";
+  return `<svg class="nav-svg" viewBox="0 0 24 24" aria-hidden="true">${filled ? p.fill : p.outline}</svg>`;
+}
 const TABS = {
-  library: { label: "Library", icon: "📚" },
-  recents: { label: "Recents", icon: "🕐" },
-  history: { label: "History", icon: "🕘" },
-  browse: { label: "Browse", icon: "🧭" },
-  downloads: { label: "Downloads", icon: "⬇" },
-  stats: { label: "Stats", icon: "📊" },
-  hidden: { label: "Hidden", icon: "🔒" },
-  settings: { label: "Settings", icon: "⚙" },
+  library: { label: "Library" },
+  recents: { label: "Recents" },
+  history: { label: "History" },
+  browse: { label: "Browse" },
+  downloads: { label: "Downloads" },
+  stats: { label: "Stats" },
+  hidden: { label: "Hidden" },
+  settings: { label: "Settings" },
 };
 const SORTS = [
   ["title", "Title"], ["last_read", "Last read"], ["latest_chapter", "Latest chapter"],
@@ -152,10 +202,11 @@ function renderNav() {
     const t = TABS[key];
     if (!t) continue;
     const b = document.createElement("button");
-    b.className = "nav-item" + (S.tab === key && !S.manga && !S.reader ? " active" : "");
+    const isActive = S.tab === key && !S.manga && !S.reader;
+    b.className = "nav-item" + (isActive ? " active" : "");
     b.title = S.collapsed ? t.label : "";
     b.dataset.tab = key;
-    b.innerHTML = `<span class="nav-icon">${t.icon}</span><span class="nav-label">${esc(t.label)}${key === "downloads" && dlCount ? ` · ${dlCount}` : ""}</span>`;
+    b.innerHTML = `<span class="nav-icon">${navIcon(key, isActive)}</span><span class="nav-label">${esc(t.label)}${key === "downloads" && dlCount ? ` · ${dlCount}` : ""}</span>`;
     b.onclick = () => gotoTab(key);
     nav.appendChild(b);
   }
@@ -1802,7 +1853,7 @@ async function renderSettings() {
     return `<div class="nav-row" data-navrow="${key}">
       <button class="icon-btn" data-navmove="-1" ${i === 0 ? "disabled" : ""} title="Move up">↑</button>
       <button class="icon-btn" data-navmove="1" ${i === S.navOrder.length - 1 ? "disabled" : ""} title="Move down">↓</button>
-      <div class="grow"><span>${t.icon}</span><span>${esc(t.label)}</span></div>
+      <div class="grow"><span class="nav-icon">${navIcon(key, S.tab === key)}</span><span>${esc(t.label)}</span></div>
       ${hideable
         ? `<label class="chk"><input type="checkbox" data-navshow="${key}" ${S.navHidden.has(key) ? "" : "checked"}> Show</label>`
         : `<span class="faint small" title="${key === "settings" ? "Settings cannot be hidden" : "Hidden can never be sidebar-hidden"}">always shown</span>`}
@@ -2162,9 +2213,9 @@ async function boot() {
   $("#win-min")?.addEventListener("click", () => win()?.minimize());
   $("#win-max")?.addEventListener("click", async () => {
     const w = win(); if (!w) return;
-    // The window opens fullscreen (tauri.conf.json); this button toggles
-    // fullscreen off/on. Exiting is temporary — the next launch is fullscreen again.
-    if (await w.isFullscreen()) w.setFullscreen(false); else w.setFullscreen(true);
+    // The window opens maximized (windowed-full, taskbar stays visible);
+    // this button toggles maximize/restore for the current session.
+    if (await w.isMaximized()) w.unmaximize(); else w.maximize();
   });
   $("#win-close")?.addEventListener("click", () => win()?.close());
   document.addEventListener("keydown", (e) => {
