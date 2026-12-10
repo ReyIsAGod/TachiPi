@@ -38,11 +38,13 @@ input, select, textarea { font-family: inherit; }
 /* ---------- titlebar ---------- */
 #titlebar { display: flex; align-items: center; height: 46px; padding: 0 0 0 10px; gap: 8px;
   background: var(--bg-2); border-bottom: 1px solid var(--border); -webkit-user-select: none; user-select: none; flex: 0 0 auto; }
-/* Close button reaches the corner: full titlebar height, flush right edge,
-   square on the outer corner, red hover only on the button itself. */
-.tb-controls { align-self: stretch; display: flex; gap: 0; padding-right: 8px; }
-.tb-controls .tb-btn { align-self: center; }
-#win-close.tb-close { align-self: stretch; width: 52px; height: auto; border-radius: 0; margin-right: -8px; }
+/* Window controls reach the edges: all three (min / max / close) are the
+   same size as the close button — full titlebar height, flush right edge,
+   square on the outer corner; only the close button is red on hover. */
+.tb-controls { align-self: stretch; display: flex; gap: 0; padding-right: 0; margin-left: 0; }
+.tb-controls .tb-btn { align-self: stretch; width: 52px; height: auto; border-radius: 0; }
+.tb-controls .tb-btn .ic { width: 16px; height: 16px; }
+#win-close.tb-close { border-radius: 0; }
 .tb-left { display: flex; align-items: center; gap: 10px; }
 .tb-brand { display: flex; align-items: baseline; gap: 7px; }
 .tb-logo { display: inline-flex; align-items: center; line-height: 0; }
