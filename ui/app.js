@@ -1794,7 +1794,7 @@ function renderReader() {
       ${rd.custom ? `<button class="btn small ghost" id="rd-reset" title="Back to defaults for this series">Reset</button>` : ""}
       <button class="btn small ${ch.bookmark ? "on" : ""}" id="rd-bookmark" title="Bookmark this chapter (B)">${icon("bookmark", { outline: !ch.bookmark })} ${ch.bookmark ? "Bookmarked" : "Bookmark"}</button>
     </div>
-    <div class="reader-progressbar"><div style="width:${pct}%"></div></div>
+    <div class="reader-progressbar${rd.rtl && rd.mode === "paged" ? " rtl" : ""}"><div style="width:${pct}%"></div></div>
     <div class="reader-stage ${rd.mode === "webtoon" ? "webtoon" : ""}" id="rd-stage">
       ${rd.loading && !rd.pages.length
         ? `<div class="reader-loading"><span class="spinner lg"></span><span>Loading chapter…</span></div>`

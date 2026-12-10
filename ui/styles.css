@@ -332,6 +332,8 @@ img.cover-broken { display: none !important; }
 .reader-error { color: #fca5a5; }
 .reader-progressbar { height: 3px; background: rgba(255,255,255,.12); }
 .reader-progressbar > div { height: 100%; background: var(--gold); transition: width .25s; }
+/* RTL paged mode: the bar fills from the right edge (reading starts right). */
+.reader-progressbar.rtl > div { margin-left: auto; }
 
 /* ---------- settings ---------- */
 .set-section { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 20px 22px; margin-bottom: 16px; }
