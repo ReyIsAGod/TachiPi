@@ -1,22 +1,43 @@
+<p align="center">
+  <img src="src-tauri/icons/app-icon.png" alt="TachiPi icon" width="128" />
+</p>
+
 # TachiPi
+
+[![Latest release](https://img.shields.io/github/v/release/ReyIsAGod/TachiPi)](https://github.com/ReyIsAGod/TachiPi/releases/latest)
+[![License: CC BY-NC-SA 4.0](https://img.shields.io/badge/License-CC%20BY--NC--SA%204.0-lightgrey.svg)](LICENSE)
+[![CI](https://github.com/ReyIsAGod/TachiPi/actions/workflows/ci.yml/badge.svg)](https://github.com/ReyIsAGod/TachiPi/actions/workflows/ci.yml)
 
 A native desktop (Windows / macOS / Linux) manga reader written in Rust, modelled on
 [TachiyomiJ2K](https://github.com/Jays2Kings/tachiyomiJ2K). UI: Tauri 2 (web frontend in
 `ui/` — vanilla HTML/CSS/JS, no bundler) over the same Rust core. Storage: SQLite.
 The sidebar is **collapsible** (expanded ↔ icon rail; toggle button or `Ctrl+B`, remembered across restarts).
 
+## Download
+
+Grab the latest installers from the
+[**v1.2.2 release**](https://github.com/ReyIsAGod/TachiPi/releases/tag/v1.2.2)
+(or the [releases page](https://github.com/ReyIsAGod/TachiPi/releases) for all versions):
+
+- **Windows:** `TachiPi-1.2.2-windows-x64-setup.exe` (installer, optional Suwayomi setup) or the portable `.zip`
+- **Linux:** `TachiPi-1.2.2-linux-x64.deb` or the portable `.tar.gz`
+- **macOS:** `TachiPi-1.2.2-macos-x64.pkg` / `TachiPi-1.2.2-macos-arm64.pkg`, or the portable `.tar.gz`
+
+Builds are unsigned: Windows SmartScreen and macOS Gatekeeper will warn — use
+“More info → Run anyway” / right-click → Open.
+
 ## Features
 - **Library** – cover grid, unread badges, search, TachiyomiJ2K sorting (Title / Last read / Latest chapter / Unread / Total chapters / Date added / Date fetched, each ascending or descending and remembered, plus **Drag & drop** manual ordering — drag covers in the Library grid to set your own order, saved per series), unread-only filter, "Update library", and **categories** (shelves): filter by shelf, and manage shelves (create / rename / reorder / delete) from the Library or any series page. Deleting a shelf moves its series back to "Uncategorised" — nothing leaves the library.
 - **History** – recently read series.
-- **Manga page** – details, add/remove from library, category picker, chapter list, read/unread marks, chapter **bookmarks** (🔖 toggle per chapter, plus a "Bookmarked only" filter), Resume button, **Migrate…** (move the series to another source, carrying library membership, category, read progress, bookmarks, reader settings and tracker links over), clickable authors/tags (search the library, or run the regular all-source Global Search), and **Trackers** (link AniList / MyAnimeList / Kitsu — see below).
+- **Manga page** – details, add/remove from library, category picker, chapter list, read/unread marks, chapter **bookmarks** (🔖 toggle per chapter, plus a "Bookmarked only" filter), Resume button, **Migrate…** (move the series to another source, carrying library membership, category, read progress, bookmarks, reader settings and tracker links over), clickable authors/tags (search the library, or run the regular all-source Global Search).
 - **Reader** – paged with two pages side by side (LTR/RTL; one page per turn; wide double-page spreads are shown alone; click zones + arrow keys/space) and webtoon (continuous scroll) modes, prefetching, per-page progress saved, auto-advance to next/previous chapter. Press **B** (or the toolbar button) to bookmark the current chapter.
 - **Downloads** – per-chapter, bulk (next 1/5/10 unread, all unread, all) and queue screen with progress, pause/resume, cancel, retry. Downloaded chapters read offline. **Auto-download**: opt a series in (series page) and enable it in Settings → Downloads; during "Update library", chapters first seen since the last update are queued — turning it on never downloads the existing backlog (optional "unread only").
 - **Browse** – Sources (Popular / Latest / Search, paginated; series already in your library carry an "✓ In library" badge on their cover), **global search** across every installed source at once, and Extensions (install / update / uninstall), plus **extension repository management** right there (list / add by URL / remove / refresh) — the same widget also lives in Settings.
 - **Recents** – grouped cover-card grid: new chapters since the last library update, continue-reading, and recently added series. Each card shows its chapter and date directly below its cover/title.
 - **Stats** – library totals (series, chapters read/total, unread, bookmarks, downloaded chapters on disk, categories, tracker links).
-- **Sidebar** – Settings → **Sidebar** reorders the sidebar entries (↑/↓) and shows/hides each one (Settings always stays, so hidden entries can be re-enabled); the choice is remembered across restarts.
+- **Sidebar** – Settings → **Sidebar** reorders the sidebar entries by **drag & drop** (grip handle on the left) and shows/hides each one (Settings always stays, so hidden entries can be re-enabled); the choice is remembered across restarts.
 - **Hidden** – a locked sidebar section for series you don't want visible: on any series page, 🙈 **Hide** moves it out of the Library, History and Browse (hiding is flag-only — download folders, paths and filenames never change). Opening **Hidden** asks for the PIN/passphrase you set there (salted + hashed; change/remove it in Settings → Hidden section); closing the app locks it again. There is no PIN recovery — if you forget it, hidden series stay hidden, so choose something you'll remember. Unhide from the series page inside the section.
-- **Trackers** – Settings → Trackers holds an AniList, MyAnimeList and/or Kitsu access token (created at the service's developer settings; the app never sees your password). Link a series from its page (search the service, pick the entry) and finishing a chapter reports progress there — never lowering the remote count.
+- **Trackers** – Settings holds an AniList, MyAnimeList and/or Kitsu access token (created at the service's developer settings; the app never sees your password), with a one-click token check that shows the connected username. Linked series report reading progress to the service automatically — never lowering the remote count.
 - **Appearance & scheduling** – Settings → Appearance & updates: system/dark/light theme, automatic library updates on an interval (1h/6h/12h/24h while the app is open), and an optional daily app-update check on startup. Removing a series from its page offers **Remove…** (keep files, with Undo) or delete its downloads too.
 - **Backup** – Settings → Backup exports the whole library (series, chapters with progress, categories, reader settings, tracker links, settings and the cover cache) to one `.zip`, and restores it elsewhere. Downloaded chapter files are not included (sync the downloads folder separately). Restore matches existing series instead of duplicating, and never downgrades read progress. Backup files contain tracker tokens — keep them private.
 - **Updates** – Settings → About shows the running version; **Check for updates** asks GitHub for the newest release and shows it (with notes and download link) when one exists. Manual only.
@@ -73,7 +94,7 @@ Data lives in the OS data dir under `TachiPi/library.db` (unchanged from the egu
 existing libraries, covers and downloads carry over).
 
 ## Releases
-v1.0.0 is the first stable release. To cut one, either open **Actions → Release → Run
+The current release is **v1.2.2**. To cut a new one, either open **Actions → Release → Run
 workflow** and pick a bump (patch/minor) or type an explicit version — it bumps
 `Cargo.toml` + `Cargo.lock`, commits, tags `vX.Y.Z`, builds Windows, Linux, and macOS
 binaries, and publishes installers (plus portable archives) on the same GitHub Release.
@@ -102,4 +123,19 @@ first (which holds a single `version = "..."` line, bumped by the automation).
 ## Tests
     cargo test --manifest-path src-tauri/Cargo.toml
     tools/live_test.sh     # optional: real Suwayomi tests (download ~330 MB, need network)
+
+## License
+
+TachiPi is free for personal, non-commercial use under the
+[Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0)](LICENSE)
+license: you may copy, modify and redistribute it (including derivatives) with
+attribution, **for non-commercial purposes only**, under the same license.
+Commercial use — selling the app or bundles containing it, paid redistribution,
+or use in a commercial product/service — is not permitted. For commercial
+licensing, contact the maintainer via GitHub.
+
+This applies to TachiPi's own code and assets. Third-party components keep
+their own licenses (e.g. the Tachiyomi/Mihon extensions and Suwayomi-Server
+downloaded at runtime, and the Rust/npm dependencies in Cargo.lock /
+package-lock.json).
 
