@@ -53,7 +53,8 @@ This app mirrors Tachiyomi's `CatalogueSource` API as a Rust `Source` trait with
 pinned Suwayomi release (with its own Java runtime, ~330 MB, once), starts it hidden in the background bound to
 127.0.0.1, adds the Keiyoushi extension repository, and stops it when you close the app. Data lives in
 `<app data>/TachiPi/suwayomi-data`, the log in `<app data>/TachiPi/suwayomi.log`.
-Prefer your own server? Settings → Extension server → "My own Suwayomi server" and enter its URL.
+The installers can also opt you in up front ("Set up Suwayomi-Server on first launch"); TachiPi consumes
+that marker once at startup and runs the same download. Prefer your own server? Settings → Extension server → "My own Suwayomi server" and enter its URL.
 
 Adding another native source = implement `Source` and register it in `App::source`.
 
@@ -65,9 +66,23 @@ Data lives in the OS data dir under `TachiPi/library.db`.
 Releases stay in the `0.x` line. To cut one, open **Actions → Release → Run workflow** and
 pick a bump (patch/minor) or type an explicit `0.x.y` version: it bumps `Cargo.toml` +
 `Cargo.lock`, commits, tags `vX.Y.Z`, builds Windows, Linux, and macOS binaries, and
-publishes all platform archives on the same GitHub Release:
-`TachiPi-<version>-windows-x64.zip`, `TachiPi-<version>-linux-x64.tar.gz`,
-`TachiPi-<version>-macos-x64.tar.gz`, and `TachiPi-<version>-macos-arm64.tar.gz`.
+publishes installers (plus portable archives) on the same GitHub Release:
+
+- **Windows:** `TachiPi-<version>-windows-x64-setup.exe` (Inno Setup; optional
+  “Set up Suwayomi-Server on first launch” component) and the portable
+  `TachiPi-<version>-windows-x64.zip`.
+- **Linux:** `TachiPi-<version>-linux-x64.deb` (with a debconf “Set up
+  Suwayomi-Server on first launch?” question) and the portable
+  `TachiPi-<version>-linux-x64.tar.gz`.
+- **macOS:** `TachiPi-<version>-macos-x64.pkg` / `TachiPi-<version>-macos-arm64.pkg`
+  (`TachiPi.app` in `/Applications`, with the same optional Suwayomi choice) and
+  the portable `TachiPi-<version>-macos-*.tar.gz` archives.
+
+Choosing the installer’s Suwayomi option only drops a one-shot marker; TachiPi then
+downloads Suwayomi-Server (~330 MB) itself on first launch — the same download is
+always available later in Settings → Extension server. Unsigned builds: Windows
+SmartScreen and macOS Gatekeeper will warn; use “More info → Run anyway” /
+right-click → Open.
 Pushing a `v*` tag manually also works — the workflow verifies the tag matches `Cargo.toml`
 first (which holds a single `version = "..."` line, bumped by the automation).
 

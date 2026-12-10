@@ -1,0 +1,8 @@
+Template: tachipi/setup_suwayomi
+Type: boolean
+Default: false
+Description: Set up Suwayomi-Server on first launch?
+ TachiPi can download Suwayomi-Server (about 330 MB, with its own Java
+ runtime) the first time it starts, so Tachiyomi extensions work.
+ Choose "yes" to download it automatically on first launch, or "no"
+ to set it up later in TachiPi Settings -> Extension server.

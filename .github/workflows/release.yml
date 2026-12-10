@@ -151,7 +151,12 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
 
-      - name: Package Windows archive
+      - name: Install Inno Setup (Windows installer)
+        if: matrix.shell == 'pwsh'
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+
+      - name: Package Windows installer (+ portable zip)
         if: matrix.shell == 'pwsh'
         shell: pwsh
         env:
@@ -161,45 +166,95 @@ jobs:
           $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ needs.tag.outputs.tag }}" } else { "${{ github.ref_name }}" }
           $version = $tag.TrimStart('v')
           $archiveBase = $env:ARCHIVE_NAME -replace '\.zip$', ''
-          $stage = "dist/TachiPi-$version-$archiveBase"
+          $stage = "dist/stage"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "target/release/$env:BINARY_NAME" $stage/
           # (Windows builds are native: no --target, binary at target/release/)
+          Copy-Item "target/release/$env:BINARY_NAME" "$stage/TachiPi.exe"
           Copy-Item README.md $stage/
-          Compress-Archive -Path "$stage/*" -DestinationPath "TachiPi-$version-$env:ARCHIVE_NAME"
-          Get-FileHash "TachiPi-$version-$env:ARCHIVE_NAME" -Algorithm SHA256 | Format-List
+          $portableStage = "dist/TachiPi-$version-$archiveBase"
+          New-Item -ItemType Directory -Force -Path $portableStage | Out-Null
+          Copy-Item "$stage/*" $portableStage/
+          Compress-Archive -Path "$portableStage/*" -DestinationPath "TachiPi-$version-$env:ARCHIVE_NAME"
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" packaging/windows/TachiPi.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with $LASTEXITCODE" }
+          Get-ChildItem "TachiPi-$version-windows-x64*" | ForEach-Object { Get-FileHash $_.FullName -Algorithm SHA256 | Format-List }
 
-      - name: Package Unix archive
-        if: matrix.shell == 'bash'
+      - name: Package Linux .deb (+ portable tarball)
+        if: matrix.label == 'Linux x64'
         shell: bash
         env:
           ARCHIVE_NAME: ${{ matrix.archive_name }}
           BINARY_NAME: ${{ matrix.binary_name }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            tag="${{ needs.tag.outputs.tag }}"
-          else
-            tag="${{ github.ref_name }}"
-          fi
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then tag="${{ needs.tag.outputs.tag }}"; else tag="${{ github.ref_name }}"; fi
           version="${tag#v}"
           archive_base="${ARCHIVE_NAME%.tar.gz}"
+          # Portable tarball (unchanged).
           stage="dist/TachiPi-${version}-${archive_base}"
           mkdir -p "$stage"
-          # Cross-compiled macOS builds land under target/<triple>/release/.
-          src_bin="target/release/${BINARY_NAME}"
-          if [ -n "${{ matrix.target }}" ]; then
-            src_bin="target/${{ matrix.target }}/release/${BINARY_NAME}"
-          fi
+          cp "target/release/${BINARY_NAME}" "$stage/tachipi"
+          cp README.md "$stage/"
+          tar -czf "TachiPi-${version}-${ARCHIVE_NAME}" -C dist "TachiPi-${version}-${archive_base}"
+          # .deb with optional Suwayomi setup question (debconf).
+          pkg="dist/debroot"
+          mkdir -p "$pkg/DEBIAN" "$pkg/usr/bin" "$pkg/usr/share/applications" "$pkg/usr/share/doc/tachipi"
+          install -m 0755 "target/release/${BINARY_NAME}" "$pkg/usr/bin/tachipi"
+          install -m 0644 packaging/linux/tachipi.desktop "$pkg/usr/share/applications/tachipi.desktop"
+          install -m 0644 README.md "$pkg/usr/share/doc/tachipi/README.md"
+          sed -e "s/__VERSION__/${version}/g" -e "s/__ARCH__/amd64/g" packaging/linux/control > "$pkg/DEBIAN/control"
+          cp packaging/linux/templates "$pkg/DEBIAN/templates"
+          install -m 0755 packaging/linux/postinst "$pkg/DEBIAN/postinst"
+          dpkg-deb --root-owner-group --build "$pkg" "TachiPi-${version}-linux-x64.deb"
+          shasum -a 256 "TachiPi-${version}-${ARCHIVE_NAME}" "TachiPi-${version}-linux-x64.deb"
+
+      - name: Package macOS .pkg (app bundle + optional Suwayomi choice)
+        if: matrix.shell == 'bash' && matrix.label != 'Linux x64'
+        shell: bash
+        env:
+          ARCHIVE_NAME: ${{ matrix.archive_name }}
+          BINARY_NAME: ${{ matrix.binary_name }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then tag="${{ needs.tag.outputs.tag }}"; else tag="${{ github.ref_name }}"; fi
+          version="${tag#v}"
+          archive_base="${ARCHIVE_NAME%.tar.gz}"
+          src_bin="target/${{ matrix.target }}/release/${BINARY_NAME}"
+          # Portable tarball (unchanged).
+          stage="dist/TachiPi-${version}-${archive_base}"
+          mkdir -p "$stage"
           cp "$src_bin" "$stage/"
           cp README.md "$stage/"
           tar -czf "TachiPi-${version}-${ARCHIVE_NAME}" -C dist "TachiPi-${version}-${archive_base}"
-          shasum -a 256 "TachiPi-${version}-${ARCHIVE_NAME}"
+          # App bundle -> component pkg; flag-only pkg for the optional choice.
+          app="dist/TachiPi.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          install -m 0755 "$src_bin" "$app/Contents/MacOS/TachiPi"
+          install -m 0644 README.md "$app/Contents/Resources/README.md"
+          sed "s/__VERSION__/${version}/g" packaging/macos/Info.plist.tmpl > "$app/Contents/Info.plist"
+          pkgroot="dist/pkgroot"
+          mkdir -p "$pkgroot/Applications"
+          cp -R "$app" "$pkgroot/Applications/TachiPi.app"
+          suwayroot="dist/suwayroot/Library/Application Support/TachiPi"
+          mkdir -p "$suwayroot"
+          printf 'macos:%s:%s\n' "$version" "$(date +%s)" > "$suwayroot/setup-suwayomi.flag"
+          chmod 0644 "$suwayroot/setup-suwayomi.flag"
+          app_kb=$(du -sk "$pkgroot/Applications/TachiPi.app" | cut -f1)
+          pkgbuild --root "$pkgroot" --identifier io.github.reyisagod.tachipi.app --version "$version" --install-location / app.pkg
+          pkgbuild --root "dist/suwayroot" --identifier io.github.reyisagod.tachipi.suwayomi --version "$version" --install-location / suwayomi.pkg
+          sed -e "s/__VERSION__/${version}/g" -e "s/__APP_KBYTES__/${app_kb}/g" packaging/macos/distribution.xml.tmpl > dist/distribution.xml
+          productbuild --distribution dist/distribution.xml --package-path . "TachiPi-${version}-${archive_base}.pkg"
+          shasum -a 256 "TachiPi-${version}-${ARCHIVE_NAME}" "TachiPi-${version}-${archive_base}.pkg"
 
       - name: Upload platform archive
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.label }}
-          path: TachiPi-*-${{ matrix.archive_name }}
+          path: |
+            TachiPi-*-${{ matrix.archive_name }}
+            TachiPi-*-windows-x64-setup.exe
+            TachiPi-*-linux-x64.deb
+            TachiPi-*-macos-*.pkg
           if-no-files-found: error
 
   publish:

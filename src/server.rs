@@ -13,6 +13,10 @@ use std::time::{Duration, Instant};
 pub const VERSION: &str = "v2.4.2373";
 pub const PORT: u16 = 4567;
 pub const DEFAULT_STORE: &str = "https://raw.githubusercontent.com/keiyoushi/extensions/repo/index.min.json";
+/// Marker dropped by the optional installer component ("Set up Suwayomi on first
+/// launch"). Its trimmed contents act as a one-shot request key: the app consumes
+/// it once, remembers the key in settings, and starts the normal download.
+pub const INSTALLER_FLAG: &str = "setup-suwayomi.flag";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
@@ -144,6 +148,38 @@ impl ServerManager {
     pub fn installed(&self) -> bool {
         let d = self.install_dir();
         find_java(&d).is_some() && d.join("bin").join("Suwayomi-Server.jar").exists()
+    }
+
+    /// Per-user installer flag (in the app data dir the server also lives in).
+    pub fn installer_flag_path(&self) -> PathBuf {
+        self.root.join(INSTALLER_FLAG)
+    }
+
+    /// Marker paths system-wide installers may drop (per-user path first).
+    fn installer_flag_candidates(&self) -> Vec<PathBuf> {
+        let mut v = vec![self.installer_flag_path()];
+        #[cfg(target_os = "linux")]
+        v.push(PathBuf::from("/etc/tachipi").join(INSTALLER_FLAG));
+        #[cfg(target_os = "macos")]
+        v.push(PathBuf::from("/Library/Application Support/TachiPi").join(INSTALLER_FLAG));
+        v
+    }
+
+    /// The installer's one-shot setup request key, if any marker is present.
+    pub fn installer_setup_request(&self) -> Option<String> {
+        self.installer_flag_candidates()
+            .into_iter()
+            .find_map(|p| fs::read_to_string(p).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Best-effort removal of every installer marker (system ones may be
+    /// read-only for the user; the consumed key in settings prevents repeats).
+    pub fn clear_installer_setup_requests(&self) {
+        for p in self.installer_flag_candidates() {
+            let _ = fs::remove_file(p);
+        }
     }
 
     /// Notices a server that died on its own.
@@ -397,6 +433,22 @@ mod tests {
         assert_eq!(m.status(), Status::Stopped);
         std::thread::sleep(Duration::from_secs(1));
         assert!(!is_up(&m.base_url()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn installer_flag_roundtrip() {
+        let root = std::env::temp_dir().join(format!("tachipi-flag-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let m = ServerManager::with_root(root.clone(), egui::Context::default());
+        // Only assert absence when no system marker leaked in from a real install.
+        if m.installer_setup_request().is_none() {
+            fs::create_dir_all(&root).unwrap();
+            fs::write(m.installer_flag_path(), "windows:0.4.3:123\n").unwrap();
+            assert_eq!(m.installer_setup_request().as_deref(), Some("windows:0.4.3:123"));
+            m.clear_installer_setup_requests();
+            assert!(!m.installer_flag_path().exists());
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

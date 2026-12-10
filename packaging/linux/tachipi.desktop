@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=TachiPi
+GenericName=Manga Reader
+Comment=Native desktop manga reader (TachiyomiJ2K-inspired)
+Exec=/usr/bin/tachipi
+Icon=tachipi
+Terminal=false
+Categories=Graphics;Reading;
+Keywords=manga;reader;comics;

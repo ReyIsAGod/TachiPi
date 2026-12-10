@@ -40,13 +40,32 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
     }
 }
 
+/// Preferred download asset: the executable installer for this platform,
+/// falling back to the portable zip/tarball (older releases).
+fn pick_asset(v: &Value) -> Option<String> {
+    let assets = v["assets"].as_array()?;
+    let name = |a: &Value| a["name"].as_str().unwrap_or_default().to_string();
+    let url = |a: &Value| a["browser_download_url"].as_str().map(String::from);
+    let want: &[&str] = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", _) => &["windows-x64-setup.exe", "windows-x64.zip"],
+        ("linux", _) => &["linux-x64.deb", "linux-x64.tar.gz"],
+        ("macos", "aarch64") => &["macos-arm64.pkg", "macos-arm64.tar.gz"],
+        ("macos", _) => &["macos-x64.pkg", "macos-x64.tar.gz"],
+        _ => &[],
+    };
+    for suffix in want {
+        if let Some(a) = assets.iter().find(|a| name(a).ends_with(suffix)) {
+            if let Some(u) = url(a) {
+                return Some(u);
+            }
+        }
+    }
+    assets.iter().find_map(|a| url(a))
+}
+
 fn parse_release(v: &Value) -> ReleaseInfo {
     let tag = v["tag_name"].as_str().unwrap_or_default().to_string();
-    let asset = v["assets"].as_array().and_then(|a| {
-        a.iter()
-            .find(|x| x["name"].as_str().map(|n| n.ends_with(".zip")).unwrap_or(false))
-            .and_then(|x| x["browser_download_url"].as_str().map(String::from))
-    });
+    let asset = pick_asset(v);
     ReleaseInfo {
         version: tag.trim_start_matches('v').to_string(),
         tag,
@@ -100,5 +119,24 @@ mod tests {
         let r = parse_release(&v);
         assert_eq!(r.version, "0.3.0");
         assert_eq!(r.asset_url.as_deref(), Some("https://example.com/x.zip"));
+    }
+    #[test]
+    fn parse_release_prefers_installers() {
+        let v = serde_json::json!({
+            "tag_name": "v0.4.3", "name": "TachiPi v0.4.3",
+            "assets": [
+                {"name": "TachiPi-0.4.3-windows-x64.zip", "browser_download_url": "https://e/zip"},
+                {"name": "TachiPi-0.4.3-windows-x64-setup.exe", "browser_download_url": "https://e/setup.exe"},
+                {"name": "TachiPi-0.4.3-linux-x64.deb", "browser_download_url": "https://e/deb"},
+                {"name": "TachiPi-0.4.3-macos-arm64.pkg", "browser_download_url": "https://e/pkg"}
+            ]
+        });
+        let got = pick_asset(&v).unwrap_or_default();
+        match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("windows", _) => assert!(got.ends_with("setup.exe"), "{got}"),
+            ("linux", _) => assert!(got.ends_with("/deb"), "{got}"),
+            ("macos", "aarch64") => assert!(got.ends_with("/pkg"), "{got}"),
+            _ => assert!(!got.is_empty()),
+        }
     }
 }

@@ -540,6 +540,19 @@ impl App {
         }
         // Visible library/state loads must already exclude hidden series.
         app.refresh_lib();
+        // Optional installer component ("set up Suwayomi on first launch"): consume
+        // the marker exactly once. The in-app Settings download stays available too.
+        if app.manage_server && !app.srv.installed() {
+            if let Some(key) = app.srv.installer_setup_request() {
+                let already = app.db.setting("installer_suwayomi_key").as_deref() == Some(key.as_str());
+                if !already {
+                    app.db.set_setting("installer_suwayomi_key", &key);
+                    app.toast = "Setting up Suwayomi-Server (you chose this in the installer)…".into();
+                    app.srv.install();
+                }
+                app.srv.clear_installer_setup_requests();
+            }
+        }
         if app.manage_server && app.srv.installed() {
             app.srv.start();
         }
