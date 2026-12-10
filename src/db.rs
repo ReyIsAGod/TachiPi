@@ -12,7 +12,7 @@ impl Db {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(
             "PRAGMA foreign_keys=ON;
-             CREATE TABLE manga(id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, description TEXT DEFAULT '', author TEXT DEFAULT '', artist TEXT DEFAULT '', genres TEXT DEFAULT '', status TEXT DEFAULT '', favorite INTEGER DEFAULT 0, added_at INTEGER DEFAULT 0, category_id INTEGER DEFAULT 0, auto_download INTEGER DEFAULT 0, hidden INTEGER DEFAULT 0, UNIQUE(source,key));
+             CREATE TABLE manga(id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, description TEXT DEFAULT '', author TEXT DEFAULT '', artist TEXT DEFAULT '', genres TEXT DEFAULT '', status TEXT DEFAULT '', favorite INTEGER DEFAULT 0, added_at INTEGER DEFAULT 0, category_id INTEGER DEFAULT 0, auto_download INTEGER DEFAULT 0, hidden INTEGER DEFAULT 0, lib_order INTEGER DEFAULT 0, UNIQUE(source,key));
              CREATE TABLE chapter(id INTEGER PRIMARY KEY, manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, key TEXT NOT NULL, name TEXT NOT NULL, number REAL DEFAULT -1, scanlator TEXT DEFAULT '', date INTEGER DEFAULT 0, ord INTEGER DEFAULT 0, read INTEGER DEFAULT 0, last_page INTEGER DEFAULT 0, read_at INTEGER DEFAULT 0, bookmark INTEGER DEFAULT 0, first_seen INTEGER DEFAULT 0, UNIQUE(manga_id,key));
              CREATE TABLE category(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, sort_order INTEGER DEFAULT 0);
              CREATE TABLE settings(k TEXT PRIMARY KEY, v TEXT);
@@ -62,6 +62,8 @@ pub struct LibManga {
     pub latest_chapter: i64,
     /// Max(first_seen) across chapters; 0 when no chapter row has been stamped.
     pub date_fetched: i64,
+    /// Manual (drag & drop) library position; 0 = never placed manually.
+    pub lib_order: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -267,6 +269,15 @@ impl Db {
         if !has_hidden {
             c.execute("ALTER TABLE manga ADD COLUMN hidden INTEGER DEFAULT 0", [])?;
         }
+        // Manual (drag & drop) library order: 0 = unordered (seeds after placed series)
+        let has_lib_order: bool = c
+            .prepare("PRAGMA table_info(manga)")
+            .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(1)).map(|it| it.filter_map(|r| r.ok()).collect::<Vec<_>>()))
+            .map(|names| names.iter().any(|n| n == "lib_order"))
+            .unwrap_or(false);
+        if !has_lib_order {
+            c.execute("ALTER TABLE manga ADD COLUMN lib_order INTEGER DEFAULT 0", [])?;
+        }
         let db = Self(c);
         // Collapse any series that was stored twice under different source keys
         // (Suwayomi hands out a new internal id on each uncached fetch).
@@ -302,6 +313,15 @@ impl Db {
             .prepare("PRAGMA table_info(manga)")
             .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(1)).map(|it| it.filter_map(|r| r.ok()).collect::<Vec<_>>()))
             .map(|names| names.iter().any(|n| n == "hidden"))
+            .unwrap_or(false)
+    }
+
+    /// Does this database have the manual-order column? (Same tolerance as above.)
+    fn has_lib_order_column(&self) -> bool {
+        self.0
+            .prepare("PRAGMA table_info(manga)")
+            .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(1)).map(|it| it.filter_map(|r| r.ok()).collect::<Vec<_>>()))
+            .map(|names| names.iter().any(|n| n == "lib_order"))
             .unwrap_or(false)
     }
 
@@ -491,19 +511,35 @@ impl Db {
             .unwrap_or(false)
     }
 
+    /// Persists a manual (drag & drop) library order: `ids` in display order.
+    /// Positions are 1-based; series not listed keep their previous value.
+    pub fn set_library_order(&self, ids: &[i64]) {
+        if !self.has_lib_order_column() {
+            return;
+        }
+        if let Ok(tx) = self.0.unchecked_transaction() {
+            for (i, id) in ids.iter().enumerate() {
+                let _ = tx.execute("UPDATE manga SET lib_order=? WHERE id=?", params![i as i64 + 1, id]);
+            }
+            let _ = tx.commit();
+        }
+    }
+
     pub fn library(&self) -> Vec<LibManga> {
         let fetched_expr = if self.has_first_seen_column() {
             "COALESCE((SELECT MAX(first_seen) FROM chapter c WHERE c.manga_id=m.id),0)"
         } else {
             "0"
         };
+        let order_expr = if self.has_lib_order_column() { "COALESCE(m.lib_order,0)" } else { "0" };
         let sql = format!(
             "SELECT m.id,m.title,m.cover,m.added_at,m.author,m.artist,m.genres,
                (SELECT COUNT(*) FROM chapter c WHERE c.manga_id=m.id AND c.read=0),
                (SELECT COUNT(*) FROM chapter c WHERE c.manga_id=m.id),
                COALESCE((SELECT MAX(read_at) FROM chapter c WHERE c.manga_id=m.id),0),
                COALESCE((SELECT MAX(date) FROM chapter c WHERE c.manga_id=m.id),0),
-               {fetched_expr}
+               {fetched_expr},
+               {order_expr}
              FROM manga m WHERE m.favorite=1"
         );
         let mut st = match self.0.prepare(&sql) {
@@ -512,7 +548,7 @@ impl Db {
         };
         let rows: Vec<LibManga> = st
             .query_map([], |r| {
-                Ok(LibManga { id: r.get(0)?, title: r.get(1)?, cover: r.get(2)?, added: r.get(3)?, author: r.get(4)?, artist: r.get(5)?, genres: r.get(6)?, unread: r.get(7)?, total: r.get(8)?, last_read: r.get(9)?, latest_chapter: r.get(10)?, date_fetched: r.get(11)? })
+                Ok(LibManga { id: r.get(0)?, title: r.get(1)?, cover: r.get(2)?, added: r.get(3)?, author: r.get(4)?, artist: r.get(5)?, genres: r.get(6)?, unread: r.get(7)?, total: r.get(8)?, last_read: r.get(9)?, latest_chapter: r.get(10)?, date_fetched: r.get(11)?, lib_order: r.get(12)? })
             })
             .map(|it| it.filter_map(|x| x.ok()).collect())
             .unwrap_or_default();
@@ -1147,7 +1183,7 @@ mod tests {
     fn test_db() -> Db {
         let db = Db(Connection::open_in_memory().unwrap());
         db.0.execute_batch("PRAGMA foreign_keys=ON;
-          CREATE TABLE manga(id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, description TEXT DEFAULT '', author TEXT DEFAULT '', artist TEXT DEFAULT '', genres TEXT DEFAULT '', status TEXT DEFAULT '', favorite INTEGER DEFAULT 0, added_at INTEGER DEFAULT 0, category_id INTEGER DEFAULT 0, auto_download INTEGER DEFAULT 0, hidden INTEGER DEFAULT 0, UNIQUE(source,key));
+          CREATE TABLE manga(id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, description TEXT DEFAULT '', author TEXT DEFAULT '', artist TEXT DEFAULT '', genres TEXT DEFAULT '', status TEXT DEFAULT '', favorite INTEGER DEFAULT 0, added_at INTEGER DEFAULT 0, category_id INTEGER DEFAULT 0, auto_download INTEGER DEFAULT 0, hidden INTEGER DEFAULT 0, lib_order INTEGER DEFAULT 0, UNIQUE(source,key));
           CREATE TABLE chapter(id INTEGER PRIMARY KEY, manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, key TEXT NOT NULL, name TEXT NOT NULL, number REAL DEFAULT -1, scanlator TEXT DEFAULT '', date INTEGER DEFAULT 0, ord INTEGER DEFAULT 0, read INTEGER DEFAULT 0, last_page INTEGER DEFAULT 0, read_at INTEGER DEFAULT 0, bookmark INTEGER DEFAULT 0, first_seen INTEGER DEFAULT 0, UNIQUE(manga_id,key));
           CREATE TABLE category(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, sort_order INTEGER DEFAULT 0);
           CREATE TABLE settings(k TEXT PRIMARY KEY, v TEXT);
@@ -1320,6 +1356,20 @@ mod tests {
         assert_eq!(s2.series, 1);
         assert_eq!(s2.chapters_read, 0);
         assert!(db.recents(0).iter().all(|r| r.manga_id != a));
+    }
+
+    #[test]
+    fn manual_library_order_persists() {
+        let db = test_db();
+        let (a, b, _) = seed_two_library_series(&db);
+        assert!(db.library().iter().all(|m| m.lib_order == 0));
+        db.set_library_order(&[b, a]);
+        let lib = db.library();
+        let by_id = |id: i64| lib.iter().find(|m| m.id == id).unwrap().lib_order;
+        assert_eq!(by_id(b), 1);
+        assert_eq!(by_id(a), 2);
+        db.set_library_order(&[a]);
+        assert_eq!(db.library().iter().find(|m| m.id == a).unwrap().lib_order, 1);
     }
 
     #[test]

@@ -154,7 +154,7 @@ enum BrowseTab { Sources, Extensions }
 #[derive(PartialEq, Clone, Copy)]
 enum Mode { Popular, Latest, Search }
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-enum Sort { Title, LastRead, LatestChapter, Unread, TotalChapters, Added, DateFetched }
+enum Sort { Title, LastRead, LatestChapter, Unread, TotalChapters, Added, DateFetched, DragAndDrop }
 
 impl Sort {
     fn label(self) -> &'static str {
@@ -166,6 +166,7 @@ impl Sort {
             Sort::TotalChapters => "Total chapters",
             Sort::Added => "Date added",
             Sort::DateFetched => "Date fetched",
+            Sort::DragAndDrop => "Drag & drop",
         }
     }
     fn key(self) -> &'static str {
@@ -177,6 +178,7 @@ impl Sort {
             Sort::TotalChapters => "total_chapters",
             Sort::Added => "date_added",
             Sort::DateFetched => "date_fetched",
+            Sort::DragAndDrop => "drag_and_drop",
         }
     }
     fn from_key(s: &str) -> Option<Sort> {
@@ -188,6 +190,7 @@ impl Sort {
             "total_chapters" => Sort::TotalChapters,
             "date_added" => Sort::Added,
             "date_fetched" | "chapter_fetch_date" => Sort::DateFetched,
+            "drag_and_drop" => Sort::DragAndDrop,
             _ => return None,
         })
     }
@@ -196,7 +199,7 @@ impl Sort {
         !matches!(self, Sort::LastRead | Sort::LatestChapter | Sort::Added | Sort::DateFetched)
     }
     fn allows_direction(self) -> bool {
-        true
+        self != Sort::DragAndDrop
     }
 }
 
@@ -233,7 +236,21 @@ fn compare_lib(a: &LibManga, b: &LibManga, sort: Sort, ascending: bool) -> std::
         Sort::TotalChapters => a.total.cmp(&b.total),
         Sort::Added => a.added.cmp(&b.added),
         Sort::DateFetched => a.date_fetched.cmp(&b.date_fetched),
+        Sort::DragAndDrop => {
+            // Manual order: placed series (lib_order > 0) first by position;
+            // never-placed series seed after them, title-ordered, so a new
+            // library starts alphabetical until the user drags cards around.
+            match (a.lib_order > 0, b.lib_order > 0) {
+                (true, true) => a.lib_order.cmp(&b.lib_order),
+                (true, false) => Ordering::Less,
+                (false, true) => Ordering::Greater,
+                (false, false) => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
+            }
+        }
     };
+    if sort == Sort::DragAndDrop {
+        return primary;
+    }
     // For Unread the direction is already baked into the arm above (including
     // the pinned-zero placement), so don't invert it again.
     let directed = if sort == Sort::Unread || ascending { primary } else { primary.reverse() };
@@ -1592,12 +1609,44 @@ impl App {
     /// "✓ In library" badge, and the optional fifth is rendered directly under
     /// the title (used by Recents for chapter/date).
     fn grid(&mut self, ui: &mut egui::Ui, items: &[(Option<String>, String, i64, bool, Option<String>)]) -> Option<usize> {
+        self.grid_inner(ui, items, false).0
+    }
+
+    /// Grid with drag-reorder (Library "Drag & drop" sort). Returns
+    /// (clicked index, Some((from, to)) on drop). Dragging a card highlights the
+    /// hovered drop target; a real drag never also counts as a click.
+    fn grid_reorder(&mut self, ui: &mut egui::Ui, items: &[(Option<String>, String, i64, bool, Option<String>)]) -> (Option<usize>, Option<(usize, usize)>) {
+        self.grid_inner(ui, items, true)
+    }
+
+    fn grid_inner(&mut self, ui: &mut egui::Ui, items: &[(Option<String>, String, i64, bool, Option<String>)], reorder: bool) -> (Option<usize>, Option<(usize, usize)>) {
         let mut clicked = None;
+        let mut dropped: Option<(usize, usize)> = None;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(12.0, 14.0);
             for (i, (cover, title, badge, in_library, subtitle)) in items.iter().enumerate() {
                 let text_h = if subtitle.is_some() { 52.0 } else { 34.0 };
-                let (rect, resp) = ui.allocate_exact_size(vec2(CARD_W, CARD_H + text_h), Sense::click());
+                let sense = if reorder { Sense::click_and_drag() } else { Sense::click() };
+                let (rect, resp) = ui.allocate_exact_size(vec2(CARD_W, CARD_H + text_h), sense);
+                // Drag & drop reorder (Library manual sort only).
+                if reorder {
+                    if resp.drag_started() {
+                        resp.dnd_set_drag_payload(i as u32);
+                    }
+                    // Highlight the card currently hovered while dragging.
+                    if let Some(payload) = resp.dnd_hover_payload::<u32>() {
+                        let p = ui.painter();
+                        p.rect_stroke(rect.shrink(1.5), 6.0, egui::Stroke::new(3.0, Color32::from_rgb(90, 160, 255)));
+                        let _ = payload;
+                    }
+                    // A drop lands here on button release over this card.
+                    if let Some(payload) = resp.dnd_release_payload::<u32>() {
+                        let from = *payload as usize;
+                        if from != i && from < items.len() {
+                            dropped = Some((from, i));
+                        }
+                    }
+                }
                 let cover_rect = Rect::from_min_size(rect.min, vec2(CARD_W, CARD_H));
                 let p = ui.painter();
                 p.rect_filled(cover_rect, 6.0, Color32::from_gray(40));
@@ -1637,12 +1686,12 @@ impl App {
                 if resp.hovered() {
                     ui.painter().rect_stroke(cover_rect, 6.0, egui::Stroke::new(2.0_f32, Color32::from_rgb(90, 160, 255)));
                 }
-                if resp.clicked() {
+                if resp.clicked() && !resp.dragged() {
                     clicked = Some(i);
                 }
             }
         });
-        clicked
+        (clicked, dropped)
     }
 
     fn ui_library(&mut self, ui: &mut egui::Ui) {
@@ -1654,19 +1703,23 @@ impl App {
             egui::ComboBox::from_id_source("sort")
                 .selected_text(self.sort.label())
                 .show_ui(ui, |ui| {
-                    for s in [Sort::Title, Sort::LastRead, Sort::LatestChapter, Sort::Unread, Sort::TotalChapters, Sort::Added, Sort::DateFetched] {
+                    for s in [Sort::Title, Sort::LastRead, Sort::LatestChapter, Sort::Unread, Sort::TotalChapters, Sort::Added, Sort::DateFetched, Sort::DragAndDrop] {
                         if ui.selectable_value(&mut self.sort, s, s.label()).changed() {
                             self.sort_ascending = s.default_ascending();
                         }
                     }
                 });
-            let dir_label = if self.sort_ascending { "↑ Asc" } else { "↓ Desc" };
-            if ui
-                .button(dir_label)
-                .on_hover_text("Toggle ascending/descending (TachiyomiJ2K sorting)")
-                .clicked()
-            {
-                self.sort_ascending = !self.sort_ascending;
+            if self.sort.allows_direction() {
+                let dir_label = if self.sort_ascending { "↑ Asc" } else { "↓ Desc" };
+                if ui
+                    .button(dir_label)
+                    .on_hover_text("Toggle ascending/descending (TachiyomiJ2K sorting)")
+                    .clicked()
+                {
+                    self.sort_ascending = !self.sort_ascending;
+                }
+            } else {
+                ui.weak("drag cards to reorder");
             }
             if sort_before != self.sort || asc_before != self.sort_ascending {
                 self.db.set_setting("library_sort", self.sort.key());
@@ -1731,8 +1784,32 @@ impl App {
             return;
         }
         let cells: Vec<_> = items.iter().map(|m| (m.cover.clone(), m.title.clone(), m.unread, false, None)).collect();
+        let manual = self.sort == Sort::DragAndDrop;
         let mut hit = None;
-        egui::ScrollArea::vertical().show(ui, |ui| hit = self.grid(ui, &cells));
+        let mut drop_pair: Option<(usize, usize)> = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            if manual {
+                let (c, d) = self.grid_reorder(ui, &cells);
+                hit = c;
+                drop_pair = d;
+            } else {
+                hit = self.grid(ui, &cells);
+            }
+        });
+        if let Some((from, to)) = drop_pair {
+            // Move within the currently visible (filtered) list, then persist the
+            // whole visible order. Series hidden by the current filter keep their
+            // previous positions relative to each other.
+            if from < items.len() && to < items.len() {
+                let it = items.remove(from);
+                items.insert(to, it);
+                let ids: Vec<i64> = items.iter().map(|m| m.id).collect();
+                self.db.set_library_order(&ids);
+                self.refresh_lib();
+                self.toast = "Library order updated".into();
+                return;
+            }
+        }
         if let Some(i) = hit {
             self.open_manga(items[i].id, Screen::Main);
         }
@@ -3798,7 +3875,7 @@ mod tests {
     #[test]
     fn j2k_sort_criteria_and_directions() {
         fn m(id: i64, title: &str, unread: i64, total: i64, last_read: i64, added: i64, latest: i64, fetched: i64) -> LibManga {
-            LibManga { id, title: title.into(), cover: None, author: String::new(), artist: String::new(), genres: String::new(), unread, total, last_read, added, latest_chapter: latest, date_fetched: fetched }
+            LibManga { id, title: title.into(), cover: None, author: String::new(), artist: String::new(), genres: String::new(), unread, total, last_read, added, latest_chapter: latest, date_fetched: fetched, lib_order: 0 }
         }
         let mut v = vec![
             m(1, "Beta", 0, 10, 100, 50, 500, 900),
@@ -3827,6 +3904,22 @@ mod tests {
         assert_eq!(ids(&v), vec![2, 3, 1]);
         assert_eq!(Sort::from_key("last_manga_update"), Some(Sort::LatestChapter));
         assert_eq!(Sort::from_key("chapter_fetch_date"), Some(Sort::DateFetched));
+        assert_eq!(Sort::from_key("drag_and_drop"), Some(Sort::DragAndDrop));
+        assert!(!Sort::DragAndDrop.allows_direction());
+
+        // Manual order: placed series first by position; unplaced seed after, by title.
+        let mut d = vec![
+            m(1, "Beta", 0, 0, 0, 0, 0, 0),
+            m(2, "Alpha", 0, 0, 0, 0, 0, 0),
+            m(3, "Gamma", 0, 0, 0, 0, 0, 0),
+        ];
+        d[0].lib_order = 2; // Beta placed second
+        d[2].lib_order = 1; // Gamma placed first
+        sort_library(&mut d, Sort::DragAndDrop, true);
+        assert_eq!(ids(&d), vec![3, 1, 2]); // Gamma, Beta, then unplaced Alpha
+        // Direction toggle is meaningless for manual order (ignored).
+        sort_library(&mut d, Sort::DragAndDrop, false);
+        assert_eq!(ids(&d), vec![3, 1, 2]);
         assert!(!Sort::LastRead.default_ascending());
         assert!(!Sort::LatestChapter.default_ascending());
         assert!(!Sort::Added.default_ascending());
@@ -3836,7 +3929,7 @@ mod tests {
 
     #[test]
     fn library_search_matches_meta_fields() {
-        let m = LibManga { id: 1, title: "One Piece".into(), cover: None, author: "Eiichiro Oda".into(), artist: String::new(), genres: "Action, Adventure".into(), unread: 0, total: 0, last_read: 0, added: 0, latest_chapter: 0, date_fetched: 0 };
+        let m = LibManga { id: 1, title: "One Piece".into(), cover: None, author: "Eiichiro Oda".into(), artist: String::new(), genres: "Action, Adventure".into(), unread: 0, total: 0, last_read: 0, added: 0, latest_chapter: 0, date_fetched: 0, lib_order: 0 };
         assert!(lib_matches(&m, "oda"));
         assert!(lib_matches(&m, "action"));
         assert!(lib_matches(&m, "one piece"));
