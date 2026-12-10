@@ -13,6 +13,7 @@ OutputBaseFilename=TachiPi-{#AppVersion}-windows-x64-setup
 ; ISCC resolves OutputDir relative to this script; ..\..\ is the repo root,
 ; where the workflow's upload-artifact patterns look for the setup exe.
 OutputDir=..\..
+SetupIconFile=..\..\src-tauri\icons\icon.ico
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern

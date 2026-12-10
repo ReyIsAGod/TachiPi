@@ -55,8 +55,9 @@ input, select, textarea { font-family: inherit; }
 .tb-controls .tb-btn .ic { width: 16px; height: 16px; }
 #win-close.tb-close { border-radius: 0; }
 .tb-left { display: flex; align-items: center; gap: 10px; }
-.tb-brand { display: flex; align-items: baseline; gap: 7px; }
+.tb-brand { display: flex; align-items: center; gap: 7px; }
 .tb-logo { display: inline-flex; align-items: center; line-height: 0; }
+.tb-icon { width: 21px; height: 21px; border-radius: 5px; display: block; flex: 0 0 auto; }
 .ic { width: 18px; height: 18px; fill: currentColor; stroke: none; flex: 0 0 auto; vertical-align: -3px; }
 .ic-sm { width: 14px; height: 14px; }
 .ic-xs { width: 12px; height: 12px; vertical-align: -2px; }
