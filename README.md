@@ -1,7 +1,9 @@
 # TachiPi
 
 A native desktop (Windows / macOS / Linux) manga reader written in Rust, modelled on
-[TachiyomiJ2K](https://github.com/Jays2Kings/tachiyomiJ2K). UI: egui/eframe. Storage: SQLite.
+[TachiyomiJ2K](https://github.com/Jays2Kings/tachiyomiJ2K). UI: Tauri 2 (web frontend in
+`ui/` — vanilla HTML/CSS/JS, no bundler) over the same Rust core. Storage: SQLite.
+The sidebar is **collapsible** (expanded ↔ icon rail; toggle button or `Ctrl+B`, remembered across restarts).
 
 ## Features
 - **Library** – cover grid, unread badges, search, TachiyomiJ2K sorting (Title / Last read / Latest chapter / Unread / Total chapters / Date added / Date fetched, each ascending or descending and remembered, plus **Drag & drop** manual ordering — drag covers in the Library grid to set your own order, saved per series), unread-only filter, "Update library", and **categories** (shelves): filter by shelf, and manage shelves (create / rename / reorder / delete) from the Library or any series page. Deleting a shelf moves its series back to "Uncategorised" — nothing leaves the library.
@@ -59,8 +61,16 @@ that marker once at startup and runs the same download. Prefer your own server? 
 Adding another native source = implement `Source` and register it in `App::source`.
 
 ## Build
-    cargo run --release
-Data lives in the OS data dir under `TachiPi/library.db`.
+Requires Rust + Node.js 20+ (for the Tauri CLI) and WebView2 (Windows) / WebKitGTK (Linux) / WKWebView (macOS).
+
+    npm install               # once: installs the Tauri CLI
+    npm run tauri dev         # dev mode (hot reloads the web UI)
+    npm run tauri build       # release installers/bundles
+    # or plain cargo (no bundling):
+    cargo build --release --manifest-path src-tauri/Cargo.toml
+
+Data lives in the OS data dir under `TachiPi/library.db` (unchanged from the egui build —
+existing libraries, covers and downloads carry over).
 
 ## Releases
 Releases stay in the `0.x` line. To cut one, open **Actions → Release → Run workflow** and
@@ -87,6 +97,6 @@ Pushing a `v*` tag manually also works — the workflow verifies the tag matches
 first (which holds a single `version = "..."` line, bumped by the automation).
 
 ## Tests
-    cargo test
+    cargo test --manifest-path src-tauri/Cargo.toml
     tools/live_test.sh     # optional: real Suwayomi tests (download ~330 MB, need network)
 

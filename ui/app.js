@@ -1,0 +1,2186 @@
+"use strict";
+/* TachiPi frontend — vanilla JS over Tauri commands. No framework, no bundler. */
+
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const fmtDate = (ts) => {
+  if (!ts || ts <= 0) return "";
+  const d = new Date(ts * 1000);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+};
+const debounce = (fn, ms = 220) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+
+/* ---- Tauri bridge (falls back to a stub for plain-browser previews) ---- */
+const inTauri = typeof window.__TAURI__ !== "undefined";
+async function invoke(cmd, args = {}) {
+  if (inTauri) return window.__TAURI__.core.invoke(cmd, args);
+  console.warn("[preview] invoke", cmd, args);
+  return undefined;
+}
+async function listen(event, fn) {
+  if (!inTauri) return () => {};
+  return window.__TAURI__.event.listen(event, (e) => fn(e.payload));
+}
+const imgUrl = (url) => (url ? `tachipi://img/${encodeURIComponent(url)}` : "");
+const coverImg = (url, title) =>
+  url
+    ? `<img class="cover" loading="lazy" src="${esc(imgUrl(url))}" alt="${esc(title)}" onerror="this.remove();this.parentNode&&this.parentNode.insertAdjacentHTML('beforeend','<div class=cover-fallback>📖</div>')">`
+    : `<div class="cover-fallback">📖</div>`;
+
+/* ---- global state ---- */
+const S = {
+  tab: "library",
+  meta: null,
+  collapsed: false,
+  navOrder: [],
+  navHidden: new Set(),
+  library: [],
+  categories: [],
+  libQuery: "",
+  libCat: -1,
+  sort: "title",
+  sortAsc: true,
+  onlyUnread: false,
+  updating: false,
+  refreshingMeta: false,
+  importing: false,
+  importProgress: null,
+  history: [],
+  recents: [],
+  stats: null,
+  sources: [],
+  sourcesLoading: false,
+  sourceFilter: "",
+  srcLang: "en",
+  browseTab: "sources",
+  curSource: null,
+  browseMode: "popular",
+  browseQuery: "",
+  browsePage: 1,
+  browseResults: [],
+  browseHasNext: false,
+  browseLoading: false,
+  browseErr: null,
+  exts: [],
+  extsLoading: false,
+  extFilter: "",
+  extBusy: new Set(),
+  stores: [],
+  server: null,
+  downloads: { jobs: [], paused: false, dlDir: "" },
+  settings: null,
+  hiddenUnlocked: false,
+  hiddenHasPin: null,
+  hiddenItems: [],
+  manga: null,
+  chapters: [],
+  mangaLoading: false,
+  bookmarkedOnly: false,
+  reader: null,
+  undoRemove: null,
+  filterOpen: false,
+};
+
+const TABS = {
+  library: { label: "Library", icon: "📚" },
+  recents: { label: "Recents", icon: "🕐" },
+  history: { label: "History", icon: "🕘" },
+  browse: { label: "Browse", icon: "🧭" },
+  downloads: { label: "Downloads", icon: "⬇" },
+  stats: { label: "Stats", icon: "📊" },
+  hidden: { label: "Hidden", icon: "🔒" },
+  settings: { label: "Settings", icon: "⚙" },
+};
+const SORTS = [
+  ["title", "Title"], ["last_read", "Last read"], ["latest_chapter", "Latest chapter"],
+  ["unread", "Unread"], ["total_chapters", "Total chapters"], ["added", "Date added"],
+  ["date_fetched", "Date fetched"], ["drag_and_drop", "Drag & drop"],
+];
+
+/* ---- toasts ---- */
+function toast(msg, opts = {}) {
+  const root = $("#toast-root");
+  const el = document.createElement("div");
+  el.className = "toast" + (opts.err ? " err" : "");
+  el.innerHTML = `<span>${esc(msg)}</span>`;
+  if (opts.undo) {
+    const b = document.createElement("button");
+    b.className = "btn small primary"; b.textContent = "↩ Undo";
+    b.onclick = () => { opts.undo(); dismiss(); };
+    el.appendChild(b);
+  }
+  const x = document.createElement("button");
+  x.className = "icon-btn"; x.textContent = "✕"; x.setAttribute("aria-label", "Dismiss");
+  const dismiss = () => { el.classList.add("out"); setTimeout(() => el.remove(), 320); };
+  x.onclick = dismiss;
+  el.appendChild(x);
+  root.appendChild(el);
+  setTimeout(dismiss, opts.ms || 5000);
+}
+
+/* ---- theme ---- */
+function applyTheme(pref) {
+  const sys = window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+  const t = pref === "light" || pref === "dark" ? pref : sys;
+  document.documentElement.dataset.theme = t;
+}
+window.matchMedia("(prefers-color-scheme: light)").addEventListener?.("change", () => {
+  if ((S.settings?.theme || "system") === "system") applyTheme("system");
+});
+
+/* ---- sidebar ---- */
+function setCollapsed(c, persist = true) {
+  S.collapsed = c;
+  document.body.classList.toggle("sidebar-collapsed", c);
+  if (persist) invoke("set_setting", { key: "sidebar_collapsed", value: c ? "1" : "0" }).catch(() => {});
+}
+function renderNav() {
+  const nav = $("#nav");
+  nav.innerHTML = "";
+  const dlCount = S.downloads.jobs.filter((j) => j.state === "running").length;
+  for (const key of S.navOrder) {
+    if (S.navHidden.has(key)) continue;
+    const t = TABS[key];
+    if (!t) continue;
+    const b = document.createElement("button");
+    b.className = "nav-item" + (S.tab === key && !S.manga && !S.reader ? " active" : "");
+    b.title = S.collapsed ? t.label : "";
+    b.dataset.tab = key;
+    b.innerHTML = `<span class="nav-icon">${t.icon}</span><span class="nav-label">${esc(t.label)}${key === "downloads" && dlCount ? ` · ${dlCount}` : ""}</span>`;
+    b.onclick = () => gotoTab(key);
+    nav.appendChild(b);
+  }
+}
+function showView(name) {
+  $$(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${name}`));
+  renderNav();
+}
+async function gotoTab(tab) {
+  S.manga = null; S.reader = null;
+  if (tab !== S.tab) S.tab = tab;
+  showView(tab);
+  if (tab === "library") await renderLibrary();
+  else if (tab === "recents") await renderRecents();
+  else if (tab === "history") await renderHistory();
+  else if (tab === "browse") await renderBrowse();
+  else if (tab === "downloads") renderDownloads();
+  else if (tab === "stats") await renderStats();
+  else if (tab === "hidden") await renderHidden();
+  else if (tab === "settings") await renderSettings();
+
+/* ---- modal / menu helpers ---- */
+function openModal(title, bodyHtml, footButtons = []) {
+  closeModal();
+  const back = document.createElement("div");
+  back.className = "modal-backdrop"; back.id = "modal-backdrop";
+  back.innerHTML = `<div class="modal" role="dialog" aria-modal="true">
+    <div class="modal-head"><h2>${esc(title)}</h2><button class="icon-btn" data-close aria-label="Close">✕</button></div>
+    <div class="modal-body">${bodyHtml}</div>
+    ${footButtons.length ? `<div class="modal-foot"></div>` : ""}
+  </div>`;
+  $("#modal-root").appendChild(back);
+  back.querySelector("[data-close]").onclick = closeModal;
+  back.addEventListener("mousedown", (e) => { if (e.target === back) closeModal(); });
+  const foot = back.querySelector(".modal-foot");
+  for (const b of footButtons) {
+    const btn = document.createElement("button");
+    btn.className = "btn" + (b.primary ? " primary" : "") + (b.danger ? " danger" : "");
+    btn.textContent = b.label; btn.onclick = () => b.onClick?.();
+    foot.appendChild(btn);
+  }
+  return back;
+}
+function closeModal() { $("#modal-backdrop")?.remove(); }
+function openMenu(anchor, items) {
+  closeMenu();
+  const m = document.createElement("div");
+  m.className = "menu"; m.id = "ctx-menu";
+  for (const it of items) {
+    if (it.sep) { m.innerHTML += `<div class="sep"></div>`; continue; }
+    const b = document.createElement("button");
+    b.className = "item" + (it.danger ? " danger" : "");
+    b.innerHTML = `${it.icon ? `<span>${it.icon}</span>` : ""}<span>${esc(it.label)}</span>`;
+    b.onclick = () => { closeMenu(); it.onClick?.(); };
+    m.appendChild(b);
+  }
+  document.body.appendChild(m);
+  const r = anchor.getBoundingClientRect();
+  m.style.left = `${Math.min(r.left, innerWidth - 250)}px`;
+  m.style.top = `${Math.min(r.bottom + 6, innerHeight - m.offsetHeight - 10)}px`;
+}
+function closeMenu() { $("#ctx-menu")?.remove(); }
+document.addEventListener("mousedown", (e) => {
+  const m = $("#ctx-menu");
+  if (m && !m.contains(e.target)) closeMenu();
+});
+
+/* ---- server pill ---- */
+function renderServerPill() {
+  const pill = $("#server-pill");
+  const s = S.server;
+  if (!s) { pill.innerHTML = ""; return; }
+  const dot = s.state === "running" ? "running" : s.state === "failed" ? "failed" : ["installing", "starting"].includes(s.state) ? "busy" : "";
+  const txt = { running: "Extensions ready", notInstalled: "Set up extensions", installing: `Setting up… ${Math.round((s.frac || 0) * 100)}%`, stopped: "Server stopped", starting: "Starting server…", failed: "Server error" }[s.state] || s.state;
+  pill.innerHTML = `<span class="server-dot ${dot}"></span><span class="side-foot-text">${esc(txt)}</span>`;
+  pill.title = s.manageServer ? `Built-in extension server: ${txt}` : `Custom server: ${s.baseUrl}`;
+  pill.onclick = () => gotoTab("settings");
+}
+
+
+/* ---- library ---- */
+function compareLib(a, b) {
+  const asc = S.sortAsc;
+  const t = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
+  let p = 0;
+  switch (S.sort) {
+    case "title": p = t(a.title.toLowerCase(), b.title.toLowerCase()); break;
+    case "last_read": p = t(a.lastRead, b.lastRead); break;
+    case "latest_chapter": p = t(a.latestChapter, b.latestChapter); break;
+    case "total_chapters": p = t(a.total, b.total); break;
+    case "added": p = t(a.added, b.added); break;
+    case "date_fetched": p = t(a.dateFetched, b.dateFetched); break;
+    case "unread": {
+      if (a.unread === b.unread) p = 0;
+      else if (a.unread === 0) p = 1;
+      else if (b.unread === 0) p = -1;
+      else p = asc ? t(a.unread, b.unread) : t(b.unread, a.unread);
+      if (p !== 0) return p;
+      return t(a.title.toLowerCase(), b.title.toLowerCase()) || t(a.id, b.id);
+    }
+    case "drag_and_drop": {
+      const ap = a.libOrder > 0, bp = b.libOrder > 0;
+      if (ap && bp) p = t(a.libOrder, b.libOrder);
+      else if (ap) p = -1; else if (bp) p = 1;
+      else p = t(a.title.toLowerCase(), b.title.toLowerCase());
+      return p || t(a.id, b.id);
+    }
+  }
+  if (S.sort !== "drag_and_drop" && !asc) p = -p;
+  return p || t(a.title.toLowerCase(), b.title.toLowerCase()) || t(a.id, b.id);
+}
+function libMatches(m, q) {
+  if (!q) return true;
+  const hay = `${m.title} ${m.author} ${m.artist} ${(m.genres || []).join(" ")}`.toLowerCase();
+  return hay.includes(q);
+}
+function cardHtml(m, opts = {}) {
+  const id = m.id ?? m.mangaId;
+  return `<div class="card" data-id="${id}" draggable="${opts.draggable ? "true" : "false"}" title="${esc(m.title)}">
+    <div class="cover-wrap">${coverImg(m.cover, m.title)}
+      ${m.unread > 0 ? `<span class="badge">${m.unread}</span>` : ""}
+      ${opts.inLibrary ? `<span class="badge lib">✓ In library</span>` : ""}
+    </div>
+    <div class="card-title">${esc(m.title)}</div>
+    ${opts.sub ? `<div class="card-sub">${esc(opts.sub)}</div>` : ""}
+  </div>`;
+}
+function bindCards(root, items, onOpen, opts = {}) {
+  root.querySelectorAll(".card").forEach((el) => {
+    const id = +el.dataset.id;
+    const item = items.find((x) => (x.id ?? x.mangaId) === id);
+    el.addEventListener("click", () => { if (!el.classList.contains("dragging")) onOpen(item, el); });
+    if (opts.draggable) {
+      el.addEventListener("dragstart", (e) => {
+        el.classList.add("dragging");
+        e.dataTransfer.setData("text/plain", String(id));
+        e.dataTransfer.effectAllowed = "move";
+      });
+      el.addEventListener("dragend", () => {
+        el.classList.remove("dragging");
+        root.querySelectorAll(".card").forEach((c) => c.classList.remove("drop-target"));
+      });
+      el.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        root.querySelectorAll(".card").forEach((c) => c.classList.toggle("drop-target", c === el));
+      });
+      el.addEventListener("drop", async (e) => {
+        e.preventDefault();
+        const fromId = +e.dataTransfer.getData("text/plain");
+        if (!fromId || fromId === id) return;
+        const ids = items.map((x) => x.id ?? x.mangaId);
+        const from = ids.indexOf(fromId), to = ids.indexOf(id);
+        if (from < 0 || to < 0) return;
+        const [moved] = ids.splice(from, 1); ids.splice(to, 0, moved);
+        await invoke("set_library_order", { ids });
+        toast("Library order updated");
+        await renderLibrary();
+      });
+    }
+  });
+}
+
+
+async function refreshLibraryData() {
+  S.library = (await invoke("get_library")) || [];
+  S.categories = (await invoke("get_categories")) || [];
+}
+async function renderLibrary() {
+  const root = $("#view-library");
+  await refreshLibraryData();
+  const q = S.libQuery.trim().toLowerCase();
+  let items = S.library.filter((m) =>
+    (S.libCat === -1 || m.categoryId === S.libCat) &&
+    libMatches(m, q) && (!S.onlyUnread || m.unread > 0));
+  items = [...items].sort(compareLib);
+  const manual = S.sort === "drag_and_drop";
+  const counts = new Map();
+  for (const m of S.library) counts.set(m.categoryId, (counts.get(m.categoryId) || 0) + 1);
+  const catLabel = (id) => (id === 0 ? "Uncategorised" : (S.categories.find((c) => c.id === id)?.name ?? "Uncategorised"));
+  root.innerHTML = `
+    <div class="view-head"><h1>Library</h1><span class="subtitle">${items.length} series</span><div class="spacer"></div>
+      <span class="spin-row" id="lib-progress"></span>
+    </div>
+    ${serverBannerHtml()}
+    <div class="toolbar">
+      <div class="search-box"><input type="search" id="lib-q" placeholder="Search title, author, tag…" value="${esc(S.libQuery)}"></div>
+      <select id="lib-sort" title="Sort library">${SORTS.map(([k, l]) => `<option value="${k}" ${S.sort === k ? "selected" : ""}>${l}</option>`).join("")}</select>
+      ${manual ? `<span class="subtitle">drag cards to reorder</span>` : `<button class="btn small" id="lib-dir" title="Toggle ascending/descending">${S.sortAsc ? "↑ Asc" : "↓ Desc"}</button>`}
+      <label class="chk"><input type="checkbox" id="lib-unread" ${S.onlyUnread ? "checked" : ""}> Unread only</label>
+      <button class="btn" id="lib-update" ${S.updating ? "disabled" : ""}>⟳ Update library</button>
+      <button class="btn" id="lib-meta" ${S.refreshingMeta ? "disabled" : ""}>${S.refreshingMeta ? "Refreshing…" : "Refresh metadata & covers"}</button>
+      <button class="btn" id="lib-import" ${S.importing ? "disabled" : ""}>Import downloaded</button>
+      <button class="btn ghost" id="lib-cats">🏷 Manage shelves…</button>
+    </div>
+    <div class="chips" id="lib-chips">
+      <button class="chip ${S.libCat === -1 ? "active" : ""}" data-cat="-1">All shelves<span class="n">${S.library.length}</span></button>
+      <button class="chip ${S.libCat === 0 ? "active" : ""}" data-cat="0">Uncategorised<span class="n">${counts.get(0) || 0}</span></button>
+      ${S.categories.map((c) => `<button class="chip ${S.libCat === c.id ? "active" : ""}" data-cat="${c.id}">${esc(c.name)}<span class="n">${counts.get(c.id) || 0}</span></button>`).join("")}
+    </div>
+    <div id="lib-body">${libraryBodyHtml(items, manual, catLabel)}</div>`;
+  const qInput = $("#lib-q", root);
+  qInput.oninput = debounce(() => { S.libQuery = qInput.value; renderLibraryBodyOnly(); }, 160);
+  $("#lib-sort", root).onchange = async (e) => {
+    S.sort = e.target.value;
+    const dflt = !["last_read", "latest_chapter", "added", "date_fetched"].includes(S.sort);
+    S.sortAsc = dflt;
+    await invoke("set_setting", { key: "library_sort", value: S.sort });
+    await invoke("set_setting", { key: "library_sort_ascending", value: S.sortAsc ? "1" : "0" });
+    renderLibrary();
+  };
+  $("#lib-dir", root)?.addEventListener("click", async () => {
+    S.sortAsc = !S.sortAsc;
+    await invoke("set_setting", { key: "library_sort_ascending", value: S.sortAsc ? "1" : "0" });
+    renderLibrary();
+  });
+  $("#lib-unread", root).onchange = (e) => { S.onlyUnread = e.target.checked; renderLibraryBodyOnly(); };
+  $("#lib-chips", root).addEventListener("click", (e) => {
+    const b = e.target.closest("[data-cat]"); if (!b) return;
+    S.libCat = +b.dataset.cat; renderLibrary();
+  });
+  $("#lib-update", root).onclick = async () => {
+    S.updating = true; renderLibrary();
+    try { toast(await invoke("update_library")); } catch (e) { toast(String(e), { err: true }); }
+    S.updating = false; await renderLibrary();
+  };
+  $("#lib-meta", root).onclick = async () => {
+    S.refreshingMeta = true; renderLibrary();
+    try { toast(await invoke("refresh_library_meta")); } catch (e) { toast(String(e), { err: true }); }
+    S.refreshingMeta = false; await renderLibrary();
+  };
+  $("#lib-import", root).onclick = async () => {
+    S.importing = true; renderLibrary();
+    try { toast(await invoke("import_downloaded")); } catch (e) { toast(String(e), { err: true }); }
+    S.importing = false; await renderLibrary();
+  };
+  $("#lib-cats", root).onclick = () => openCategoriesModal();
+  bindLibraryBody(items, manual);
+  updateImportProgressUi();
+}
+function libraryBodyHtml(items, manual, catLabel) {
+  if (S.library.length === 0)
+    return `<div class="empty"><div class="big">📚</div><h3>Your library is empty</h3><p>Use Browse to find a series and add it.</p></div>`;
+  if (items.length === 0)
+    return `<div class="empty"><div class="big">🔍</div><h3>Nothing here</h3><p>No series on this shelf${S.libQuery ? ` matching “${esc(S.libQuery)}”` : ""} (yet).</p></div>`;
+  return `<div class="grid">${items.map((m) => cardHtml(m, { draggable: manual })).join("")}</div>`;
+}
+function renderLibraryBodyOnly() {
+  const host = $("#lib-body"); if (!host) return;
+  const q = S.libQuery.trim().toLowerCase();
+  const items = S.library.filter((m) =>
+    (S.libCat === -1 || m.categoryId === S.libCat) && libMatches(m, q) && (!S.onlyUnread || m.unread > 0)).sort(compareLib);
+  host.innerHTML = libraryBodyHtml(items, S.sort === "drag_and_drop");
+  bindLibraryBody(items, S.sort === "drag_and_drop");
+}
+function bindLibraryBody(items, manual) {
+  const host = $("#lib-body"); if (!host) return;
+  bindCards(host, items, (m) => openManga(m.id), { draggable: manual });
+}
+function updateImportProgressUi() {
+  const el = $("#lib-progress"); if (!el) return;
+  if (S.importing && S.importProgress) {
+    const { done, total, label } = S.importProgress;
+    el.innerHTML = `<span class="spinner"></span> Importing… ${done}/${total} ${esc(label || "")}`;
+  } else el.innerHTML = "";
+}
+
+
+function serverBannerHtml() {
+  const s = S.server;
+  if (!s || !s.manageServer || s.state === "running") return "";
+  if (s.state === "notInstalled")
+    return `<div class="banner"><div style="font-size:22px">🧩</div><div class="grow"><strong>Set up extensions.</strong><div class="subtitle">Tachiyomi extensions run through Suwayomi-Server. The app can download it once (~330 MB) and run it silently in the background.</div></div><button class="btn primary" id="banner-setup">Download & set up</button></div>`;
+  if (s.state === "installing")
+    return `<div class="banner"><span class="spinner"></span><div class="grow">${esc(s.message || "Setting up…")}<div class="progress" style="margin-top:8px"><div style="width:${Math.round((s.frac || 0) * 100)}%"></div></div></div></div>`;
+  if (s.state === "starting")
+    return `<div class="banner"><span class="spinner"></span><div class="grow">Starting the extension server… first start can take a minute.</div></div>`;
+  if (s.state === "stopped")
+    return `<div class="banner warn"><div class="grow">The extension server is stopped.</div><button class="btn" id="banner-start">Start</button></div>`;
+  if (s.state === "failed")
+    return `<div class="banner err"><div class="grow">${esc(s.message)}</div><button class="btn" id="banner-retry">Try again</button></div>`;
+  return "";
+}
+function bindServerBanner() {
+  $("#banner-setup")?.addEventListener("click", async () => { await invoke("server_install"); toast("Setting up Suwayomi-Server…"); });
+  $("#banner-start")?.addEventListener("click", async () => { await invoke("server_start"); });
+  $("#banner-retry")?.addEventListener("click", async () => {
+    if (S.server?.installed) await invoke("server_start"); else await invoke("server_install");
+  });
+}
+
+async function openCategoriesModal() {
+  await refreshLibraryData();
+  const counts = new Map();
+  for (const m of S.library) counts.set(m.categoryId, (counts.get(m.categoryId) || 0) + 1);
+  const rows = S.categories.map((c, i) => `
+    <div class="row" data-cat-row="${c.id}">
+      <button class="icon-btn" data-move="-1" ${i === 0 ? "disabled" : ""} title="Move up">↑</button>
+      <button class="icon-btn" data-move="1" ${i === S.categories.length - 1 ? "disabled" : ""} title="Move down">↓</button>
+      <div class="row-main"><span class="row-title" style="cursor:default">${esc(c.name)}</span> <span class="faint">(${counts.get(c.id) || 0})</span></div>
+      <button class="btn small" data-rename="${c.id}">Rename</button>
+      <button class="btn small danger" data-del="${c.id}">Delete</button>
+    </div>`).join("");
+  const back = openModal("Shelves (categories)", `
+    <p style="margin-bottom:12px">Series keep exactly one shelf. “Uncategorised” is built in. Deleting a shelf moves its series back to Uncategorised.</p>
+    <div class="list">${rows || `<p class="faint" style="padding:10px">No custom shelves yet.</p>`}</div>
+    <div class="field" style="margin-top:16px"><label>New shelf</label>
+      <input type="text" id="cat-new" placeholder="e.g. Reading" style="flex:1">
+      <button class="btn primary small" id="cat-create">Create</button></div>`);
+  const body = back.querySelector(".modal-body");
+  body.addEventListener("click", async (e) => {
+    const mv = e.target.closest("[data-move]");
+    const rn = e.target.closest("[data-rename]");
+    const del = e.target.closest("[data-del]");
+    if (mv) {
+      const row = mv.closest("[data-cat-row]");
+      await invoke("move_category", { id: +row.dataset.catRow, delta: +mv.dataset.move });
+      openCategoriesModal(); renderLibrary();
+    } else if (rn && rn.textContent !== "Save") {
+      const row = rn.closest("[data-cat-row]");
+      const id = +row.dataset.catRow;
+      const nameEl = row.querySelector(".row-title");
+      const old = nameEl.textContent;
+      nameEl.outerHTML = `<input type="text" id="cat-rename-input-${id}" value="${esc(old)}" style="width:200px">`;
+      rn.textContent = "Save";
+    } else if (rn && rn.textContent === "Save") {
+      const row = rn.closest("[data-cat-row]");
+      const id = +row.dataset.catRow;
+      const v = $(`#cat-rename-input-${id}`).value;
+      try { await invoke("rename_category", { id, name: v }); toast("Shelf renamed"); }
+      catch (err) { toast(String(err), { err: true }); }
+      openCategoriesModal(); renderLibrary();
+    } else if (del) {
+      const row = del.closest("[data-cat-row]");
+      const id = +row.dataset.catRow;
+      if (del.dataset.confirm !== "1") {
+        del.dataset.confirm = "1"; del.textContent = "Delete? Series move to Uncategorised";
+        setTimeout(() => { del.textContent = "Delete"; delete del.dataset.confirm; }, 3500);
+        return;
+      }
+      await invoke("delete_category", { id });
+      toast("Shelf deleted — series moved to Uncategorised");
+      openCategoriesModal(); renderLibrary();
+    }
+  });
+  $("#cat-create", body).onclick = async () => {
+    const v = $("#cat-new", body).value.trim();
+    if (!v) return;
+    try { await invoke("create_category", { name: v }); toast("Shelf created"); }
+    catch (err) { toast(String(err), { err: true }); return; }
+    openCategoriesModal(); renderLibrary();
+  };
+}
+
+
+async function renderRecents() {
+  const root = $("#view-recents");
+  root.innerHTML = `<div class="view-head"><h1>Recents</h1><div class="spacer"></div><span class="spin-row"><span class="spinner"></span> Loading…</span></div>`;
+  S.recents = (await invoke("get_recents")) || [];
+  const sections = [["new", "✨ New chapters"], ["continue", "▶ Continue reading"], ["added", "🆕 Recently added"]];
+  root.innerHTML = `<div class="view-head"><h1>Recents</h1></div>
+    ${S.recents.length === 0
+      ? `<div class="empty"><div class="big">🕐</div><h3>Nothing recent yet</h3><p>Update your library or start reading something.</p></div>`
+      : sections.map(([kind, label]) => {
+          const items = S.recents.filter((r) => r.kind === kind);
+          if (!items.length) return "";
+          return `<div class="section-title">${label}</div><div class="grid">${items.map((r) => cardHtml(r, { sub: `${r.label} · ${fmtDate(r.when)}` })).join("")}</div>`;
+        }).join("")}`;
+  bindCards(root, S.recents, (r) => openManga(r.mangaId ?? r.id));
+}
+
+async function renderHistory() {
+  const root = $("#view-history");
+  root.innerHTML = `<div class="view-head"><h1>History</h1><div class="spacer"></div><span class="spin-row"><span class="spinner"></span> Loading…</span></div>`;
+  S.history = (await invoke("get_history")) || [];
+  root.innerHTML = `<div class="view-head"><h1>History</h1><span class="subtitle">recently read</span></div>
+    ${S.history.length === 0
+      ? `<div class="empty"><div class="big">🕘</div><h3>Nothing read yet</h3><p>Open a series from your library and start reading.</p></div>`
+      : `<div class="list">${S.history.map((h) => `
+        <div class="row" data-hid="${h.mangaId}">
+          ${h.cover ? `<img class="thumb" loading="lazy" src="${esc(imgUrl(h.cover))}" alt="">` : `<div class="thumb" style="display:flex;align-items:center;justify-content:center">📖</div>`}
+          <div class="row-main"><div class="row-title" data-open="${h.mangaId}">${esc(h.title)}</div>
+          <div class="row-sub">${esc(h.chapter)} — ${fmtDate(h.readAt)}</div></div>
+        </div>`).join("")}</div>`}`;
+  root.querySelectorAll("[data-open]").forEach((el) => el.addEventListener("click", () => openManga(+el.dataset.open)));
+}
+
+async function renderStats() {
+  const root = $("#view-stats");
+  root.innerHTML = `<div class="view-head"><h1>Stats</h1><div class="spacer"></div><span class="spin-row"><span class="spinner"></span> Loading…</span></div>`;
+  const s = (await invoke("get_stats")) || {};
+  S.stats = s;
+  const pct = s.chaptersTotal > 0 ? Math.round((s.chaptersRead / s.chaptersTotal) * 100) : 0;
+  const card = (num, lbl) => `<div class="stat-card"><div class="num">${num}</div><div class="lbl">${lbl}</div></div>`;
+  const C = 2 * Math.PI * 52;
+  root.innerHTML = `<div class="view-head"><h1>Stats</h1><span class="subtitle">your library at a glance</span></div>
+    <div class="stat-grid">
+      ${card(s.series ?? 0, "Series in library")}
+      ${card(s.chaptersRead ?? 0, "Chapters read")}
+      ${card(s.chaptersTotal ?? 0, "Chapters total")}
+      ${card(s.unread ?? 0, "Unread chapters")}
+      ${card(s.bookmarks ?? 0, "Bookmarked chapters")}
+      ${card(s.downloadedChapters ?? 0, "Downloaded on disk")}
+      ${card(s.categories ?? 0, "Categories")}
+      ${card(s.trackersLinked ?? 0, "Tracker links")}
+    </div>
+    <div class="ring-wrap">
+      <svg width="130" height="130" viewBox="0 0 130 130">
+        <defs><linearGradient id="rg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7c3aed"/><stop offset="1" stop-color="#06b6d4"/></linearGradient></defs>
+        <circle cx="65" cy="65" r="52" fill="none" stroke="var(--panel-2)" stroke-width="11"/>
+        <circle cx="65" cy="65" r="52" fill="none" stroke="url(#rg)" stroke-width="11" stroke-linecap="round"
+          stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - pct / 100)}" transform="rotate(-90 65 65)"/>
+        <text x="65" y="72" text-anchor="middle" font-size="24" font-weight="800" fill="var(--text)">${pct}%</text>
+      </svg>
+      <div><strong style="font-size:16px">${pct}% of chapters read</strong>
+      <div class="muted" style="margin-top:4px">${s.chaptersRead ?? 0} of ${s.chaptersTotal ?? 0} chapters across ${s.series ?? 0} series.</div></div>
+    </div>`;
+}
+
+
+/* ---- browse ---- */
+async function loadSources(force = false) {
+  if (S.sourcesLoading && !force) return;
+  S.sourcesLoading = true;
+  try { S.sources = (await invoke("list_sources")) || []; }
+  catch { S.sources = []; }
+  S.sourcesLoading = false;
+}
+async function renderBrowse() {
+  const root = $("#view-browse");
+  if (!S.sources.length && !S.sourcesLoading) await loadSources();
+  if (S.curSource) return renderListing();
+  const langs = [...new Set(S.sources.map((s) => s.lang).filter((l) => l !== "all"))].sort();
+  const f = S.sourceFilter.trim().toLowerCase();
+  const list = S.sources.filter((s) =>
+    (S.srcLang === "*" || s.lang === S.srcLang || s.lang === "all" || s.lang === "local") &&
+    (!f || s.name.toLowerCase().includes(f)));
+  root.innerHTML = `
+    <div class="view-head"><h1>Browse</h1>
+      <div class="seg" id="browse-seg">
+        <button class="${S.browseTab === "sources" ? "active" : ""}" data-btab="sources">Sources</button>
+        <button class="${S.browseTab === "extensions" ? "active" : ""}" data-btab="extensions">Extensions</button>
+      </div>
+      <div class="spacer"></div>
+      <button class="btn small" id="browse-reload" title="Reload from server">⟳</button>
+      <button class="btn small" id="browse-global">🌐 Global search</button>
+    </div>
+    ${serverBannerHtml()}
+    <div id="browse-body">${S.browseTab === "sources" ? sourcesHtml(list, langs) : extensionsHtml()}</div>`;
+  bindServerBanner();
+  $("#browse-seg", root).addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-btab]"); if (!b) return;
+    S.browseTab = b.dataset.btab;
+    if (S.browseTab === "extensions" && !S.exts.length && !S.extsLoading) await loadExts();
+    renderBrowse();
+  });
+  $("#browse-reload", root).onclick = async () => { await loadSources(true); if (S.browseTab === "extensions") await loadExts(); renderBrowse(); };
+  $("#browse-global", root).onclick = () => openGlobalSearch("");
+  if (S.browseTab === "sources") bindSources(root);
+  else bindExtensions(root);
+}
+function sourcesHtml(list, langs) {
+  return `<div class="toolbar">
+      <input type="search" id="src-filter" placeholder="Filter sources…" value="${esc(S.sourceFilter)}" style="width:230px">
+      <select id="src-lang">
+        <option value="*" ${S.srcLang === "*" ? "selected" : ""}>All languages</option>
+        ${langs.map((l) => `<option value="${esc(l)}" ${S.srcLang === l ? "selected" : ""}>${esc(l.toUpperCase())}</option>`).join("")}
+      </select>
+      ${S.sourcesLoading ? `<span class="spinner"></span>` : ""}
+    </div>
+    ${S.sources.length <= 1 && !S.sourcesLoading && S.server?.state === "running"
+      ? `<div class="banner warn"><div class="grow">No extensions installed yet — open the <strong>Extensions</strong> tab and install some.</div></div>` : ""}
+    <div class="list">${list.map((s) => `
+      <div class="row">
+        <span class="tag lang">${esc(s.lang.toUpperCase())}</span>
+        <div class="row-main"><span class="row-title" data-src="${esc(s.id)}">${esc(s.name)}</span>
+        ${s.nsfw ? ` <span class="tag nsfw">18+</span>` : ""}</div>
+        <button class="btn small" data-open-src="${esc(s.id)}">Popular</button>
+      </div>`).join("") || `<p class="faint" style="padding:14px">No sources match.</p>`}</div>`;
+}
+function bindSources(root) {
+  $("#src-filter", root).oninput = debounce((e) => { S.sourceFilter = e.target.value; renderBrowse(); }, 180);
+  $("#src-lang", root).onchange = async (e) => {
+    S.srcLang = e.target.value;
+    await invoke("set_setting", { key: "src_lang", value: S.srcLang });
+    renderBrowse();
+  };
+  root.querySelectorAll("[data-src],[data-open-src]").forEach((el) =>
+    el.addEventListener("click", () => openSource(el.dataset.src || el.dataset.openSrc)));
+}
+function openSource(id) {
+  S.curSource = S.sources.find((s) => s.id === id) || null;
+  S.browseMode = "popular"; S.browseQuery = ""; S.browsePage = 1;
+  S.browseResults = []; S.browseHasNext = false; S.browseErr = null;
+  renderBrowse();
+  fetchListing(true);
+}
+
+
+async function fetchListing(reset) {
+  if (!S.curSource) return;
+  if (reset) { S.browsePage = 1; S.browseResults = []; S.browseHasNext = false; }
+  else S.browsePage += 1;
+  S.browseLoading = true; S.browseErr = null;
+  renderListingBody();
+  try {
+    const r = await invoke("browse_listing", {
+      sourceId: S.curSource.id, mode: S.browseMode, query: S.browseQuery, page: S.browsePage,
+    });
+    S.browseResults = S.browseResults.concat(r?.entries || []);
+    S.browseHasNext = !!r?.hasNext;
+  } catch (e) {
+    S.browseErr = String(e);
+    if (!reset) S.browsePage -= 1;
+  }
+  S.browseLoading = false;
+  renderListingBody();
+}
+function renderListing() {
+  const root = $("#view-browse");
+  const info = S.curSource;
+  root.innerHTML = `
+    <div class="view-head">
+      <button class="btn small ghost" id="listing-back">← Sources</button>
+      <h1>${esc(info.name)}</h1>
+      <span class="tag lang">${esc(info.lang.toUpperCase())}</span>
+      ${info.nsfw ? `<span class="tag nsfw">18+</span>` : ""}
+      <div class="seg" id="listing-seg">
+        <button class="${S.browseMode === "popular" ? "active" : ""}" data-mode="popular">Popular</button>
+        ${info.latest ? `<button class="${S.browseMode === "latest" ? "active" : ""}" data-mode="latest">Latest</button>` : ""}
+      </div>
+      <input type="search" id="listing-q" placeholder="Search…" value="${esc(S.browseQuery)}" style="width:220px">
+      <button class="btn small" id="listing-go">🔍</button>
+      ${S.browseLoading ? `<span class="spinner"></span>` : ""}
+    </div>
+    <div id="listing-body"></div>`;
+  $("#listing-back", root).onclick = () => {
+    S.curSource = null; S.browseResults = []; S.browsePage = 1;
+    renderBrowse();
+  };
+  $("#listing-seg", root).addEventListener("click", (e) => {
+    const b = e.target.closest("[data-mode]"); if (!b) return;
+    S.browseMode = b.dataset.mode; renderListing(); fetchListing(true);
+  });
+  const go = () => {
+    const v = $("#listing-q", root).value.trim();
+    if (!v) return;
+    S.browseMode = "search"; S.browseQuery = v;
+    renderListing(); fetchListing(true);
+  };
+  $("#listing-go", root).onclick = go;
+  $("#listing-q", root).addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
+  renderListingBody();
+}
+function renderListingBody() {
+  const host = $("#listing-body"); if (!host) return;
+  if (S.browseErr && !S.browseResults.length)
+    host.innerHTML = `<div class="banner err"><div class="grow">Error: ${esc(S.browseErr)}</div><button class="btn small" id="listing-retry">Retry</button></div>`;
+  else if (!S.browseResults.length && S.browseLoading)
+    host.innerHTML = `<div class="empty"><span class="spinner"></span><p style="margin-top:14px">Loading…</p></div>`;
+  else if (!S.browseResults.length)
+    host.innerHTML = `<div class="empty"><div class="big">🧭</div><h3>No results</h3><p>Try a different search or mode.</p></div>`;
+  else
+    host.innerHTML = `<div class="grid">${S.browseResults.map((e) => `
+      <div class="card" data-key="${esc(e.key)}" data-title="${esc(e.title)}" title="${esc(e.title)}">
+        <div class="cover-wrap">${coverImg(e.cover, e.title)}
+          ${e.inLibrary ? `<span class="badge lib">✓ In library</span>` : ""}
+        </div><div class="card-title">${esc(e.title)}</div>
+        ${e.status ? `<div class="card-sub">${esc(e.status)}</div>` : ""}
+      </div>`).join("")}</div>
+      ${S.browseHasNext ? `<div style="text-align:center;margin-top:22px"><button class="btn" id="listing-more" ${S.browseLoading ? "disabled" : ""}>${S.browseLoading ? "Loading…" : "Load more"}</button></div>` : ""}`;
+  host.querySelectorAll(".card").forEach((el) => {
+    el.addEventListener("click", () => {
+      const entry = S.browseResults.find((x) => x.key === el.dataset.key && x.title === el.dataset.title);
+      if (entry) openEntry(entry);
+    });
+  });
+  $("#listing-more", host)?.addEventListener("click", () => fetchListing(false));
+  $("#listing-retry", host)?.addEventListener("click", () => fetchListing(true));
+}
+async function openEntry(entry) {
+  try {
+    const id = await invoke("open_entry", {
+      sourceId: S.curSource.id,
+      entry: {
+        key: entry.key, title: entry.title, cover: entry.cover || null,
+        description: entry.description || "", author: entry.author || "",
+        artist: entry.artist || "", genres: entry.genres || [], status: entry.status || "",
+      },
+    });
+    openManga(id);
+  } catch (e) { toast(String(e), { err: true }); }
+}
+
+
+async function loadExts() {
+  if (S.extsLoading) return;
+  S.extsLoading = true;
+  try { S.exts = (await invoke("list_extensions")) || []; }
+  catch (e) { toast(`Extension list failed: ${e}`, { err: true }); S.exts = []; }
+  S.extsLoading = false;
+}
+async function loadStores() {
+  try { S.stores = (await invoke("list_stores")) || []; } catch { S.stores = []; }
+  return S.stores;
+}
+function extensionsHtml() {
+  const f = S.extFilter.trim().toLowerCase();
+  const list = S.exts.filter((e) => !f || e.name.toLowerCase().includes(f) || e.lang.toLowerCase() === f);
+  return `<div class="toolbar">
+      <input type="search" id="ext-filter" placeholder="Filter extensions (name or language)…" value="${esc(S.extFilter)}" style="width:320px">
+      ${S.extsLoading ? `<span class="spinner"></span>` : ""}
+      <div class="spacer" style="flex:1"></div>
+      <button class="btn small" id="ext-refresh">Refresh extension list</button>
+    </div>
+    <div class="list" id="ext-list">${list.map((e) => `
+      <div class="row">
+        <span class="tag lang">${esc(e.lang.toUpperCase())}</span>
+        <div class="row-main"><strong>${esc(e.name)}</strong> <span class="faint">${esc(e.version)}</span>
+          ${e.nsfw ? ` <span class="tag nsfw">18+</span>` : ""}${e.obsolete ? ` <span class="tag warn">obsolete</span>` : ""}
+          ${e.hasUpdate ? ` <span class="tag warn">update available</span>` : ""}</div>
+        ${S.extBusy.has(e.pkg) ? `<span class="spinner"></span>`
+          : e.installed
+            ? `${e.hasUpdate ? `<button class="btn small" data-ext="update" data-pkg="${esc(e.pkg)}">Update</button>` : ""}
+              <button class="btn small danger" data-ext="uninstall" data-pkg="${esc(e.pkg)}">Uninstall</button>`
+            : `<button class="btn small primary" data-ext="install" data-pkg="${esc(e.pkg)}">Install</button>`}
+      </div>`).join("") || (S.extsLoading ? "" : `<p class="faint" style="padding:14px">No extensions listed yet — press ⟳ above.</p>`)}</div>
+    <div class="section-title" style="margin-top:22px">Extension repositories</div>
+    <div id="ext-repos">${reposHtml()}</div>`;
+}
+function reposHtml() {
+  const rows = S.stores.map((st) => `
+    <div class="row"><div class="row-main"><strong>${esc(st.name)}</strong><div class="row-sub code">${esc(st.url)}</div></div>
+    <button class="btn small danger" data-store-del="${esc(st.url)}">Remove</button></div>`).join("");
+  return `<div class="list">${rows || `<p class="faint" style="padding:10px">No repositories yet — add one below.</p>`}</div>
+    <div class="field" style="margin-top:12px"><label style="min-width:auto">Index URL</label>
+      <input type="text" id="store-url" placeholder="https://…/index.min.json" style="flex:1;max-width:460px">
+      <button class="btn small primary" id="store-add">Add</button></div>
+    <p class="faint small" style="margin-top:6px">Repositories are where extensions come from. Removing one also removes its extensions from the list.</p>`;
+}
+function bindExtensions(root) {
+  $("#ext-filter", root).oninput = debounce((e) => { S.extFilter = e.target.value; renderBrowse(); }, 180);
+  $("#ext-refresh", root)?.addEventListener("click", async () => { await loadExts(); await loadStores(); renderBrowse(); });
+  root.addEventListener("click", async (e) => {
+    const extBtn = e.target.closest("[data-ext]");
+    if (extBtn) {
+      const action = extBtn.dataset.ext, pkg = extBtn.dataset.pkg;
+      S.extBusy.add(pkg); renderBrowse();
+      try { await invoke("extension_action", { pkg, action }); toast(`Extension ${action}ed`); }
+      catch (err) { toast(`Extension action failed: ${err}`, { err: true }); }
+      S.extBusy.delete(pkg);
+      await loadExts(); await loadSources(true); renderBrowse();
+      return;
+    }
+    const del = e.target.closest("[data-store-del]");
+    if (del) {
+      try { await invoke("remove_store", { url: del.dataset.storeDel }); toast("Repository removed"); }
+      catch (err) { toast(String(err), { err: true }); }
+      await loadStores(); await loadExts(); await loadSources(true); renderBrowse();
+      return;
+    }
+    if (e.target.id === "store-add") {
+      const url = $("#store-url", root).value.trim();
+      if (!url) return;
+      try { await invoke("add_store", { url }); toast("Repository added"); }
+      catch (err) { toast(String(err), { err: true }); }
+      await loadStores(); await loadExts(); await loadSources(true); renderBrowse();
+    }
+  });
+  loadStores().then(() => {
+    const host = $("#ext-repos", root);
+    if (host) host.innerHTML = reposHtml();
+  });
+}
+
+
+/* ---- global search ---- */
+function openGlobalSearch(prefill = "") {
+  const back = openModal("🌐 Global search", `
+    <p>Search the same term in every installed source at once (plus MangaDex). Results are grouped by source.</p>
+    <div class="field" style="margin-top:14px"><label style="min-width:auto">Term</label>
+      <input type="text" id="global-q" placeholder="Title, author or tag…" value="${esc(prefill)}" style="flex:1">
+      <button class="btn primary small" id="global-go">Search all sources</button>
+      <span id="global-spin"></span></div>
+    <div id="global-results" style="margin-top:10px"><p class="faint">No results yet.</p></div>`);
+  const run = async () => {
+    const q = $("#global-q", back).value.trim();
+    if (!q) return;
+    $("#global-spin", back).innerHTML = `<span class="spinner"></span>`;
+    $("#global-results", back).innerHTML = `<p class="faint">Searching every source…</p>`;
+    try {
+      const hits = (await invoke("global_search", { query: q })) || [];
+      renderGlobalHits(back, hits);
+    } catch (e) {
+      $("#global-results", back).innerHTML = `<p style="color:var(--bad)">${esc(e)}</p>`;
+    }
+    $("#global-spin", back).innerHTML = "";
+  };
+  $("#global-go", back).onclick = run;
+  $("#global-q", back).addEventListener("keydown", (e) => { if (e.key === "Enter") run(); });
+  if (prefill) run();
+}
+function renderGlobalHits(back, hits) {
+  const host = $("#global-results", back);
+  if (!hits.length) { host.innerHTML = `<p class="faint">No results.</p>`; return; }
+  let last = "";
+  host.innerHTML = `<div class="list">${hits.map((h, i) => `
+    ${h.sourceName !== last ? ((last = h.sourceName), `<div class="section-title" style="margin-top:14px">${esc(h.sourceName)}</div>`) : ""}
+    <div class="row">
+      ${h.entry.cover ? `<img class="thumb" loading="lazy" src="${esc(imgUrl(h.entry.cover))}" alt="">` : `<div class="thumb" style="display:flex;align-items:center;justify-content:center">📖</div>`}
+      <div class="row-main"><strong>${esc(h.entry.title)}</strong>
+        <div class="row-sub">${esc((h.entry.genres || []).join(", "))}</div></div>
+      <button class="btn small" data-ghit="${i}">Open</button>
+    </div>`).join("")}</div>`;
+  host.querySelectorAll("[data-ghit]").forEach((b) => b.addEventListener("click", async () => {
+    const h = hits[+b.dataset.ghit];
+    closeModal();
+    try {
+      const id = await invoke("open_entry", {
+        sourceId: h.sourceId,
+        entry: {
+          key: h.entry.key, title: h.entry.title, cover: h.entry.cover || null,
+          description: h.entry.description || "", author: h.entry.author || "",
+          artist: h.entry.artist || "", genres: h.entry.genres || [], status: h.entry.status || "",
+        },
+      });
+      S.curSource = { id: h.sourceId, name: h.sourceName, lang: "en", latest: true, nsfw: false };
+      S.tab = "browse";
+      openManga(id);
+    } catch (e) { toast(String(e), { err: true }); }
+  }));
+}
+
+/* ---- downloads view ---- */
+function renderDownloads() {
+  const root = $("#view-downloads");
+  const d = S.downloads;
+  root.innerHTML = `
+    <div class="view-head"><h1>Downloads</h1>
+      <button class="btn" id="dl-pause">${d.paused ? "▶ Resume" : "⏸ Pause"}</button>
+      <button class="btn danger" id="dl-cancel-all">Cancel all</button>
+      <div class="spacer"></div>
+      <span class="subtitle">Saving to <span class="code">${esc(d.dlDir || "")}</span></span>
+    </div>
+    ${d.jobs.length === 0
+      ? `<div class="empty"><div class="big">⬇</div><h3>No active downloads</h3><p>Queue chapters from a series page.</p></div>`
+      : `<div class="list">${d.jobs.map((j) => `
+        <div class="row">
+          <div class="row-main">
+            <strong>${esc(j.mangaTitle)}</strong>
+            <div class="row-sub">${esc(j.chapterName)}</div>
+            ${j.state === "failed"
+              ? `<div class="row-sub" style="color:var(--bad)">Failed: ${esc(j.error || "")}</div>`
+              : j.state === "running"
+                ? `<div class="progress" style="margin-top:7px;max-width:320px"><div style="width:${Math.round((j.frac || 0) * 100)}%"></div></div>
+                   <div class="row-sub">${j.done}/${j.total} pages</div>`
+                : `<div class="row-sub">${d.paused ? "Paused" : "Waiting…"}</div>`}
+          </div>
+          ${j.state === "failed" ? `<button class="btn small" data-dl-retry="${j.id}">Retry</button>` : ""}
+          <button class="btn small danger" data-dl-cancel="${j.id}">Cancel</button>
+        </div>`).join("")}</div>`}`;
+  $("#dl-pause", root).onclick = async () => {
+    await invoke("set_downloads_paused", { paused: !S.downloads.paused });
+    refreshDownloads();
+  };
+  $("#dl-cancel-all", root).onclick = async () => { await invoke("cancel_all_downloads"); refreshDownloads(); };
+  root.querySelectorAll("[data-dl-cancel]").forEach((b) => b.onclick = async () => { await invoke("cancel_download", { id: +b.dataset.dlCancel }); refreshDownloads(); });
+  root.querySelectorAll("[data-dl-retry]").forEach((b) => b.onclick = async () => { await invoke("retry_download", { id: +b.dataset.dlRetry }); refreshDownloads(); });
+}
+async function refreshDownloads() {
+  try {
+    const r = await invoke("get_downloads");
+    S.downloads = { jobs: r?.jobs || [], paused: !!r?.paused, dlDir: r?.dlDir || "" };
+  } catch {}
+  if (S.tab === "downloads" && !S.manga && !S.reader) renderDownloads();
+  renderNav();
+}
+
+
+/* ---- manga page ---- */
+async function openManga(id) {
+  S.manga = { id };
+  S.reader = null;
+  S.bookmarkedOnly = false;
+  S.mangaLoading = true;
+  showView("manga");
+  const root = $("#view-manga");
+  root.innerHTML = `<div class="empty"><span class="spinner"></span><p style="margin-top:14px">Loading…</p></div>`;
+  try {
+    const page = await invoke("get_manga", { id });
+    S.manga = page.manga; S.chapters = page.chapters; S.defaults = page.defaults;
+  } catch (e) {
+    toast(String(e), { err: true });
+    root.innerHTML = `<div class="empty"><div class="big">⚠</div><h3>Couldn't load this series</h3><p>${esc(e)}</p><button class="btn" id="m-err-back">← Back</button></div>`;
+    $("#m-err-back", root).onclick = () => gotoTab(S.tab);
+    S.mangaLoading = false;
+    return;
+  }
+  S.mangaLoading = false;
+  renderManga();
+  // background refresh (details + chapters), like the egui app
+  Promise.allSettled([
+    invoke("refresh_manga", { id, withCover: false }).catch(() => {}),
+    invoke("fetch_chapters", { mangaId: id }).catch(() => []),
+  ]).then(async ([det, chs]) => {
+    if (!S.manga || S.manga.id !== id) return;
+    try {
+      const page = await invoke("get_manga", { id });
+      S.manga = page.manga;
+      if (chs.status === "fulfilled" && Array.isArray(chs.value)) S.chapters = chs.value;
+      else S.chapters = page.chapters;
+      renderManga();
+    } catch {}
+  });
+}
+function readerSummary(m, defaults) {
+  if (m.reader) {
+    const r = m.reader;
+    return `${r.mode === "webtoon" ? "Webtoon" : "Paged"}${r.rtl && r.mode !== "webtoon" ? " · right-to-left" : ""}${r.dual && r.mode !== "webtoon" ? " · two pages" : ""} (custom)`;
+  }
+  const d = defaults || { mode: "paged", rtl: false, dual: true };
+  return `${d.mode === "webtoon" ? "Webtoon" : "Paged"} (defaults)`;
+}
+async function undoRemoveSeries() {
+  if (!S.undoRemove) return;
+  const { id, deleted } = S.undoRemove;
+  S.undoRemove = null;
+  await invoke("set_favorite", { id, favorite: true });
+  toast(deleted ? "Back in your library (deleted downloads stay deleted)" : "Restored to your library");
+  if (S.manga?.id === id) { const p = await invoke("get_manga", { id }); S.manga = p.manga; renderManga(); }
+}
+async function refreshChapters(reloadManga = false) {
+  if (!S.manga) return;
+  if (reloadManga) {
+    const page = await invoke("get_manga", { id: S.manga.id });
+    S.manga = page.manga; S.chapters = page.chapters;
+  } else {
+    S.chapters = (await invoke("get_chapters", { mangaId: S.manga.id })) || S.chapters;
+  }
+  renderManga();
+}
+
+
+function renderManga() {
+  const root = $("#view-manga");
+  const m = S.manga;
+  if (!m || !m.title) return;
+  const people = [];
+  if (m.author && m.author.trim()) people.push(m.author.trim());
+  if (m.artist && m.artist.trim() && m.artist.trim() !== (m.author || "").trim()) people.push(m.artist.trim());
+  const unreadIdx = S.chapters.map((c, i) => (!c.read ? i : -1)).filter((i) => i >= 0).pop();
+  const anyRead = S.chapters.some((c) => c.read);
+  const bookmarkedCount = S.chapters.filter((c) => c.bookmark).length;
+  const catName = (id) => (id === 0 ? "Uncategorised" : (S.categories.find((c) => c.id === id)?.name ?? "Uncategorised"));
+  root.innerHTML = `
+    <div class="view-head">
+      <button class="btn small ghost" id="m-back">← Back</button>
+      ${S.mangaLoading ? `<span class="spinner"></span>` : ""}
+      <div class="spacer"></div>
+      <button class="btn small" id="m-refresh" title="Re-fetch details, cover and chapters">⟳ Refresh</button>
+    </div>
+    <div class="manga-hero">
+      ${m.cover ? `<img class="manga-cover" src="${esc(imgUrl(m.cover))}" alt="${esc(m.title)}">` : `<div class="manga-cover" style="display:flex;align-items:center;justify-content:center;font-size:44px">📖</div>`}
+      <div class="manga-info">
+        <h1>${esc(m.title)}</h1>
+        ${people.length ? `<div class="meta-line">Author: ${people.map((p) => `<button class="linkish" data-meta="${esc(p)}" title="Search for this author…">${esc(p)}</button>`).join(", ")}</div>` : ""}
+        ${m.status ? `<div class="meta-line">Status: <strong>${esc(m.status)}</strong></div>` : ""}
+        ${m.sourceName ? `<div class="meta-line">Source: <strong>${esc(m.sourceName)}</strong></div>` : ""}
+        ${(m.genres || []).length ? `<div class="genre-chips">${m.genres.map((g) => `<button data-meta="${esc(g)}" title="Search for this tag…">${esc(g)}</button>`).join("")}</div>` : ""}
+        <div class="action-row">
+          ${m.hidden
+            ? `<button class="btn" id="m-fav" disabled>🙈 Hidden</button><button class="btn" id="m-unhide">🙈 Unhide</button>`
+            : m.favorite
+              ? `<button class="btn primary" id="m-fav">★ In library</button><button class="btn danger" id="m-remove-toggle">Remove…</button>`
+              : `<button class="btn primary" id="m-fav">☆ Add to library</button>`}
+          ${unreadIdx !== undefined && unreadIdx >= 0 ? `<button class="btn" id="m-resume">▶ ${anyRead ? "Resume" : "Start reading"}</button>` : ""}
+          <button class="btn" id="m-download-menu">⬇ Download ▾</button>
+          <button class="btn" id="m-markall">${S.chapters.length && S.chapters.every((c) => c.read) ? "Mark all unread" : "Mark all read"}</button>
+          ${!m.hidden ? `<button class="btn" id="m-hide" ${S.hiddenHasPin ? "" : "disabled"} title="${S.hiddenHasPin ? "Hide in the locked Hidden section (downloads untouched)" : "Set a PIN in the Hidden tab first"}">🙈 Hide</button>` : ""}
+        </div>
+        <div id="m-remove-box"></div>
+        ${m.description ? `<div class="desc">${esc(m.description).replace(/\n/g, "<br>")}</div>` : ""}
+        <div class="detail-grid">
+          <div class="detail-cell"><div class="k">Reader</div><div class="v">${esc(readerSummary(m, S.defaults))}</div>
+            ${m.reader ? `<button class="btn small ghost" id="m-reader-reset" style="margin-top:6px">Reset to defaults</button>` : `<div class="faint small" style="margin-top:4px">change inside the reader to remember per-series settings</div>`}</div>
+          <div class="detail-cell"><div class="k">Shelf</div><div class="v">${esc(catName(m.categoryId))}</div>
+            <select id="m-cat" style="margin-top:8px;max-width:100%">
+              <option value="0" ${m.categoryId === 0 ? "selected" : ""}>Uncategorised</option>
+              ${S.categories.map((c) => `<option value="${c.id}" ${m.categoryId === c.id ? "selected" : ""}>${esc(c.name)}</option>`).join("")}
+            </select> <button class="btn small ghost" id="m-cat-manage">Manage…</button></div>
+          <div class="detail-cell"><div class="k">Auto-download</div>
+            <label class="chk" style="margin-top:4px"><input type="checkbox" id="m-autodl" ${m.autoDownload ? "checked" : ""}> New chapters (Settings must also be on)</label></div>
+          <div class="detail-cell"><div class="k">Trackers</div><div class="v" id="m-trackers">…</div>
+            <button class="btn small ghost" id="m-trackers-open" style="margin-top:6px">Manage…</button></div>
+          <div class="detail-cell"><div class="k">Migration</div>
+            <button class="btn small" id="m-migrate">Migrate to another source…</button>
+            <div class="faint small" style="margin-top:5px">carries library, progress, bookmarks & trackers</div></div>
+        </div>
+      </div>
+    </div>
+    <div class="section-title">${S.chapters.length} chapters
+      <label class="chk" style="font-weight:500"><input type="checkbox" id="m-bm-only" ${S.bookmarkedOnly ? "checked" : ""}> 🔖 Bookmarked only (${bookmarkedCount})</label>
+    </div>
+    <div id="m-chapters"></div>`;
+  renderChapterList();
+  bindMangaActions(unreadIdx);
+}
+
+
+function bindMangaActions(unreadIdx) {
+  const root = $("#view-manga");
+  const m = S.manga;
+  $("#m-back", root).onclick = () => gotoTab(S.tab === "hidden" && S.manga?.hidden ? "hidden" : S.tab);
+  $("#m-refresh", root).onclick = async () => {
+    S.mangaLoading = true; renderManga();
+    try { await invoke("refresh_manga", { id: m.id, withCover: true }); }
+    catch (e) { toast(String(e), { err: true }); }
+    try { S.chapters = (await invoke("fetch_chapters", { mangaId: m.id })) || S.chapters; } catch {}
+    const page = await invoke("get_manga", { id: m.id }).catch(() => null);
+    if (page) { S.manga = page.manga; S.chapters = page.chapters; }
+    S.mangaLoading = false; renderManga();
+  };
+  $("#m-fav", root)?.addEventListener("click", async () => {
+    if (m.hidden) return;
+    await invoke("set_favorite", { id: m.id, favorite: !m.favorite });
+    const page = await invoke("get_manga", { id: m.id });
+    S.manga = page.manga; S.chapters = page.chapters; renderManga();
+    refreshLibraryData();
+  });
+  $("#m-remove-toggle", root)?.addEventListener("click", () => {
+    $("#m-remove-box", root).innerHTML = `
+      <div class="banner warn" style="margin-top:10px">
+        <div class="grow">Remove options:</div>
+        <button class="btn small" id="m-remove-keep">Remove from library (keep files)</button>
+        <button class="btn small danger" id="m-remove-del">Remove + delete downloads</button>
+      </div>`;
+    $("#m-remove-keep", root).onclick = async () => {
+      await invoke("remove_from_library", { id: m.id, deleteDownloads: false });
+      S.undoRemove = { id: m.id, deleted: false };
+      toast("Removed from library — use Undo to bring it back", { undo: undoRemoveSeries });
+      const page = await invoke("get_manga", { id: m.id }); S.manga = page.manga; renderManga();
+    };
+    $("#m-remove-del", root).onclick = async () => {
+      await invoke("remove_from_library", { id: m.id, deleteDownloads: true });
+      S.undoRemove = { id: m.id, deleted: true };
+      toast("Removed and downloads deleted — Undo restores the entry only", { undo: undoRemoveSeries });
+      const page = await invoke("get_manga", { id: m.id }); S.manga = page.manga; renderManga();
+    };
+  });
+  $("#m-unhide", root)?.addEventListener("click", async () => {
+    await invoke("set_hidden", { id: m.id, hidden: false });
+    toast("Series unhidden — back in your Library");
+    const page = await invoke("get_manga", { id: m.id }); S.manga = page.manga; S.chapters = page.chapters; renderManga();
+    refreshLibraryData();
+  });
+  $("#m-hide", root)?.addEventListener("click", async () => {
+    await invoke("set_hidden", { id: m.id, hidden: true });
+    toast("Series hidden — find it in the Hidden section (downloads unchanged)");
+    gotoTab(S.hiddenUnlocked ? "hidden" : "library");
+  });
+  if (unreadIdx !== undefined && unreadIdx >= 0)
+    $("#m-resume", root).onclick = () => openReader(unreadIdx);
+  $("#m-download-menu", root).onclick = (e) => {
+    openMenu(e.currentTarget, [
+      { label: "Next unread chapter", icon: "⬇", onClick: () => bulkDl("next1") },
+      { label: "Next 5 unread", icon: "⬇", onClick: () => bulkDl("next5") },
+      { label: "Next 10 unread", icon: "⬇", onClick: () => bulkDl("next10") },
+      { label: "All unread", icon: "⬇", onClick: () => bulkDl("unread") },
+      { sep: true },
+      { label: "All chapters", icon: "⬇", onClick: () => bulkDl("all") },
+    ]);
+    async function bulkDl(mode) {
+      try { const n = await invoke("bulk_download", { mangaId: m.id, mode }); if (n > 0) toast(`Queued ${n} chapter(s)`); }
+      catch (err) { toast(String(err), { err: true }); }
+      refreshChapters();
+    }
+  };
+  $("#m-markall", root).onclick = async () => {
+    const allRead = S.chapters.length > 0 && S.chapters.every((c) => c.read);
+    await invoke("mark_all_read", { id: m.id, read: !allRead });
+    refreshChapters(true);
+  };
+  $("#m-reader-reset", root)?.addEventListener("click", async () => {
+    await invoke("clear_manga_reader", { id: m.id });
+    toast("Reader settings reset to defaults for this series");
+    const page = await invoke("get_manga", { id: m.id }); S.manga = page.manga; renderManga();
+  });
+  $("#m-cat", root).onchange = async (e) => {
+    await invoke("set_manga_category", { id: m.id, categoryId: +e.target.value });
+    const page = await invoke("get_manga", { id: m.id }); S.manga = page.manga; renderManga();
+  };
+  $("#m-cat-manage", root).onclick = () => openCategoriesModal();
+  $("#m-autodl", root).onchange = async (e) => {
+    await invoke("set_manga_auto_download", { id: m.id, on: e.target.checked });
+    toast(e.target.checked ? "Auto-download on for this series" : "Auto-download off for this series");
+  };
+  $("#m-migrate", root).onclick = () => openMigrateModal();
+  $("#m-trackers-open", root).onclick = () => openTrackerModal();
+  $("#m-bm-only", root).onchange = (e) => { S.bookmarkedOnly = e.target.checked; renderChapterList(); };
+  root.querySelectorAll("[data-meta]").forEach((b) => b.addEventListener("click", () => openMetaSearch(b.dataset.meta, m.source)));
+  loadTrackerStatus(m.id);
+}
+
+
+function renderChapterList() {
+  const host = $("#m-chapters"); if (!host || !S.manga) return;
+  const shown = S.chapters.map((c, i) => [i, c]).filter(([, c]) => !S.bookmarkedOnly || c.bookmark);
+  if (!shown.length) {
+    host.innerHTML = `<p class="faint" style="padding:12px">${S.bookmarkedOnly ? "No bookmarked chapters yet — click 🔖 next to one." : S.chapters.length ? "No chapters match." : "No chapters."}</p>`;
+    return;
+  }
+  host.innerHTML = `<div class="list">${shown.map(([i, c]) => `
+    <div class="row chapter-row ${c.read ? "read" : ""}" data-idx="${i}">
+      <button class="icon-btn ${c.bookmark ? "on" : ""}" data-bm="${c.id}" title="${c.bookmark ? "Bookmarked — click to remove" : "Bookmark this chapter"}">${c.bookmark ? "🔖" : "🏷"}</button>
+      <div class="row-main">
+        <span class="row-title" data-read="${i}">${esc(c.name)}</span>
+        ${c.scanlator ? `<span class="faint"> · ${esc(c.scanlator)}</span>` : ""}
+        ${c.lastPage > 0 && !c.read ? `<span class="faint"> · page ${c.lastPage + 1}</span>` : ""}
+        ${c.bookmark ? `<span style="color:var(--warn)"> 🔖</span>` : ""}
+      </div>
+      ${c.downloaded
+        ? `<span class="tag ok">Downloaded</span>`
+        : c.progress
+          ? `<span class="faint small">${esc(c.progress)}</span>`
+          : c.queued === "failed"
+            ? `<span class="tag" style="color:var(--bad);border:1px solid var(--bad)">Failed</span>`
+            : c.queued
+              ? `<span class="faint small">Queued</span>`
+              : `<button class="btn small" data-dl="${c.id}">⬇</button>`}
+      <span class="faint small">${fmtDate(c.date)}</span>
+      <button class="icon-btn" data-more="${i}" title="More">⋯</button>
+    </div>`).join("")}</div>`;
+  host.querySelectorAll("[data-read]").forEach((el) => el.addEventListener("click", () => openReader(+el.dataset.read)));
+  host.querySelectorAll("[data-bm]").forEach((b) => b.addEventListener("click", async () => {
+    const ch = S.chapters.find((c) => c.id === +b.dataset.bm);
+    if (!ch) return;
+    await invoke("set_chapter_bookmark", { chapterId: ch.id, bookmark: !ch.bookmark });
+    ch.bookmark = !ch.bookmark; renderManga();
+  }));
+  host.querySelectorAll("[data-dl]").forEach((b) => b.addEventListener("click", async () => {
+    try { await invoke("queue_chapter_download", { mangaId: S.manga.id, chapterId: +b.dataset.dl }); toast("Queued"); }
+    catch (e) { toast(String(e), { err: true }); }
+    refreshChapters();
+  }));
+  host.querySelectorAll("[data-more]").forEach((b) => b.addEventListener("click", (e) => {
+    const i = +b.dataset.more; const c = S.chapters[i];
+    const items = [
+      { label: c.read ? "Mark as unread" : "Mark as read", icon: c.read ? "○" : "✓", onClick: async () => { await invoke("mark_chapter_read", { chapterId: c.id, read: !c.read }); refreshChapters(true); } },
+      { label: c.bookmark ? "Remove bookmark" : "Bookmark", icon: "🔖", onClick: async () => { await invoke("set_chapter_bookmark", { chapterId: c.id, bookmark: !c.bookmark }); refreshChapters(true); } },
+      { label: "Mark previous as read", icon: "✓", onClick: () => markPrevious(i, true) },
+      { label: "Mark previous as unread", icon: "○", onClick: () => markPrevious(i, false) },
+    ];
+    if (c.downloaded) {
+      items.push({ sep: true });
+      items.push({ label: "Delete download", icon: "🗑", danger: true, onClick: async () => { await invoke("delete_chapter_download", { mangaId: S.manga.id, chapterId: c.id }); toast("Download deleted"); refreshChapters(); } });
+    }
+    openMenu(b, items);
+    async function markPrevious(idx, read) {
+      const n = await invoke("mark_previous", { mangaId: S.manga.id, chapterIndex: idx, read });
+      toast(`Marked ${n} previous chapter(s) as ${read ? "read" : "unread"}`);
+      refreshChapters(true);
+    }
+  }));
+}
+
+
+/* ---- reader ---- */
+function spreadF(n, cur, dual, wide) {
+  if (!dual || cur + 1 >= n || wide(cur) || wide(cur + 1)) return [cur, null];
+  return [cur, cur + 1];
+}
+function clampCurF(n, cur, dual) {
+  if (n === 0) return 0;
+  if (dual && n >= 2) return Math.min(cur, n - 2);
+  return Math.min(cur, n - 1);
+}
+function openReader(chapterIdx) {
+  const m = S.manga;
+  if (!m) return;
+  const ch = S.chapters[chapterIdx];
+  if (!ch) return;
+  const custom = m.reader;
+  S.reader = {
+    mangaId: m.id,
+    chapters: S.chapters,
+    idx: chapterIdx,
+    pages: [],
+    loading: true,
+    error: null,
+    page: 0,
+    startPage: ch.read ? 0 : (ch.lastPage || 0),
+    mode: custom?.mode || S.defaults?.mode || "paged",
+    rtl: custom ? custom.rtl : (S.defaults?.rtl || false),
+    dual: custom ? custom.dual : (S.defaults?.dual !== false),
+    custom: !!custom,
+    lastVisible: 0,
+    wide: new Map(),
+    reqId: 0,
+  };
+  showView("reader");
+  loadReaderChapter(chapterIdx);
+}
+async function loadReaderChapter(idx, lastPage = false) {
+  const rd = S.reader; if (!rd) return;
+  const ch = rd.chapters[idx]; if (!ch) return;
+  rd.idx = idx; rd.loading = true; rd.error = null; rd.pages = []; rd.page = 0; rd.lastVisible = 0;
+  rd.startPage = lastPage ? Number.MAX_SAFE_INTEGER : (rd.idx === idx && !lastPage && ch.lastPage && !ch.read ? ch.lastPage : 0);
+  rd.wide = new Map();
+  const req = ++rd.reqId;
+  renderReader();
+  try {
+    const pages = (await invoke("get_reader_pages", { mangaId: rd.mangaId, chapterId: ch.id })) || [];
+    if (!S.reader || S.reader.reqId !== req) return;
+    if (!pages.length) { rd.error = "This chapter has no pages"; rd.loading = false; renderReader(); return; }
+    rd.pages = pages; rd.loading = false;
+    let start = Math.min(rd.startPage, pages.length - 1);
+    if (rd.dual && rd.mode === "paged") start = clampCurF(pages.length, start, true);
+    rd.page = start; rd.lastVisible = start;
+    renderReader();
+    saveReaderProgress();
+    if (rd.mode === "webtoon") {
+      requestAnimationFrame(() => {
+        const el = $(".webtoon-col img[data-idx='" + start + "']");
+        el?.scrollIntoView({ block: "start" });
+      });
+    }
+  } catch (e) {
+    if (!S.reader || S.reader.reqId !== req) return;
+    rd.error = String(e); rd.loading = false; renderReader();
+  }
+}
+function currentSpread() {
+  const rd = S.reader; if (!rd || !rd.pages.length) return [0, null];
+  const n = rd.pages.length;
+  const cur = Math.min(rd.page, n - 1);
+  const dual = rd.dual && rd.mode === "paged";
+  return spreadF(n, cur, dual, (i) => rd.wide.get(i) === true);
+}
+function readerSaveProgress() {
+  const rd = S.reader; if (!rd) return;
+  const ch = rd.chapters[rd.idx]; if (!ch) return;
+  const done = rd.pages.length > 0 && rd.lastVisible + 1 >= rd.pages.length;
+  invoke("set_chapter_progress", {
+    chapterId: ch.id, page: rd.page, isRead: done, mangaId: rd.mangaId,
+  }).catch(() => {});
+}
+function saveReaderProgress() { readerSaveProgress(); }
+function gotoChapter(newIdx, lastPage = false) {
+  const rd = S.reader; if (!rd) return;
+  if (newIdx < 0 || newIdx >= rd.chapters.length) return;
+  readerSaveProgress();
+  loadReaderChapter(newIdx, lastPage);
+}
+function closeReader() {
+  readerSaveProgress();
+  S.reader = null;
+  if (S.manga) {
+    const id = S.manga.id;
+    invoke("get_manga", { id }).then((p) => {
+      if (p && S.manga?.id === id) { S.manga = p.manga; S.chapters = p.chapters; }
+    }).catch(() => {});
+    showView("manga"); renderManga();
+  } else {
+    gotoTab(S.tab);
+  }
+}
+
+
+function renderReader() {
+  const root = $("#view-reader");
+  const rd = S.reader;
+  if (!rd) { root.innerHTML = ""; return; }
+  const m = S.manga || {};
+  const ch = rd.chapters[rd.idx] || {};
+  const [first, second] = currentSpread();
+  const shown = second ? `${first + 1}-${second + 1}/${rd.pages.length}` : rd.pages.length ? `${first + 1}/${rd.pages.length}` : "";
+  const pct = rd.pages.length ? Math.round(((second ?? first) + 1) / rd.pages.length * 100) : 0;
+  const canPrev = rd.idx + 1 < rd.chapters.length;
+  const canNext = rd.idx > 0;
+  root.innerHTML = `
+    <div class="reader-bar">
+      <button class="btn small" id="rd-back">← Back</button>
+      <button class="btn small" id="rd-prevch" ${canPrev ? "" : "disabled"} title="Previous chapter (older)">⏮</button>
+      <button class="btn small" id="rd-nextch" ${canNext ? "" : "disabled"} title="Next chapter (newer)">⏭</button>
+      <span class="reader-title">${esc(m.title || "")} — ${esc(ch.name || "")}</span>
+      <span class="reader-page-ind">${shown}</span>
+      <div style="flex:1"></div>
+      <div class="seg" id="rd-mode">
+        <button class="${rd.mode === "paged" ? "active" : ""}" data-rmode="paged">Paged</button>
+        <button class="${rd.mode === "webtoon" ? "active" : ""}" data-rmode="webtoon">Webtoon</button>
+      </div>
+      ${rd.mode === "paged" ? `
+        <label class="chk" style="color:#c6cdde"><input type="checkbox" id="rd-rtl" ${rd.rtl ? "checked" : ""}> Right-to-left</label>
+        <label class="chk" style="color:#c6cdde"><input type="checkbox" id="rd-dual" ${rd.dual ? "checked" : ""}> Two pages</label>` : ""}
+      ${rd.custom ? `<button class="btn small ghost" id="rd-reset" title="Back to defaults for this series">Reset</button>` : ""}
+      <button class="btn small ${ch.bookmark ? "on" : ""}" id="rd-bookmark" title="Bookmark this chapter (B)">${ch.bookmark ? "🔖 Bookmarked" : "🏷 Bookmark"}</button>
+    </div>
+    <div class="reader-progressbar"><div style="width:${pct}%"></div></div>
+    <div class="reader-stage ${rd.mode === "webtoon" ? "webtoon" : ""}" id="rd-stage">
+      ${rd.loading && !rd.pages.length
+        ? `<div class="reader-loading"><span class="spinner"></span><span>Loading chapter…</span></div>`
+        : rd.error
+          ? `<div class="reader-error"><div style="font-size:34px">⚠</div><span>${esc(rd.error)}</span><button class="btn" id="rd-retry">Retry</button></div>`
+          : rd.mode === "webtoon"
+            ? `<div class="webtoon-col" id="rd-webtoon">${rd.pages.map((p, i) => `<img loading="lazy" data-idx="${i}" src="${esc(imgUrl(p))}" alt="page ${i + 1}">`).join("")}
+               <div style="margin-top:24px"><button class="btn" id="rd-next-btn" ${canNext ? "" : "disabled"}>Next chapter ▶</button></div></div>`
+            : `<div class="paged-wrap" id="rd-paged">
+                 ${second
+                   ? (rd.rtl
+                     ? `<img class="side" src="${esc(imgUrl(rd.pages[second]))}" alt="page ${second + 1}">
+                        <img class="side" src="${esc(imgUrl(rd.pages[first]))}" alt="page ${first + 1}">`
+                     : `<img class="side" src="${esc(imgUrl(rd.pages[first]))}" alt="page ${first + 1}">
+                        <img class="side" src="${esc(imgUrl(rd.pages[second]))}" alt="page ${second + 1}">`)
+                   : `<img src="${esc(imgUrl(rd.pages[first]))}" alt="page ${first + 1}">`}
+                 <div class="paged-zone left" id="rd-zone-l"></div>
+                 <div class="paged-zone center"></div>
+                 <div class="paged-zone right" id="rd-zone-r"></div>
+               </div>`}
+    </div>`;
+  bindReaderChrome(first, second);
+}
+
+
+function bindReaderChrome(first, second) {
+  const root = $("#view-reader");
+  const rd = S.reader; if (!rd) return;
+  $("#rd-back", root).onclick = closeReader;
+  $("#rd-prevch", root)?.addEventListener("click", () => gotoChapter(rd.idx + 1, false));
+  $("#rd-nextch", root)?.addEventListener("click", () => gotoChapter(rd.idx - 1, false));
+  $("#rd-retry", root)?.addEventListener("click", () => loadReaderChapter(rd.idx));
+  $("#rd-mode", root).addEventListener("click", (e) => {
+    const b = e.target.closest("[data-rmode]"); if (!b) return;
+    setReaderMode(b.dataset.rmode);
+  });
+  $("#rd-rtl", root)?.addEventListener("change", (e) => setReaderSetting({ rtl: e.target.checked }));
+  $("#rd-dual", root)?.addEventListener("change", (e) => {
+    const dual = e.target.checked;
+    if (dual && rd.pages.length >= 2) rd.page = Math.min(rd.page, rd.pages.length - 2);
+    setReaderSetting({ dual });
+  });
+  $("#rd-reset", root)?.addEventListener("click", async () => {
+    const d = S.defaults || { mode: "paged", rtl: false, dual: true };
+    rd.mode = d.mode; rd.rtl = d.rtl; rd.dual = d.dual; rd.custom = false;
+    await invoke("clear_manga_reader", { id: rd.mangaId }).catch(() => {});
+    renderReader(); saveReaderProgress();
+  });
+  $("#rd-bookmark", root).onclick = () => toggleReaderBookmark();
+  $("#rd-next-btn", root)?.addEventListener("click", () => gotoChapter(rd.idx - 1, false));
+  const step = (dir) => {
+    const [f, s] = currentSpread();
+    const viewLast = s ?? f;
+    if (dir > 0) {
+      if (viewLast + 1 < rd.pages.length) {
+        rd.page += 1;
+        const [, s2] = currentSpread();
+        rd.lastVisible = s2 ?? rd.page;
+        renderReader(); saveReaderProgress();
+      } else gotoChapter(rd.idx - 1, false);
+    } else {
+      if (rd.page > 0) {
+        rd.page -= 1;
+        const [, s2] = currentSpread();
+        rd.lastVisible = s2 ?? rd.page;
+        renderReader(); saveReaderProgress();
+      } else gotoChapter(rd.idx + 1, true);
+    }
+  };
+  $("#rd-zone-l", root)?.addEventListener("click", () => step(rd.rtl ? 1 : -1));
+  $("#rd-zone-r", root)?.addEventListener("click", () => step(rd.rtl ? -1 : 1));
+  root.querySelectorAll(".paged-wrap img").forEach((img) => {
+    const idx = rd.rtl ? (second ?? first) : first;
+    const mark = () => { if (img.naturalWidth > img.naturalHeight) rd.wide.set(idx, true); };
+    if (img.complete && img.naturalWidth) mark();
+    else img.addEventListener("load", mark);
+  });
+  const stage = $("#rd-stage", root);
+  if (rd.mode === "webtoon" && stage) {
+    stage.addEventListener("scroll", debounce(() => onWebtoonScroll(stage), 120), { passive: true });
+    onWebtoonScroll(stage);
+  }
+  preloadAround();
+}
+function preloadAround() {
+  const rd = S.reader; if (!rd || !rd.pages.length) return;
+  const cur = rd.page;
+  for (let k = 0; k < 6; k++) {
+    const i = cur + k;
+    if (i < rd.pages.length) { const im = new Image(); im.src = imgUrl(rd.pages[i]); }
+  }
+  for (let k = 1; k <= 2; k++) {
+    const i = cur - k;
+    if (i >= 0) { const im = new Image(); im.src = imgUrl(rd.pages[i]); }
+  }
+}
+function onWebtoonScroll(stage) {
+  const rd = S.reader; if (!rd || !rd.pages.length) return;
+  const imgs = $$(".webtoon-col img[data-idx]", stage);
+  const sr = stage.getBoundingClientRect();
+  let firstVisible = null, lastVisible = null;
+  for (const img of imgs) {
+    const r = img.getBoundingClientRect();
+    if (r.bottom > sr.top + 40 && r.top < sr.bottom - 40) {
+      const i = +img.dataset.idx;
+      if (firstVisible === null) firstVisible = i;
+      lastVisible = i;
+    }
+    if (r.top > sr.bottom) break;
+  }
+  if (firstVisible !== null) {
+    const changed = rd.page !== firstVisible || rd.lastVisible !== lastVisible;
+    rd.page = firstVisible;
+    rd.lastVisible = lastVisible ?? firstVisible;
+    const bar = $(".reader-progressbar > div");
+    if (bar) bar.style.width = `${Math.round(((rd.lastVisible + 1) / rd.pages.length) * 100)}%`;
+    const ind = $(".reader-page-ind");
+    if (ind) ind.textContent = `${rd.page + 1}/${rd.pages.length}`;
+    if (changed) saveReaderProgress();
+  }
+  if (rd.lastVisible === rd.pages.length - 1 && rd.page !== rd.pages.length - 1) {
+    rd.page = rd.pages.length - 1; saveReaderProgress();
+  }
+}
+function setReaderMode(mode) {
+  const rd = S.reader; if (!rd || rd.mode === mode) return;
+  rd.mode = mode; rd.custom = true;
+  invoke("set_manga_reader", { id: rd.mangaId, mode, rtl: rd.rtl, dual: rd.dual }).catch(() => {});
+  renderReader(); saveReaderProgress();
+}
+function setReaderSetting(patch) {
+  const rd = S.reader; if (!rd) return;
+  Object.assign(rd, patch); rd.custom = true;
+  invoke("set_manga_reader", { id: rd.mangaId, mode: rd.mode, rtl: rd.rtl, dual: rd.dual }).catch(() => {});
+  renderReader(); saveReaderProgress();
+}
+async function toggleReaderBookmark() {
+  const rd = S.reader; if (!rd) return;
+  const ch = rd.chapters[rd.idx]; if (!ch) return;
+  const now = !ch.bookmark;
+  await invoke("set_chapter_bookmark", { chapterId: ch.id, bookmark: now }).catch(() => {});
+  ch.bookmark = now;
+  const mine = S.chapters.find((c) => c.id === ch.id);
+  if (mine) mine.bookmark = now;
+  toast(now ? "Chapter bookmarked 🔖" : "Bookmark removed");
+  renderReader();
+}
+
+
+/* ---- trackers ---- */
+const TRACKER_SVCS = [["anilist", "AniList"], ["mal", "MyAnimeList"], ["kitsu", "Kitsu"]];
+async function loadTrackerStatus(mangaId) {
+  const host = $("#m-trackers"); if (!host) return;
+  const settings = S.settings || (S.settings = await invoke("get_settings").catch(() => ({})));
+  const tokens = settings?.trackers || {};
+  let links = {};
+  try { links = (await invoke("tracker_links", { mangaId })) || {}; } catch {}
+  S.trackerLinks = S.trackerLinks || {};
+  S.trackerLinks[mangaId] = links;
+  const html = TRACKER_SVCS.map(([svc, label]) => {
+    const link = links[svc];
+    const has = !!(tokens[svc] && String(tokens[svc]).trim());
+    const tip = link ? `${label}: ${link.title} (#${link.id})` : has ? `${label}: token set, not linked` : `${label}: no token (Settings → Trackers)`;
+    return `<span class="tag ${link ? "ok" : "lang"}" title="${esc(tip)}">${esc(label)}: ${link ? "✓" : "—"}</span>`;
+  }).join(" ");
+  host.innerHTML = html;
+}
+function openTrackerModal() {
+  const m = S.manga; if (!m) return;
+  const tokens = S.settings?.trackers || {};
+  const body = `
+    <p><strong style="color:var(--text)">“${esc(m.title)}”</strong> — link to AniList/MyAnimeList/Kitsu so reading progress syncs there.</p>
+    <div id="tr-rows" style="margin-top:12px">
+      ${TRACKER_SVCS.map(([svc, label]) => `
+        <div class="row" data-svc="${svc}">
+          <strong style="min-width:110px">${esc(label)}</strong>
+          <span class="row-main faint" data-tr-state="${svc}">not linked</span>
+          ${tokens[svc] ? `<button class="btn small" data-tr-search="${svc}">Search</button>` : `<span class="faint small">add a token in Settings → Trackers</span>`}
+          <button class="btn small danger" data-tr-unlink="${svc}" style="display:none">Unlink</button>
+        </div>`).join("")}
+    </div>
+    <div class="field" style="margin-top:14px"><label style="min-width:auto">Query</label>
+      <input type="text" id="tr-q" placeholder="${esc(m.title)}" style="flex:1">
+      <span id="tr-spin"></span></div>
+    <div id="tr-hits"></div>`;
+  const back = openModal("Trackers", body);
+  refreshTrackerLinks(back, m.id);
+  back.addEventListener("click", async (e) => {
+    const searchBtn = e.target.closest("[data-tr-search]");
+    const unlinkBtn = e.target.closest("[data-tr-unlink]");
+    const linkBtn = e.target.closest("[data-tr-link]");
+    if (searchBtn) {
+      const svc = searchBtn.dataset.trSearch;
+      back.querySelectorAll(".row[data-svc]").forEach((r) => r.style.outline = "");
+      const sel = back.querySelector(`[data-svc="${svc}"]`);
+      if (sel) sel.style.outline = "2px solid var(--accent)";
+      await runTrackerSearch(back, svc);
+    } else if (unlinkBtn) {
+      await invoke("tracker_unlink", { mangaId: m.id, service: unlinkBtn.dataset.trUnlink });
+      toast("Unlinked");
+      refreshTrackerLinks(back, m.id); loadTrackerStatus(m.id);
+    } else if (linkBtn) {
+      const [svc, rid, rt] = linkBtn.dataset.trLink.split("|");
+      await invoke("tracker_link", { mangaId: m.id, service: svc, remoteId: rid, remoteTitle: rt });
+      toast(`Linked to ${rt}`);
+      refreshTrackerLinks(back, m.id); loadTrackerStatus(m.id);
+    }
+  });
+}
+async function refreshTrackerLinks(back, mangaId) {
+  let links = {};
+  try { links = (await invoke("tracker_links", { mangaId })) || {}; } catch {}
+  S.trackerLinks = S.trackerLinks || {};
+  S.trackerLinks[mangaId] = links;
+  for (const [svc] of TRACKER_SVCS) {
+    const st = back.querySelector(`[data-tr-state="${svc}"]`);
+    const un = back.querySelector(`[data-tr-unlink="${svc}"]`);
+    const link = links[svc];
+    if (st) st.textContent = link ? `→ ${link.title} (#${link.id})` : "not linked";
+    if (un) un.style.display = link ? "" : "none";
+  }
+}
+async function runTrackerSearch(back, svc) {
+  const m = S.manga; if (!m) return;
+  const q = back.querySelector("#tr-q").value.trim() || m.title;
+  const spin = back.querySelector("#tr-spin");
+  const hitsHost = back.querySelector("#tr-hits");
+  spin.innerHTML = `<span class="spinner"></span>`;
+  hitsHost.innerHTML = "";
+  try {
+    const hits = (await invoke("tracker_search", { mangaId: m.id, service: svc, query: q })) || [];
+    spin.innerHTML = "";
+    if (!hits.length) { hitsHost.innerHTML = `<p class="faint" style="padding:10px">No hits.</p>`; return; }
+    hitsHost.innerHTML = `<div class="list">${hits.map((h) => `
+      <div class="row">
+        ${h.cover ? `<img class="thumb" loading="lazy" src="${esc(imgUrl(h.cover))}" alt="">` : `<div class="thumb" style="display:flex;align-items:center;justify-content:center">📖</div>`}
+        <div class="row-main"><strong>${esc(h.title)}</strong>
+          <div class="row-sub">${h.chapters ? h.chapters + " ch · " : ""}#${esc(h.id)}</div></div>
+        <button class="btn small primary" data-tr-link="${esc(svc)}|${esc(h.id)}|${esc(h.title)}">Link</button>
+      </div>`).join("")}</div>`;
+  } catch (e) {
+    spin.innerHTML = "";
+    hitsHost.innerHTML = `<p style="color:var(--bad);padding:10px">${esc(e)}</p>`;
+  }
+}
+
+
+/* ---- migration ---- */
+function openMigrateModal() {
+  const m = S.manga; if (!m) return;
+  const back = openModal("Migrate series", `
+    <p>Move “<strong style="color:var(--text)">${esc(m.title)}</strong>” to another source. Library membership, category, read progress, bookmarks, reader settings and tracker links carry over. Downloaded files stay under the old source folder.</p>
+    <div class="field" style="margin-top:14px"><label style="min-width:auto">To source</label>
+      <select id="mg-src" style="flex:1;max-width:320px">${S.sources.map((s) => `<option value="${esc(s.id)}" ${s.id === "mangadex" ? "selected" : ""}>${esc(s.name)} (${esc(s.lang.toUpperCase())})</option>`).join("")}</select></div>
+    <div class="field"><label style="min-width:auto">Query</label>
+      <input type="text" id="mg-q" placeholder="${esc(m.title)}" style="flex:1">
+      <button class="btn small primary" id="mg-go">Search</button>
+      <span id="mg-spin"></span></div>
+    <div id="mg-hits"></div>`);
+  $("#mg-go", back).onclick = async () => {
+    const sid = $("#mg-src", back).value;
+    const q = $("#mg-q", back).value.trim();
+    $("#mg-spin", back).innerHTML = `<span class="spinner"></span>`;
+    try {
+      const hits = (await invoke("migrate_search", { mangaId: m.id, sourceId: sid, query: q })) || [];
+      $("#mg-spin", back).innerHTML = "";
+      $("#mg-hits", back).innerHTML = hits.length
+        ? `<div class="list">${hits.map((h) => `
+          <div class="row">
+            ${h.cover ? `<img class="thumb" loading="lazy" src="${esc(imgUrl(h.cover))}" alt="">` : `<div class="thumb" style="display:flex;align-items:center;justify-content:center">📖</div>`}
+            <div class="row-main"><strong>${esc(h.title)}</strong><div class="row-sub">${esc(h.status)} ${esc((h.genres || []).join(", "))}</div></div>
+            <button class="btn small primary" data-mg-go="${esc(h.key)}">Migrate here</button>
+          </div>`).join("")}</div>`
+        : `<p class="faint" style="padding:10px">No hits on that source.</p>`;
+      $("#mg-hits", back).querySelectorAll("[data-mg-go]").forEach((b) => b.onclick = async () => {
+        try {
+          const newId = await invoke("migrate_series", { mangaId: m.id, sourceId: sid, entryKey: b.dataset.mgGo });
+          toast("Migrated — read progress carried over");
+          closeModal();
+          openManga(newId);
+          refreshLibraryData();
+        } catch (e) { toast(String(e), { err: true }); }
+      });
+    } catch (e) {
+      $("#mg-spin", back).innerHTML = "";
+      $("#mg-hits", back).innerHTML = `<p style="color:var(--bad);padding:10px">${esc(e)}</p>`;
+    }
+  };
+}
+
+/* ---- meta search prompt ---- */
+function openMetaSearch(term, sourceId) {
+  const back = openModal("Search", `
+    <p>Search for “<strong style="color:var(--text)">${esc(term)}</strong>”</p>
+    <div style="display:flex;flex-direction:column;gap:8px;margin-top:14px">
+      <button class="btn" id="ms-lib">🔍 Search in library</button>
+      <button class="btn" id="ms-src">🌐 Search on this source (${esc(sourceId === "mangadex" ? "MangaDex" : sourceId)})</button>
+      <button class="btn" id="ms-global">🌐 Global search (all sources)</button>
+    </div>`);
+  $("#ms-lib", back).onclick = () => {
+    closeModal();
+    S.libQuery = term; S.onlyUnread = false; S.libCat = -1;
+    S.tab = "library"; S.manga = null; S.reader = null;
+    showView("library"); renderLibrary();
+    toast(`Searching library for “${term}”`);
+  };
+  $("#ms-src", back).onclick = async () => {
+    closeModal();
+    await loadSources(true);
+    const info = S.sources.find((s) => s.id === sourceId);
+    if (!info) { toast(`Source "${sourceId}" is no longer installed. Library search still works.`, { err: true }); return; }
+    S.tab = "browse"; S.manga = null; S.reader = null;
+    S.curSource = info; S.browseMode = "search"; S.browseQuery = term;
+    S.browsePage = 1; S.browseResults = [];
+    showView("browse"); renderBrowse(); fetchListing(true);
+  };
+  $("#ms-global", back).onclick = () => { closeModal(); openGlobalSearch(term); };
+}
+
+
+/* ---- hidden ---- */
+async function renderHidden() {
+  const root = $("#view-hidden");
+  const st = await invoke("hidden_status").catch(() => ({ hasPin: false, unlocked: false }));
+  S.hiddenHasPin = !!st.hasPin;
+  S.hiddenUnlocked = !!st.unlocked;
+  if (!S.hiddenHasPin) {
+    root.innerHTML = `
+      <div class="view-head"><h1>Hidden</h1></div>
+      <div class="banner"><div style="font-size:26px">🙈</div><div class="grow">
+        <strong>Hidden series live here, locked.</strong>
+        <div class="subtitle">Hidden series disappear from Library, History and Browse — nothing on disk changes. Set a PIN to lock this section; you'll enter it every time you open Hidden, and closing the app locks it again. There is no PIN recovery.</div>
+      </div></div>
+      <div class="set-section" style="max-width:520px">
+        <div class="field"><label>PIN</label><input type="password" id="hd-pin1" placeholder="Choose a PIN/passphrase"></div>
+        <div class="field"><label>Again</label><input type="password" id="hd-pin2" placeholder="Repeat it"></div>
+        <div id="hd-err" style="color:var(--bad);min-height:18px;margin:6px 0"></div>
+        <button class="btn primary" id="hd-set">Set PIN and unlock</button>
+      </div>`;
+    $("#hd-set", root).onclick = async () => {
+      const a = $("#hd-pin1", root).value, b = $("#hd-pin2", root).value;
+      const err = (m) => { $("#hd-err", root).textContent = m; };
+      if (!a.trim()) return err("PIN must not be empty.");
+      if (a !== b) return err("PINs don't match.");
+      await invoke("set_hidden_pin", { pin: a.trim() });
+      S.hiddenUnlocked = true; S.hiddenHasPin = true;
+      toast("Hidden section unlocked");
+      renderHidden();
+    };
+    $("#hd-pin2", root).addEventListener("keydown", (e) => { if (e.key === "Enter") $("#hd-set", root).click(); });
+    return;
+  }
+  if (!S.hiddenUnlocked) {
+    root.innerHTML = `
+      <div class="empty">
+        <div class="lock-icon">🔒</div>
+        <h3>Hidden is locked</h3>
+        <p>Enter your PIN to view hidden series.</p>
+        <div style="display:flex;gap:8px;justify-content:center;margin-top:18px">
+          <input type="password" id="hd-pin" placeholder="PIN" style="width:240px">
+          <button class="btn primary" id="hd-unlock">Unlock</button>
+        </div>
+        <div id="hd-err" style="color:var(--bad);min-height:18px;margin-top:8px"></div>
+        <p class="faint small" style="margin-top:10px">Closing the app locks this section again. There is no PIN recovery.</p>
+      </div>`;
+    const go = async () => {
+      const v = $("#hd-pin", root).value;
+      const ok = await invoke("verify_hidden_pin", { pin: v }).catch(() => false);
+      if (ok) { S.hiddenUnlocked = true; toast("Hidden section unlocked"); renderHidden(); }
+      else $("#hd-err", root).textContent = "Wrong PIN.";
+    };
+    $("#hd-unlock", root).onclick = go;
+    $("#hd-pin", root).addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
+    $("#hd-pin", root).focus();
+    return;
+  }
+  S.hiddenItems = (await invoke("get_hidden").catch(() => [])) || [];
+  root.innerHTML = `
+    <div class="view-head"><h1>Hidden</h1><span class="subtitle">${S.hiddenItems.length} hidden series</span>
+      <div class="spacer"></div><button class="btn" id="hd-lock">🔒 Lock</button></div>
+    ${S.hiddenItems.length === 0
+      ? `<div class="empty"><div class="big">🙈</div><h3>Nothing hidden yet</h3><p>Open a series and press 🙈 Hide to put it here.</p></div>`
+      : `<div class="grid">${S.hiddenItems.map((m) => cardHtml(m)).join("")}</div>`}`;
+  $("#hd-lock", root).onclick = async () => {
+    await invoke("lock_hidden").catch(() => {});
+    S.hiddenUnlocked = false;
+    if (S.manga?.hidden) { S.manga = null; S.reader = null; }
+    toast("Hidden section locked");
+    renderHidden();
+  };
+  bindCards(root, S.hiddenItems, (m) => openManga(m.id));
+}
+
+
+/* ---- settings ---- */
+async function renderSettings() {
+  const root = $("#view-settings");
+  root.innerHTML = `<div class="view-head"><h1>Settings</h1><div class="spacer"></div><span class="spin-row"><span class="spinner"></span> Loading…</span></div>`;
+  S.settings = (await invoke("get_settings")) || {};
+  const s = S.settings;
+  await loadStores();
+  const navRows = S.navOrder.map((key, i) => {
+    const t = TABS[key]; if (!t) return "";
+    const hideable = key !== "settings" && key !== "hidden";
+    return `<div class="nav-row" data-navrow="${key}">
+      <button class="icon-btn" data-navmove="-1" ${i === 0 ? "disabled" : ""} title="Move up">↑</button>
+      <button class="icon-btn" data-navmove="1" ${i === S.navOrder.length - 1 ? "disabled" : ""} title="Move down">↓</button>
+      <div class="grow"><span>${t.icon}</span><span>${esc(t.label)}</span></div>
+      ${hideable
+        ? `<label class="chk"><input type="checkbox" data-navshow="${key}" ${S.navHidden.has(key) ? "" : "checked"}> Show</label>`
+        : `<span class="faint small" title="${key === "settings" ? "Settings cannot be hidden" : "Hidden can never be sidebar-hidden"}">always shown</span>`}
+    </div>`;
+  }).join("");
+  const srv = S.server || {};
+  root.innerHTML = `
+    <div class="view-head"><h1>Settings</h1></div>
+    <div class="set-section"><h2>🧭 Sidebar</h2>
+      <p class="hint">Choose which entries the sidebar shows and in which order. Settings always stays (so this page can always be reached again).</p>
+      <div id="nav-rows">${navRows}</div>
+      <button class="btn small ghost" id="nav-reset">Reset sidebar</button>
+      <div class="field" style="margin-top:10px"><label>Collapsed by default</label>
+        <label class="chk"><input type="checkbox" id="set-collapsed" ${S.collapsed ? "checked" : ""}> Start with the icon rail</label></div>
+    </div>
+    <div class="set-section"><h2>🧩 Extension server</h2>
+      <p class="hint">Tachiyomi extensions are Android apps. This app runs them through Suwayomi-Server, which it can download and run for you in the background (hidden, reachable only from this computer).</p>
+      <div class="field"><label>Mode</label>
+        <div class="seg" id="set-manage">
+          <button class="${s.manageServer ? "active" : ""}" data-manage="1">Built-in (managed by this app)</button>
+          <button class="${!s.manageServer ? "active" : ""}" data-manage="0">My own Suwayomi server</button>
+        </div></div>
+      <div id="set-server-body">${serverSettingsHtml(srv, s)}</div>
+      <div class="field" style="margin-top:12px"><label>Extension repositories</label></div>
+      <div id="set-repos">${reposHtml()}</div>
+    </div>
+    <div id="settings-tail"></div>`;
+  $("#settings-tail", root).innerHTML = settingsTailHtml(s);
+  bindSettings(root);
+  updateImportProgressUi();
+}
+
+
+function settingsTailHtml(s) {
+  return `
+    <div class="set-section"><h2>🙈 Hidden section</h2>
+      <p class="hint">Series hidden with 🙈 Hide move to the locked Hidden tab and vanish from Library, History and Browse — nothing on disk changes. It locks again whenever the app closes.</p>
+      <div id="set-hidden-pin">${hiddenPinSettingsHtml(s)}</div>
+    </div>
+    <div class="set-section"><h2>🎨 Appearance & updates</h2>
+      <div class="field"><label>Theme</label>
+        <div class="seg" id="set-theme">
+          ${["system", "dark", "light"].map((t) => `<button class="${(s.theme || "system") === t ? "active" : ""}" data-theme="${t}">${t[0].toUpperCase() + t.slice(1)}</button>`).join("")}
+        </div></div>
+      <div class="field"><label>Auto-update library every</label>
+        <div class="seg" id="set-schedule">
+          ${[0, 1, 6, 12, 24].map((h) => `<button class="${(s.scheduleHours || 0) === h ? "active" : ""}" data-hours="${h}">${h === 0 ? "Off" : h + "h"}</button>`).join("")}
+        </div></div>
+      <p class="hint">Runs “Update library” automatically while the app is open. The first run is one interval after enabling.</p>
+      <div class="field"><label class="chk"><input type="checkbox" id="set-check-updates" ${s.checkUpdatesOnStart ? "checked" : ""}> Check for app updates on startup (daily, GitHub)</label></div>
+    </div>
+    <div class="set-section"><h2>📖 Reader defaults</h2>
+      <p class="hint">Changing the reader inside a series is remembered for that series only.</p>
+      <div class="field"><label>Default mode</label>
+        <div class="seg" id="set-rmode">
+          <button class="${s.mode !== "webtoon" ? "active" : ""}" data-rmode="paged">Paged</button>
+          <button class="${s.mode === "webtoon" ? "active" : ""}" data-rmode="webtoon">Webtoon</button>
+        </div></div>
+      <div class="field">
+        <label class="chk"><input type="checkbox" id="set-rtl" ${s.rtl ? "checked" : ""}> Right-to-left (paged)</label>
+        <label class="chk"><input type="checkbox" id="set-dual" ${s.dual ? "checked" : ""}> Two pages at a time (paged)</label>
+      </div>
+    </div>
+    <div class="set-section"><h2>🗂 Cover cache</h2>
+      <p class="hint">Covers are saved locally so they show offline. Size: ${((s.coversSize || 0) / 1048576).toFixed(1)} MB</p>
+      <button class="btn" id="set-clear-covers">Clear cover cache</button>
+      <span class="code" style="margin-left:10px">${esc(s.coversDir || "")}</span>
+    </div>
+    <div class="set-section"><h2>ℹ About</h2>
+      <div class="field"><label>TachiPi</label><span>${esc(S.meta?.version || "")}</span>
+        <button class="btn small" id="set-about-check">Check for updates</button>
+        <button class="btn small ghost" id="set-about-releases">Releases page</button></div>
+      <div id="set-about-result"></div>
+    </div>`;
+}
+function serverSettingsHtml(srv, s) {
+  const st = { notInstalled: "Not installed", installing: srv.message || "Installing…", stopped: "Stopped", starting: "Starting…", running: "Running", failed: srv.message || "Failed" }[srv.state] || srv.state || "—";
+  const color = srv.state === "running" ? "var(--good)" : srv.state === "failed" ? "var(--bad)" : ["installing","starting"].includes(srv.state) ? "var(--warn)" : "var(--muted)";
+  if (s.manageServer) {
+    return `<div class="field"><label>Status</label><span style="color:${color}">${esc(st)}</span>
+      ${srv.state === "installing" ? `<div class="progress" style="flex:1;max-width:300px"><div style="width:${Math.round((srv.frac || 0) * 100)}%"></div></div>` : ""}</div>
+      <div class="field"><label></label>
+        ${srv.state === "notInstalled" ? `<button class="btn primary small" id="set-srv-install">Download and set up (about 330 MB)</button>` : ""}
+        ${srv.state === "stopped" ? `<button class="btn small" id="set-srv-start">Start</button>` : ""}
+        ${srv.state === "running" ? `<button class="btn small" id="set-srv-stop">Stop</button><button class="btn small" id="set-srv-restart">Restart</button>` : ""}
+        ${srv.state === "failed" ? (srv.installed ? `<button class="btn small" id="set-srv-start">Start</button>` : `<button class="btn small primary" id="set-srv-install">Download and set up (about 330 MB)</button>`) : ""}
+      </div>
+      <div class="field"><label>Server data</label><span class="code">${esc(srv.dataDir || "")}</span></div>
+      <div class="field"><label>Log file</label><span class="code">${esc(srv.logPath || "")}</span></div>`;
+  }
+  return `<div class="field"><label>Server URL</label>
+    <input type="text" id="set-server-url" value="${esc(s.server || "http://127.0.0.1:4567")}" style="flex:1;max-width:380px">
+    <button class="btn small primary" id="set-server-save">Save & reconnect</button></div>
+    <p class="hint">Status: <span style="color:${color}">${esc(st)}</span> — your own Suwayomi-Server must be running at this URL.</p>`;
+}
+function hiddenPinSettingsHtml(s) {
+  if (s.hasHiddenPin) {
+    return `<p class="hint" style="margin-bottom:10px">A PIN is set. Change it, or remove it (removing unhides nothing by itself; hidden series stay hidden but the section can then be opened without a PIN until you set a new one).</p>
+      <div class="field"><label>Current</label><input type="password" id="hp-cur" style="max-width:240px"></div>
+      <div class="field"><label>New</label><input type="password" id="hp-new" style="max-width:240px">
+        <label style="min-width:auto">Again</label><input type="password" id="hp-new2" style="max-width:240px"></div>
+      <div id="hp-msg" style="min-height:18px;margin:6px 0"></div>
+      <button class="btn small" id="hp-change">Change PIN</button>
+      <button class="btn small danger" id="hp-remove" title="Requires the current PIN above">Remove PIN</button>`;
+  }
+  return `<p class="hint">No PIN set yet.</p><button class="btn small" id="hp-open">Open Hidden tab</button>`;
+}
+
+
+async function saveNavAndRerender() {
+  const fallback = await invoke("save_nav_settings", {
+    order: S.navOrder, hidden: [...S.navHidden], current: S.tab,
+  }).catch(() => null);
+  if (fallback && S.navHidden.has(S.tab)) S.tab = fallback;
+  renderNav();
+  if (S.tab === "settings") renderSettings();
+}
+function bindSettings(root) {
+  const set = (key, value) => invoke("set_setting", { key, value }).catch(() => {});
+  $("#nav-rows", root)?.addEventListener("click", async (e) => {
+    const mv = e.target.closest("[data-navmove]");
+    if (mv) {
+      const row = mv.closest("[data-navrow]");
+      const i = S.navOrder.indexOf(row.dataset.navrow);
+      const j = i + (+mv.dataset.navmove);
+      if (j < 0 || j >= S.navOrder.length) return;
+      [S.navOrder[i], S.navOrder[j]] = [S.navOrder[j], S.navOrder[i]];
+      await saveNavAndRerender();
+      return;
+    }
+    const show = e.target.closest("[data-navshow]");
+    if (show) {
+      const key = show.dataset.navshow;
+      if (show.checked) S.navHidden.delete(key); else S.navHidden.add(key);
+      await saveNavAndRerender();
+    }
+  });
+  $("#nav-reset", root)?.addEventListener("click", async () => {
+    S.navOrder = ["library", "recents", "history", "browse", "downloads", "stats", "hidden", "settings"];
+    S.navHidden = new Set();
+    await saveNavAndRerender();
+    toast("Sidebar reset");
+  });
+  $("#set-collapsed", root)?.addEventListener("change", (e) => setCollapsed(e.target.checked));
+  $("#set-manage", root)?.addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-manage]"); if (!b) return;
+    const on = b.dataset.manage === "1";
+    await set("manage_server", on ? "1" : "0");
+    if (S.settings) S.settings.manageServer = on;
+    if (S.server) S.server.manageServer = on;
+    renderServerPill();
+    $("#set-manage", root).querySelectorAll("button").forEach((x) => x.classList.toggle("active", x === b));
+    $("#set-server-body", root).innerHTML = serverSettingsHtml(S.server || {}, S.settings || {});
+    bindServerButtons(root);
+    await loadSources(true);
+  });
+  bindServerButtons(root);
+  $("#set-repos", root)?.addEventListener("click", async (e) => {
+    const del = e.target.closest("[data-store-del]");
+    if (del) {
+      try { await invoke("remove_store", { url: del.dataset.storeDel }); toast("Repository removed"); }
+      catch (err) { toast(String(err), { err: true }); }
+      await loadStores(); await loadExts(); await loadSources(true);
+      $("#set-repos", root).innerHTML = reposHtml();
+      return;
+    }
+    if (e.target.id === "store-add") {
+      const url = $("#store-url", root).value.trim();
+      if (!url) return;
+      try { await invoke("add_store", { url }); toast("Repository added"); }
+      catch (err) { toast(String(err), { err: true }); }
+      await loadStores(); await loadExts(); await loadSources(true);
+      $("#set-repos", root).innerHTML = reposHtml();
+      const u = $("#store-url", root); if (u) u.value = "";
+    }
+  });
+  const dlDirInput = $("#set-dldir", root);
+  if (dlDirInput) {
+    dlDirInput.addEventListener("change", async () => {
+      await set("dl_dir", dlDirInput.value);
+      S.downloads.dlDir = dlDirInput.value;
+      S.importing = true; updateImportProgressUi();
+      try { toast(await invoke("import_downloaded")); } catch (e) { toast(String(e), { err: true }); }
+      S.importing = false; updateImportProgressUi();
+    });
+  }
+  $("#set-dldir-choose", root)?.addEventListener("click", async () => {
+    const picked = await pickFolder(dlDirInput?.value || "").catch(() => null);
+    if (picked) { dlDirInput.value = picked; dlDirInput.dispatchEvent(new Event("change")); }
+  });
+  $("#set-cbz", root)?.addEventListener("change", (e) => set("dl_cbz", e.target.checked ? "1" : "0"));
+  $("#set-autodl", root)?.addEventListener("change", (e) => {
+    set("auto_download", e.target.checked ? "1" : "0");
+    const u = $("#set-autodl-unread", root);
+    if (u) u.disabled = !e.target.checked;
+  });
+  $("#set-autodl-unread", root)?.addEventListener("change", (e) => set("auto_dl_unread_only", e.target.checked ? "1" : "0"));
+  $("#set-import", root)?.addEventListener("click", async () => {
+    S.importing = true; updateImportProgressUi();
+    const btn = $("#set-import", root); if (btn) btn.disabled = true;
+    try { toast(await invoke("import_downloaded")); } catch (e) { toast(String(e), { err: true }); }
+    S.importing = false; updateImportProgressUi();
+    if (btn) btn.disabled = false;
+  });
+  bindSettingsTail(root, set);
+}
+function bindServerButtons(root) {
+  $("#set-srv-install", root)?.addEventListener("click", async () => { await invoke("server_install"); toast("Setting up Suwayomi-Server…"); });
+  $("#set-srv-start", root)?.addEventListener("click", async () => { await invoke("server_start"); });
+  $("#set-srv-stop", root)?.addEventListener("click", async () => { await invoke("server_stop"); });
+  $("#set-srv-restart", root)?.addEventListener("click", async () => { await invoke("server_restart"); });
+}
+
+
+function bindSettingsTail(root, set) {
+  for (const [svc] of TRACKER_SVCS) {
+    const inp = $(`#tok-${svc}`, root);
+    if (inp) inp.addEventListener("change", () => set(`tracker_token_${svc}`, inp.value));
+    const t = $(`[data-toktest="${svc}"]`, root);
+    if (t) t.addEventListener("click", async () => {
+      try { const name = await invoke("tracker_whoami", { service: svc, token: (inp?.value || "").trim() }); toast(`${svc} connected as ${name}`); }
+      catch (e) { toast(`Tracker token check failed: ${e}`, { err: true }); }
+    });
+  }
+  $("#set-export", root)?.addEventListener("click", async () => {
+    const p = await saveFile("tachipi-backup.zip", [["TachiPi backup", ["zip"]]]).catch(() => null);
+    if (!p) return;
+    try { toast(await invoke("export_backup", { path: p })); } catch (e) { toast(String(e), { err: true }); }
+  });
+  $("#set-restore", root)?.addEventListener("click", async () => {
+    const p = await pickFile([["TachiPi backup", ["zip"]]]).catch(() => null);
+    if (!p) return;
+    try { toast(await invoke("restore_backup", { path: p })); bootRefresh(); }
+    catch (e) { toast(String(e), { err: true }); }
+  });
+  $("#hp-open", root)?.addEventListener("click", () => gotoTab("hidden"));
+  $("#hp-change", root)?.addEventListener("click", async () => {
+    const cur = $("#hp-cur", root).value.trim();
+    const nw = $("#hp-new", root).value.trim();
+    const nw2 = $("#hp-new2", root).value.trim();
+    const msg = $("#hp-msg", root);
+    const err = (m) => { msg.textContent = m; msg.style.color = "var(--bad)"; };
+    const ok = (m) => { msg.textContent = m; msg.style.color = "var(--good)"; };
+    if (!(await invoke("verify_hidden_pin", { pin: cur }).catch(() => false))) return err("Current PIN is wrong.");
+    if (!nw) return err("New PIN must not be empty.");
+    if (nw !== nw2) return err("New PINs don't match.");
+    await invoke("set_hidden_pin", { pin: nw });
+    $("#hp-cur", root).value = ""; $("#hp-new", root).value = ""; $("#hp-new2", root).value = "";
+    ok("PIN changed.");
+    S.hiddenUnlocked = true;
+  });
+  $("#hp-remove", root)?.addEventListener("click", async () => {
+    const cur = $("#hp-cur", root).value.trim();
+    const msg = $("#hp-msg", root);
+    const removed = await invoke("clear_hidden_pin", { currentPin: cur }).catch(() => false);
+    if (removed) {
+      msg.textContent = "PIN removed — the Hidden section is now open until you set a new PIN.";
+      msg.style.color = "var(--good)";
+      await invoke("lock_hidden").catch(() => {});
+      S.hiddenUnlocked = false; S.hiddenHasPin = false;
+      renderSettings();
+    } else {
+      msg.textContent = "Current PIN is wrong.";
+      msg.style.color = "var(--bad)";
+    }
+  });
+  $("#set-theme", root)?.addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-theme]"); if (!b) return;
+    const v = b.dataset.theme;
+    await set("theme", v);
+    applyTheme(v);
+    if (S.settings) S.settings.theme = v;
+    $$("#set-theme button", root).forEach((x) => x.classList.toggle("active", x === b));
+  });
+  $("#set-schedule", root)?.addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-hours]"); if (!b) return;
+    await set("schedule_hours", b.dataset.hours);
+    $$("#set-schedule button", root).forEach((x) => x.classList.toggle("active", x === b));
+  });
+  $("#set-check-updates", root)?.addEventListener("change", (e) => set("check_updates_on_start", e.target.checked ? "1" : "0"));
+  $("#set-rmode", root)?.addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-rmode]"); if (!b) return;
+    await set("mode", b.dataset.rmode);
+    $$("#set-rmode button", root).forEach((x) => x.classList.toggle("active", x === b));
+  });
+  $("#set-rtl", root)?.addEventListener("change", (e) => set("rtl", e.target.checked ? "1" : "0"));
+  $("#set-dual", root)?.addEventListener("change", (e) => set("dual", e.target.checked ? "1" : "0"));
+  $("#set-clear-covers", root)?.addEventListener("click", async () => {
+    await invoke("clear_cover_cache").catch(() => {});
+    toast("Cover cache cleared — covers re-download when online");
+    renderSettings();
+  });
+  $("#set-about-check", root)?.addEventListener("click", async () => {
+    const host = $("#set-about-result", root);
+    host.innerHTML = `<span class="spin-row"><span class="spinner"></span> Checking GitHub…</span>`;
+    try {
+      const rel = await invoke("check_for_updates");
+      if (rel) {
+        host.innerHTML = `<div class="banner" style="margin-top:12px"><div style="font-size:22px">🎉</div>
+          <div class="grow"><strong style="color:var(--good)">TachiPi ${esc(rel.version)} is available!</strong>
+          <div class="subtitle">Released ${esc((rel.publishedAt || "").slice(0, 10))}</div>
+          ${rel.body ? `<div class="desc" style="max-height:120px">${esc(rel.body)}</div>` : ""}</div>
+          <button class="btn primary small" id="about-open">Open release page</button></div>`;
+        $("#about-open", host).onclick = () => invoke("open_external", { url: rel.url });
+      } else {
+        host.innerHTML = `<p class="muted" style="margin-top:10px">You're up to date (TachiPi ${esc(S.meta?.version || "")}).</p>`;
+      }
+    } catch (e) {
+      host.innerHTML = `<p style="color:var(--bad);margin-top:10px">Update check failed: ${esc(e)}</p>`;
+    }
+  });
+  $("#set-about-releases", root)?.addEventListener("click", () => invoke("open_external", { url: "https://github.com/ReyIsAGod/TachiPi/releases" }));
+}
+
+/* ---- file pickers (backend rfd) ---- */
+async function pickFolder(start = "") { return invoke("pick_folder", { start }); }
+async function pickFile(filters) { return invoke("pick_file", { filters }); }
+async function saveFile(defaultName, filters) { return invoke("save_file", { defaultName, filters }); }
+
+
+/* ---- boot ---- */
+async function bootRefresh() {
+  const meta = await invoke("app_meta").catch(() => null);
+  if (meta) {
+    S.meta = meta;
+    S.navOrder = meta.navOrder || [];
+    S.navHidden = new Set(meta.navHidden || []);
+    S.server = meta.server || null;
+    S.downloads.dlDir = meta.dlDir || "";
+    $("#tb-version").textContent = meta.version ? `v${meta.version}` : "";
+    applyTheme(meta.theme || "system");
+    setCollapsed(!!meta.sidebarCollapsed, false);
+    renderServerPill();
+    renderNav();
+  }
+  await refreshLibraryData().catch(() => {});
+  await refreshDownloads().catch(() => {});
+  const first = meta?.firstTab && meta.firstTab !== "hidden" ? meta.firstTab : "library";
+  S.tab = TABS[first] ? first : "library";
+  gotoTab(S.tab);
+}
+async function boot() {
+  const win = () => window.__TAURI__?.window?.getCurrentWindow();
+  $("#sidebar-toggle").addEventListener("click", () => setCollapsed(!S.collapsed));
+  $("#win-min")?.addEventListener("click", () => win()?.minimize());
+  $("#win-max")?.addEventListener("click", async () => {
+    const w = win(); if (!w) return;
+    if (await w.isMaximized()) w.unmaximize(); else w.maximize();
+  });
+  $("#win-close")?.addEventListener("click", () => win()?.close());
+  document.addEventListener("keydown", (e) => {
+    const tag = (e.target.tagName || "").toLowerCase();
+    const typing = tag === "input" || tag === "textarea" || tag === "select";
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") {
+      e.preventDefault();
+      setCollapsed(!S.collapsed);
+      return;
+    }
+    if (S.reader) return; // reader handles its own keys (registered separately below)
+    if (e.key === "Escape") { closeModal(); closeMenu(); }
+    if (typing) return;
+    const map = { "1": "library", "2": "recents", "3": "history", "4": "browse", "5": "downloads", "6": "stats" };
+    if (map[e.key] && !S.navHidden.has(map[e.key])) gotoTab(map[e.key]);
+  });
+  // reader keyboard (arrows/space/B/Esc) — separate listener so it also runs
+  // when focus is in the reader chrome
+  document.addEventListener("keydown", (e) => {
+    if (!S.reader) return;
+    const rd = S.reader;
+    const tag = (e.target.tagName || "").toLowerCase();
+    if (tag === "input" || tag === "textarea" || tag === "select") return;
+    if (e.key === "b" || e.key === "B") { toggleReaderBookmark(); return; }
+    if (e.key === "Escape") { e.preventDefault(); closeReader(); return; }
+    if (rd.mode !== "paged") return;
+    const fwd = rd.rtl ? "ArrowLeft" : "ArrowRight";
+    const back = rd.rtl ? "ArrowRight" : "ArrowLeft";
+    if (e.key === fwd || e.key === " " || e.key === "PageDown" || e.key === "ArrowDown") {
+      e.preventDefault(); $("#rd-zone-r")?.click();
+    } else if (e.key === back || e.key === "PageUp" || e.key === "ArrowUp") {
+      e.preventDefault(); $("#rd-zone-l")?.click();
+    }
+  });
+  await listen("server-changed", (v) => {
+    S.server = v;
+    renderServerPill();
+    if (S.tab === "browse") {
+      if (S.curSource) { renderListing(); fetchListing(true); }
+      else renderBrowse();
+    }
+    if (S.tab === "settings") renderSettings();
+    if (S.tab === "library") renderLibrary();
+    bindServerBanner();
+  });
+  await listen("downloads-changed", (jobs) => {
+    S.downloads.jobs = jobs || [];
+    renderNav();
+    if (S.tab === "downloads" && !S.manga && !S.reader) renderDownloads();
+  });
+  await listen("import-progress", (p) => {
+    S.importing = true;
+    S.importProgress = p;
+    updateImportProgressUi();
+    const el = $("#set-import-progress");
+    if (el && p) el.innerHTML = `<span class="spinner"></span> ${p.done}/${p.total} ${esc(p.label || "")}`;
+  });
+  await listen("tracker-pushed", (p) => {
+    if (p && !p.error) toast(`${p.service} updated: chapter ${p.chaptersRead}`);
+    else if (p?.error) toast(`Tracker update failed: ${p.error}`, { err: true });
+  });
+  await bootRefresh();
+  const settings = await invoke("get_settings").catch(() => null);
+  if (settings) {
+    S.settings = settings;
+    applyTheme(settings.theme || "system");
+    if (settings.checkUpdatesOnStart) {
+      invoke("check_for_updates").then((rel) => {
+        if (rel) toast(`TachiPi ${rel.version} is available — see Settings → About`);
+      }).catch(() => {});
+    }
+  }
+}
+document.addEventListener("DOMContentLoaded", () => {
+  boot().catch((e) => {
+    console.error(e);
+    $("#view-library").innerHTML = `<div class="empty"><div class="big">⚠</div><h3>Startup error</h3><p>${esc(e)}</p></div>`;
+    showView("library");
+  });
+});
+
+}

@@ -52,7 +52,7 @@ jobs:
           OVERRIDE: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          cur=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          cur=$(grep -m1 '^version' src-tauri/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
           if [ -n "${OVERRIDE// }" ]; then
             next=$(echo "$OVERRIDE" | tr -d 'v ')
             case "$next" in
@@ -74,10 +74,11 @@ jobs:
         run: |
           set -euo pipefail
           ver="${TAG#v}"
-          sed -i "s/^version = \".*\"/version = \"$ver\"/" Cargo.toml
+          sed -i "s/^version = \".*\"/version = \"$ver\"/" src-tauri/Cargo.toml
+          sed -i "s/\"version\": \".*\"/\"version\": \"$ver\"/" src-tauri/tauri.conf.json package.json
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Cargo.toml Cargo.lock
+          git add src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/tauri.conf.json package.json
           git commit -m "Release $TAG" || { echo "Nothing to commit (version already at $ver)"; }
           git tag "$TAG"
           git push origin HEAD:master
@@ -117,7 +118,7 @@ jobs:
         run: |
           $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ needs.tag.outputs.tag }}" } else { "${{ github.ref_name }}" }
           $ver = $tag.TrimStart('v')
-          $cargo = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
+          $cargo = (Select-String -Path src-tauri/Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
           if ($cargo -ne $ver) { throw "Cargo.toml version $cargo does not match tag $tag - bump Cargo.toml first (or use workflow_dispatch)" }
           Write-Host "Version $ver OK"
 
@@ -128,11 +129,20 @@ jobs:
           set -euo pipefail
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then tag="${{ needs.tag.outputs.tag }}"; else tag="${{ github.ref_name }}"; fi
           ver="${tag#v}"
-          cargo_ver=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          cargo_ver=$(grep -m1 '^version' src-tauri/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
           if [ "$cargo_ver" != "$ver" ]; then echo "::error::Cargo.toml version $cargo_ver does not match tag $tag - bump Cargo.toml first"; exit 1; fi
           echo "Version $ver OK"
 
+      - name: Set up Node (Tauri CLI)
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install frontend deps
+        run: npm install --ignore-scripts
+
       - name: Build release binary
+        working-directory: src-tauri
         run: cargo build --release --locked ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
 
       - name: Install Inno Setup (Windows installer)
@@ -152,8 +162,8 @@ jobs:
           $archiveBase = $env:ARCHIVE_NAME -replace '\.zip$', ''
           $stage = "dist/stage"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          # (Windows builds are native: no --target, binary at target/release/)
-          Copy-Item "target/release/$env:BINARY_NAME" "$stage/TachiPi.exe"
+          # (Windows builds are native: no --target, binary at src-tauri/target/release/)
+          Copy-Item "src-tauri/target/release/$env:BINARY_NAME" "$stage/TachiPi.exe"
           Copy-Item README.md $stage/
           $portableStage = "dist/TachiPi-$version-$archiveBase"
           New-Item -ItemType Directory -Force -Path $portableStage | Out-Null
@@ -177,13 +187,13 @@ jobs:
           # Portable tarball (unchanged).
           stage="dist/TachiPi-${version}-${archive_base}"
           mkdir -p "$stage"
-          cp "target/release/${BINARY_NAME}" "$stage/tachipi"
+          cp "src-tauri/target/${{ matrix.target }}/release/tachipi" "$stage/tachipi" 2>/dev/null || cp "src-tauri/target/release/tachipi" "$stage/tachipi"
           cp README.md "$stage/"
           tar -czf "TachiPi-${version}-${ARCHIVE_NAME}" -C dist "TachiPi-${version}-${archive_base}"
           # .deb with optional Suwayomi setup question (debconf).
           pkg="dist/debroot"
           mkdir -p "$pkg/DEBIAN" "$pkg/usr/bin" "$pkg/usr/share/applications" "$pkg/usr/share/doc/tachipi"
-          install -m 0755 "target/release/${BINARY_NAME}" "$pkg/usr/bin/tachipi"
+          install -m 0755 "src-tauri/target/release/tachipi" "$pkg/usr/bin/tachipi"
           install -m 0644 packaging/linux/tachipi.desktop "$pkg/usr/share/applications/tachipi.desktop"
           install -m 0644 README.md "$pkg/usr/share/doc/tachipi/README.md"
           sed -e "s/__VERSION__/${version}/g" -e "s/__ARCH__/amd64/g" packaging/linux/control > "$pkg/DEBIAN/control"
@@ -203,7 +213,7 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then tag="${{ needs.tag.outputs.tag }}"; else tag="${{ github.ref_name }}"; fi
           version="${tag#v}"
           archive_base="${ARCHIVE_NAME%.tar.gz}"
-          src_bin="target/${{ matrix.target }}/release/${BINARY_NAME}"
+          src_bin="src-tauri/target/${{ matrix.target }}/release/${BINARY_NAME}"
           # Portable tarball (unchanged).
           stage="dist/TachiPi-${version}-${archive_base}"
           mkdir -p "$stage"

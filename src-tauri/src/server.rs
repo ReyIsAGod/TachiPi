@@ -33,12 +33,10 @@ pub struct ServerManager {
     child: Arc<Mutex<Option<Child>>>,
     stop_requested: Arc<AtomicBool>,
     root: PathBuf,
-    ctx: egui::Context,
 }
 
-fn set(status: &Arc<Mutex<Status>>, ctx: &egui::Context, s: Status) {
+fn set(status: &Arc<Mutex<Status>>, s: Status) {
     *status.lock().unwrap() = s;
-    ctx.request_repaint();
 }
 
 fn find_java(install: &Path) -> Option<PathBuf> {
@@ -94,7 +92,6 @@ struct CountingReader<R> {
     total: u64,
     last: Instant,
     status: Arc<Mutex<Status>>,
-    ctx: egui::Context,
 }
 
 impl<R: Read> Read for CountingReader<R> {
@@ -104,25 +101,24 @@ impl<R: Read> Read for CountingReader<R> {
         if self.last.elapsed() > Duration::from_millis(250) {
             self.last = Instant::now();
             let f = if self.total > 0 { self.count as f32 / self.total as f32 } else { 0.0 };
-            set(&self.status, &self.ctx, Status::Installing { msg: "Unpacking…".into(), frac: 0.8 + 0.2 * f });
+            set(&self.status, Status::Installing { msg: "Unpacking…".into(), frac: 0.8 + 0.2 * f });
         }
         Ok(n)
     }
 }
 
 impl ServerManager {
-    pub fn new(ctx: egui::Context) -> Self {
+    pub fn new() -> Self {
         let root = dirs::data_dir().unwrap_or_else(|| ".".into()).join("TachiPi");
-        Self::with_root(root, ctx)
+        Self::with_root(root)
     }
 
-    pub fn with_root(root: PathBuf, ctx: egui::Context) -> Self {
+    pub fn with_root(root: PathBuf) -> Self {
         let m = Self {
             status: Arc::new(Mutex::new(Status::NotInstalled)),
             child: Arc::new(Mutex::new(None)),
             stop_requested: Arc::new(AtomicBool::new(false)),
             root,
-            ctx,
         };
         if m.installed() {
             *m.status.lock().unwrap() = Status::Stopped;
@@ -189,7 +185,7 @@ impl ServerManager {
             if let Ok(Some(code)) = c.try_wait() {
                 *slot = None;
                 if *self.status.lock().unwrap() == Status::Running {
-                    set(&self.status, &self.ctx, Status::Failed(format!("The extension server stopped unexpectedly ({code}). See {}", self.log_path().display())));
+                    set(&self.status, Status::Failed(format!("The extension server stopped unexpectedly ({code}). See {}", self.log_path().display())));
                 }
             }
         }
@@ -199,16 +195,16 @@ impl ServerManager {
         if matches!(self.status(), Status::Installing { .. } | Status::Starting | Status::Running) {
             return;
         }
-        set(&self.status, &self.ctx, Status::Installing { msg: "Preparing…".into(), frac: 0.0 });
-        let (status, ctx, root) = (self.status.clone(), self.ctx.clone(), self.root.clone());
+        set(&self.status, Status::Installing { msg: "Preparing…".into(), frac: 0.0 });
+        let (status, root) = (self.status.clone(), self.root.clone());
         std::thread::spawn(move || {
-            match do_install(&root, &status, &ctx) {
-                Ok(()) => set(&status, &ctx, Status::Stopped),
+            match do_install(&root, &status) {
+                Ok(()) => set(&status, Status::Stopped),
                 Err(e) => {
                     let _ = fs::remove_dir_all(root.join("suwayomi"));
                     let _ = fs::remove_dir_all(root.join("extract-tmp"));
                     let _ = fs::remove_file(root.join("download.part"));
-                    set(&status, &ctx, Status::Failed(format!("Install failed: {e}")));
+                    set(&status, Status::Failed(format!("Install failed: {e}")));
                 }
             }
         });
@@ -220,21 +216,21 @@ impl ServerManager {
             return;
         }
         if !self.installed() {
-            set(&self.status, &self.ctx, Status::NotInstalled);
+            set(&self.status, Status::NotInstalled);
             return;
         }
         self.stop_requested.store(false, Ordering::SeqCst);
-        set(&self.status, &self.ctx, Status::Starting);
-        let (status, ctx, child, stop) = (self.status.clone(), self.ctx.clone(), self.child.clone(), self.stop_requested.clone());
+        set(&self.status, Status::Starting);
+        let (status, child, stop) = (self.status.clone(), self.child.clone(), self.stop_requested.clone());
         let (install, data, log) = (self.install_dir(), self.data_dir(), self.log_path());
         let base = self.base_url();
         std::thread::spawn(move || {
             if is_up(&base) {
-                set(&status, &ctx, Status::Running);
+                set(&status, Status::Running);
                 return;
             }
             match spawn_server(&install, &data, &log) {
-                Err(e) => set(&status, &ctx, Status::Failed(format!("Could not start the server: {e}"))),
+                Err(e) => set(&status, Status::Failed(format!("Could not start the server: {e}"))),
                 Ok(c) => {
                     *child.lock().unwrap() = Some(c);
                     let started = Instant::now();
@@ -243,18 +239,18 @@ impl ServerManager {
                             return;
                         }
                         if is_up(&base) {
-                            set(&status, &ctx, Status::Running);
+                            set(&status, Status::Running);
                             return;
                         }
                         if let Some(c) = child.lock().unwrap().as_mut() {
                             if let Ok(Some(code)) = c.try_wait() {
                                 let tail = log_tail(&log);
-                                set(&status, &ctx, Status::Failed(format!("The server exited ({code}). {tail}")));
+                                set(&status, Status::Failed(format!("The server exited ({code}). {tail}")));
                                 return;
                             }
                         }
                         if started.elapsed() > Duration::from_secs(240) {
-                            set(&status, &ctx, Status::Failed(format!("The server did not start within 4 minutes. See {}", log.display())));
+                            set(&status, Status::Failed(format!("The server did not start within 4 minutes. See {}", log.display())));
                             return;
                         }
                         std::thread::sleep(Duration::from_millis(500));
@@ -272,7 +268,7 @@ impl ServerManager {
         }
         let s = if self.installed() { Status::Stopped } else { Status::NotInstalled };
         if !matches!(self.status(), Status::Installing { .. }) {
-            set(&self.status, &self.ctx, s);
+            set(&self.status, s);
         }
     }
 }
@@ -317,7 +313,7 @@ fn spawn_server(install: &Path, data: &Path, log: &Path) -> Result<Child> {
     Ok(cmd.spawn()?)
 }
 
-fn do_install(root: &Path, status: &Arc<Mutex<Status>>, ctx: &egui::Context) -> Result<()> {
+fn do_install(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
     let suffix = asset_suffix()?;
     let url = std::env::var("TACHIPI_SUWAYOMI_URL")
         .unwrap_or_else(|_| format!("https://github.com/Suwayomi/Suwayomi-Server/releases/download/{VERSION}/Suwayomi-Server-{VERSION}-{suffix}"));
@@ -346,7 +342,7 @@ fn do_install(root: &Path, status: &Arc<Mutex<Status>>, ctx: &egui::Context) -> 
             if last.elapsed() > Duration::from_millis(250) {
                 last = Instant::now();
                 let frac = if total > 0 { done as f32 / total as f32 * 0.8 } else { 0.0 };
-                set(status, ctx, Status::Installing { msg: format!("Downloading… {} / {} MB", done >> 20, total >> 20), frac });
+                set(status, Status::Installing { msg: format!("Downloading… {} / {} MB", done >> 20, total >> 20), frac });
             }
         }
         if total > 0 && done < total {
@@ -356,7 +352,7 @@ fn do_install(root: &Path, status: &Arc<Mutex<Status>>, ctx: &egui::Context) -> 
 
     // unpack into a temp folder, then move the single top-level folder into place (80% - 100%)
     fs::create_dir_all(&tmp)?;
-    set(status, ctx, Status::Installing { msg: "Unpacking…".into(), frac: 0.8 });
+    set(status, Status::Installing { msg: "Unpacking…".into(), frac: 0.8 });
     if url.ends_with(".zip") {
         let mut ar = zip::ZipArchive::new(File::open(&archive)?)?;
         let n = ar.len();
@@ -378,12 +374,12 @@ fn do_install(root: &Path, status: &Arc<Mutex<Status>>, ctx: &egui::Context) -> 
                 }
             }
             if i % 100 == 0 {
-                set(status, ctx, Status::Installing { msg: "Unpacking…".into(), frac: 0.8 + 0.2 * (i as f32 / n as f32) });
+                set(status, Status::Installing { msg: "Unpacking…".into(), frac: 0.8 + 0.2 * (i as f32 / n as f32) });
             }
         }
     } else {
         let f = File::open(&archive)?;
-        let rd = CountingReader { total: f.metadata()?.len(), inner: f, count: 0, last: Instant::now(), status: status.clone(), ctx: ctx.clone() };
+        let rd = CountingReader { total: f.metadata()?.len(), inner: f, count: 0, last: Instant::now(), status: status.clone() };
         let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(rd));
         ar.set_preserve_permissions(true);
         ar.unpack(&tmp)?;
@@ -410,7 +406,7 @@ mod tests {
     fn install_start_stop() {
         let root = std::env::temp_dir().join(format!("tachipi-srv-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        let m = ServerManager::with_root(root.clone(), egui::Context::default());
+        let m = ServerManager::with_root(root.clone());
         assert_eq!(m.status(), Status::NotInstalled);
         m.install();
         let t = Instant::now();
@@ -440,7 +436,7 @@ mod tests {
     fn installer_flag_roundtrip() {
         let root = std::env::temp_dir().join(format!("tachipi-flag-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        let m = ServerManager::with_root(root.clone(), egui::Context::default());
+        let m = ServerManager::with_root(root.clone());
         // Only assert absence when no system marker leaked in from a real install.
         if m.installer_setup_request().is_none() {
             fs::create_dir_all(&root).unwrap();
@@ -460,7 +456,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         std::env::set_var("TACHIPI_SUWAYOMI_URL", format!("https://github.com/Suwayomi/Suwayomi-Server/releases/download/{VERSION}/Suwayomi-Server-{VERSION}-windows-x64.zip"));
         let status = Arc::new(Mutex::new(Status::NotInstalled));
-        let r = do_install(&root, &status, &egui::Context::default());
+        let r = do_install(&root, &status);
         let inst = root.join("suwayomi");
         // On non-Windows hosts the final java lookup (java vs java.exe) is expected to complain.
         if cfg!(windows) { r.unwrap(); } else { assert!(r.is_err()); }

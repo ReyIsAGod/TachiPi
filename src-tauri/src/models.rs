@@ -1,0 +1,329 @@
+//! DTOs exchanged with the web frontend. Plain camelCase JSON; the frontend
+//! never touches the database or the network directly except via the image
+//! protocol (covered covers/pages) and these commands.
+
+use crate::db::{Category, Chapter, HistoryRow, LibManga, LibStats, Manga, RecentRow};
+use crate::source::{MangaEntry, SourceInfo};
+use crate::source::suwayomi::{ExtInfo, StoreInfo};
+use crate::server::Status as SrvStatus;
+use serde::Serialize;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibMangaDto {
+    pub id: i64,
+    pub title: String,
+    pub cover: String,
+    pub author: String,
+    pub artist: String,
+    pub genres: Vec<String>,
+    pub unread: i64,
+    pub total: i64,
+    pub last_read: i64,
+    pub added: i64,
+    pub latest_chapter: i64,
+    pub date_fetched: i64,
+    pub lib_order: i64,
+    pub category_id: i64,
+}
+
+impl From<&LibManga> for LibMangaDto {
+    fn from(m: &LibManga) -> Self {
+        Self {
+            id: m.id,
+            title: m.title.clone(),
+            cover: m.cover.clone().unwrap_or_default(),
+            author: m.author.clone(),
+            artist: m.artist.clone(),
+            genres: crate::logic::genre_tags(&m.genres),
+            unread: m.unread,
+            total: m.total,
+            last_read: m.last_read,
+            added: m.added,
+            latest_chapter: m.latest_chapter,
+            date_fetched: m.date_fetched,
+            lib_order: m.lib_order,
+            category_id: 0, // filled by the caller (needs the db)
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MangaDto {
+    pub id: i64,
+    pub source: String,
+    pub source_name: String,
+    pub key: String,
+    pub title: String,
+    pub cover: String,
+    pub description: String,
+    pub author: String,
+    pub artist: String,
+    pub genres: Vec<String>,
+    pub status: String,
+    pub favorite: bool,
+    pub hidden: bool,
+    pub category_id: i64,
+    pub auto_download: bool,
+    pub reader: Option<ReaderDto>,
+}
+
+impl From<&Manga> for MangaDto {
+    fn from(m: &Manga) -> Self {
+        Self {
+            id: m.id,
+            source: m.source.clone(),
+            source_name: String::new(), // filled by the caller
+            key: m.key.clone(),
+            title: m.title.clone(),
+            cover: m.cover.clone().unwrap_or_default(),
+            description: m.description.clone(),
+            author: m.author.clone(),
+            artist: m.artist.clone(),
+            genres: crate::logic::genre_tags(&m.genres),
+            status: m.status.clone(),
+            favorite: m.favorite,
+            hidden: m.hidden,
+            category_id: 0,
+            auto_download: false,
+            reader: None,
+        }
+    }
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ReaderDto {
+    pub mode: String,
+    pub rtl: bool,
+    pub dual: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChapterDto {
+    pub id: i64,
+    pub name: String,
+    pub scanlator: String,
+    pub date: i64,
+    pub read: bool,
+    pub last_page: i64,
+    pub bookmark: bool,
+    pub downloaded: bool,
+    pub queued: Option<String>, // "queued" | "failed"
+    pub progress: Option<String>, // "done/total" while running
+}
+
+impl From<&Chapter> for ChapterDto {
+    fn from(c: &Chapter) -> Self {
+        Self {
+            id: c.id,
+            name: c.name.clone(),
+            scanlator: c.scanlator.clone(),
+            date: c.date,
+            read: c.read,
+            last_page: c.last_page,
+            bookmark: c.bookmark,
+            downloaded: false,
+            queued: None,
+            progress: None,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CategoryDto {
+    pub id: i64,
+    pub name: String,
+    pub sort_order: i64,
+    pub count: i64,
+}
+
+impl From<&Category> for CategoryDto {
+    fn from(c: &Category) -> Self {
+        Self { id: c.id, name: c.name.clone(), sort_order: c.sort_order, count: 0 }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntryDto {
+    pub key: String,
+    pub title: String,
+    pub cover: String,
+    pub description: String,
+    pub author: String,
+    pub artist: String,
+    pub genres: Vec<String>,
+    pub status: String,
+    pub in_library: bool,
+}
+
+impl From<&MangaEntry> for EntryDto {
+    fn from(e: &MangaEntry) -> Self {
+        Self {
+            key: e.key.clone(),
+            title: e.title.clone(),
+            cover: e.cover.clone().unwrap_or_default(),
+            description: e.description.clone(),
+            author: e.author.clone(),
+            artist: e.artist.clone(),
+            genres: e.genres.clone(),
+            status: e.status.clone(),
+            in_library: false,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceDto {
+    pub id: String,
+    pub name: String,
+    pub lang: String,
+    pub latest: bool,
+    pub nsfw: bool,
+}
+
+impl From<&SourceInfo> for SourceDto {
+    fn from(s: &SourceInfo) -> Self {
+        Self { id: s.id.clone(), name: s.name.clone(), lang: s.lang.clone(), latest: s.latest, nsfw: s.nsfw }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListingDto {
+    pub entries: Vec<EntryDto>,
+    pub has_next: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtDto {
+    pub name: String,
+    pub pkg: String,
+    pub lang: String,
+    pub version: String,
+    pub installed: bool,
+    pub has_update: bool,
+    pub obsolete: bool,
+    pub nsfw: bool,
+}
+
+impl From<&ExtInfo> for ExtDto {
+    fn from(e: &ExtInfo) -> Self {
+        Self {
+            name: e.name.clone(), pkg: e.pkg.clone(), lang: e.lang.clone(), version: e.version.clone(),
+            installed: e.installed, has_update: e.has_update, obsolete: e.obsolete, nsfw: e.nsfw,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoreDto {
+    pub name: String,
+    pub url: String,
+}
+
+impl From<&StoreInfo> for StoreDto {
+    fn from(s: &StoreInfo) -> Self {
+        Self { name: s.name.clone(), url: s.url.clone() }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentDto {
+    pub manga_id: i64,
+    pub title: String,
+    pub cover: String,
+    pub kind: String,
+    pub label: String,
+    pub when: i64,
+}
+
+impl From<&RecentRow> for RecentDto {
+    fn from(r: &RecentRow) -> Self {
+        Self { manga_id: r.manga_id, title: r.title.clone(), cover: r.cover.clone().unwrap_or_default(), kind: r.kind.clone(), label: r.label.clone(), when: r.when }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryDto {
+    pub manga_id: i64,
+    pub title: String,
+    pub cover: String,
+    pub chapter: String,
+    pub read_at: i64,
+}
+
+impl From<&HistoryRow> for HistoryDto {
+    fn from(r: &HistoryRow) -> Self {
+        Self { manga_id: r.manga_id, title: r.title.clone(), cover: r.cover.clone().unwrap_or_default(), chapter: r.chapter.clone(), read_at: r.read_at }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatsDto {
+    pub series: i64,
+    pub chapters_read: i64,
+    pub chapters_total: i64,
+    pub unread: i64,
+    pub bookmarks: i64,
+    pub downloaded_chapters: i64,
+    pub categories: i64,
+    pub trackers_linked: i64,
+}
+
+impl From<&LibStats> for StatsDto {
+    fn from(s: &LibStats) -> Self {
+        Self {
+            series: s.series, chapters_read: s.chapters_read, chapters_total: s.chapters_total,
+            unread: s.unread, bookmarks: s.bookmarks, downloaded_chapters: s.downloaded_chapters,
+            categories: s.categories, trackers_linked: s.trackers_linked,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerDto {
+    pub state: String, // notInstalled | installing | stopped | starting | running | failed
+    pub message: String,
+    pub frac: f32,
+    pub installed: bool,
+    pub manage_server: bool,
+    pub base_url: String,
+    pub data_dir: String,
+    pub log_path: String,
+}
+
+impl ServerDto {
+    pub fn from_manager(mgr: &crate::server::ServerManager, manage: bool) -> Self {
+        let (state, message, frac) = match mgr.status() {
+            SrvStatus::NotInstalled => ("notInstalled".to_string(), String::new(), 0.0),
+            SrvStatus::Installing { msg, frac } => ("installing".to_string(), msg, frac),
+            SrvStatus::Stopped => ("stopped".to_string(), String::new(), 0.0),
+            SrvStatus::Starting => ("starting".to_string(), "Starting…".to_string(), 0.0),
+            SrvStatus::Running => ("running".to_string(), String::new(), 0.0),
+            SrvStatus::Failed(e) => ("failed".to_string(), e, 0.0),
+        };
+        Self {
+            state,
+            message,
+            frac,
+            installed: mgr.installed(),
+            manage_server: manage,
+            base_url: mgr.base_url(),
+            data_dir: mgr.data_dir().to_string_lossy().to_string(),
+            log_path: mgr.log_path().to_string_lossy().to_string(),
+        }
+    }
+}
+
