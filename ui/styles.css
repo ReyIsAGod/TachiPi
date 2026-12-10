@@ -398,6 +398,9 @@ img.cover-broken { display: none !important; }
 .keybind-row { align-items: flex-start; }
 .keybind-row > label { flex: 1; min-width: 220px; }
 .keybind-row > .btn { flex: 0 0 auto; min-width: 132px; justify-content: center; }
+/* Settings → Sync: QR pairing code (SVG scales losslessly). */
+.sync-qr { background: #fff; padding: 10px; border-radius: 10px; line-height: 0; flex: 0 0 auto; }
+.sync-qr svg { width: 172px; height: 172px; display: block; }
 
 
 /* ---------- stats ---------- */

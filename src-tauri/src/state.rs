@@ -5,6 +5,7 @@
 use crate::db::{self, Db};
 use crate::downloads::{self, Progress};
 use crate::server::{ServerManager, Status as SrvStatus};
+use crate::sync::{Status as SyncStatus, SyncManager};
 use crate::source::{mangadex::MangaDex, suwayomi::{self, Suwayomi}, Source, SourceInfo};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -35,6 +36,8 @@ pub struct AppState {
     pub dl_dir: Mutex<String>,
     pub server_url: Mutex<String>,
     pub manage_server: AtomicBool,
+    pub sync_m: SyncManager,
+    pub sync_enabled: AtomicBool,
     pub dl_queue: Mutex<Vec<DlJob>>,
     pub dl_paused: AtomicBool,
     pub dl_next_id: AtomicU64,
@@ -73,6 +76,14 @@ impl AppState {
         let dl_dir = db.setting("dl_dir").unwrap_or_else(|| default_downloads_dir().to_string_lossy().to_string());
         let manage = db.setting("manage_server").as_deref() != Some("0");
         let srv = ServerManager::new();
+        let sync_on = db.setting("sync_enabled").as_deref() == Some("1");
+        let sync_m = SyncManager::new();
+        sync_m.configure(
+            PathBuf::from(&dl_dir),
+            db.setting("sync_remotes").as_deref().unwrap_or("").split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect(),
+            db.setting("sync_device_name").unwrap_or_default(),
+        );
+        sync_m.set_share_files(db.setting("sync_share_files").as_deref() == Some("1"));
         let state = Arc::new(Self {
             dbtx: Arc::new(Mutex::new(db)),
             srv,
@@ -80,6 +91,8 @@ impl AppState {
             dl_dir: Mutex::new(dl_dir),
             server_url: Mutex::new(server_url),
             manage_server: AtomicBool::new(manage),
+            sync_m,
+            sync_enabled: AtomicBool::new(sync_on),
             dl_queue: Mutex::new(Vec::new()),
             dl_paused: AtomicBool::new(false),
             dl_next_id: AtomicU64::new(0),
@@ -106,6 +119,30 @@ impl AppState {
             state.srv.start();
         }
         state.spawn_server_watcher();
+        // Managed sync engine: only when the user enabled it in Settings.
+        // The installer may also opt in up front ("Enable built-in device
+        // sync on first launch"); consume that one-shot marker the same way.
+        let mut sync_now = sync_on;
+        if !state.sync_m.installed() {
+            if let Some(key) = state.sync_m.installer_setup_request() {
+                let already = {
+                    let db = state.dbtx.lock().unwrap();
+                    db.setting("installer_syncthing_key").as_deref() == Some(key.as_str())
+                };
+                if !already {
+                    state.dbtx.lock().unwrap().set_setting("installer_syncthing_key", &key);
+                    state.dbtx.lock().unwrap().set_setting("sync_enabled", "1");
+                    state.sync_enabled.store(true, AO::SeqCst);
+                    sync_now = true;
+                    state.sync_m.install();
+                }
+                state.sync_m.clear_installer_setup_requests();
+            }
+        }
+        if sync_now && state.sync_m.installed() {
+            state.sync_m.start();
+        }
+        state.spawn_sync_watcher();
         state
     }
 
@@ -151,6 +188,55 @@ impl AppState {
 }
 
 
+/// Current sync scope from the settings store (library / one extension /
+/// picked series). Selected ids are `source\u{1}title` canonical keys —
+/// the \u{1} separator can't appear in a downloaded-folder name, so it is
+/// safe inside the comma-joined setting.
+pub fn sync_scope(db: &Db) -> crate::syncdoc::Scope {
+    match db.setting("sync_scope_mode").as_deref().unwrap_or("library") {
+        "selected" => crate::syncdoc::Scope::Selected(crate::syncdoc::decode_selected(db.setting("sync_scope_selected").as_deref().unwrap_or(""))),
+        "extension" => crate::syncdoc::Scope::Extension(db.setting("sync_scope_extension").unwrap_or_default()),
+        _ => crate::syncdoc::Scope::Library,
+    }
+}
+
+/// Scope view for the SyncDto (picker data for the Settings page).
+pub fn sync_scope_view(state: &AppState) -> crate::models::SyncScopeView {
+    let db = state.db();
+    let scope = sync_scope(&db);
+    let mut sources: Vec<(String, String)> = vec![];
+    for m in db.all_manga() {
+        if m.favorite && !m.hidden && !sources.iter().any(|(s, _)| *s == m.source) {
+            // Prefer the live sources list, then the saved table.
+            let name = state
+                .sources
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|s| s.id == m.source)
+                .map(|s| s.name.clone())
+                .or_else(|| db.source_info(&m.source).map(|(n, _)| n))
+                .unwrap_or_else(|| m.source.clone());
+            sources.push((m.source.clone(), name));
+        }
+    }
+    let selected_names = scope
+        .selected()
+        .iter()
+        .filter_map(|canon| {
+            let (src, title) = canon.split_once('\u{1}')?;
+            Some((canon.clone(), format!("{title} ({src})")))
+        })
+        .collect();
+    crate::models::SyncScopeView {
+        kind: scope.kind().to_string(),
+        extension: scope.extension().to_string(),
+        selected: scope.selected(),
+        sources,
+        selected_names,
+    }
+}
+
 impl AppState {
     pub fn source_info(&self, id: &str) -> Option<SourceInfo> {
         // NOTE: never hold the sources guard (or a caller's db guard) across
@@ -172,6 +258,26 @@ impl AppState {
     pub fn source_display_name_with(&self, db: &Db, id: &str) -> String {
         let live = self.sources.lock().unwrap().clone();
         resolve_source_name(&live, db, id)
+    }
+
+    /// Source-id → downloads-folder-name map, built WITHOUT holding the db
+    /// guard (brief locks only) so sync closures can use it while a caller
+    /// holds `db` — `source_dir_name` re-locks db on fallback and would
+    /// deadlock there (std Mutex is not reentrant).
+    pub fn source_dir_names_map(&self) -> std::collections::HashMap<String, String> {
+        use std::collections::HashMap;
+        let mut map: HashMap<String, String> = HashMap::new();
+        {
+            let db = self.db();
+            for (id, name, lang) in db.all_sources() {
+                map.insert(id, format!("{} ({})", name, lang.to_uppercase()));
+            }
+        }
+        for s in self.sources.lock().unwrap().iter() {
+            map.insert(s.id.clone(), format!("{} ({})", s.name, s.lang.to_uppercase()));
+        }
+        map.insert("mangadex".into(), "MangaDex (EN)".into());
+        map
     }
 
     pub fn source_dir_name(&self, id: &str) -> Option<String> {
@@ -316,7 +422,13 @@ pub fn finish_download(state: &Arc<AppState>, id: u64, r: anyhow::Result<()>) {
             let cancelled = q[pos].prog.cancel.load(AO::SeqCst);
             match r {
                 Ok(()) => {
+                    let chid = q[pos].chapter_id;
                     q.remove(pos);
+                    // Downloaded-marker sync: stamp before releasing the queue lock path below.
+                    drop(q);
+                    state.db().sync_mark_downloaded(chid, true);
+                    pump_downloads(state.clone());
+                    return;
                 }
                 Err(_) if cancelled && state.dl_paused.load(AO::SeqCst) => {
                     q[pos].prog = Arc::new(Progress::default());
@@ -336,6 +448,9 @@ pub fn finish_download(state: &Arc<AppState>, id: u64, r: anyhow::Result<()>) {
     emit_jobs(&state.app, state);
     pump_downloads(state.clone());
 }
+
+/// After a background merge changed the DB, ask the frontend to refresh
+/// (library/progress views). Emitted by the sync watcher itself.
 
 /// Queues the given chapters of one series (skipping on-disk/queued ones).
 pub fn queue_chapter_rows(state: &AppState, m: &db::Manga, chs: Vec<db::Chapter>) -> anyhow::Result<usize> {
@@ -505,6 +620,65 @@ impl AppState {
                     let dto = crate::models::ServerDto::from_manager(&st.srv, manage);
                     let _ = st.app.emit("server-changed", serde_json::to_value(&dto).unwrap_or(serde_json::Value::Null));
                     last_install_emit = std::time::Instant::now();
+                }
+                last = cur;
+            }
+        });
+    }
+}
+
+// ---------- sync watcher ----------
+
+impl AppState {
+    /// Polls the managed sync engine like the server watcher: emits
+    /// `sync-changed` (throttled while installing), auto-starts after a
+    /// fresh install when sync is enabled.
+    pub fn spawn_sync_watcher(self: &Arc<Self>) {
+        let st = self.clone();
+        std::thread::spawn(move || {
+            let mut last = st.sync_m.status();
+            let mut last_emit = std::time::Instant::now();
+            let mut last_cycle = std::time::Instant::now() - std::time::Duration::from_secs(60);
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                st.sync_m.check();
+                let cur = st.sync_m.status();
+                let enabled = st.sync_enabled.load(AO::SeqCst);
+                if enabled && matches!(last, SyncStatus::Installing { .. }) && cur == SyncStatus::Stopped {
+                    st.sync_m.start();
+                }
+                // Metadata merge cycle (throttled): import the synced doc,
+                // merge last-write-wins, re-export our scoped view.
+                let mut merged = false;
+                // File-only cycle: also runs while the engine is down/failed
+                // (e.g. GUI port taken by a user-run Syncthing), so the
+                // document exists and stays current either way.
+                if enabled && last_cycle.elapsed() >= std::time::Duration::from_secs(2) {
+                    last_cycle = std::time::Instant::now();
+                    let (scope, dl_root) = {
+                        let db = st.db();
+                        (sync_scope(&db), PathBuf::from(st.dl_dir()))
+                    };
+                    let names = st.source_dir_names_map();
+                    let src_name = |sid: &str| -> String { names.get(sid).cloned().unwrap_or_else(|| sid.to_string()) };
+                    let db = st.db();
+                    match st.sync_m.sync_cycle(&db, &scope, &dl_root, src_name) {
+                        Ok(changed) => merged = changed,
+                        Err(_) => {}
+                    }
+                    if merged {
+                        use tauri::Emitter;
+                        let _ = st.app.emit("sync-merged", serde_json::json!({ "ok": true }));
+                    }
+                }
+                let state_changed = cur != last;
+                let progress_tick = matches!(cur, SyncStatus::Installing { .. } | SyncStatus::Starting)
+                    && last_emit.elapsed() >= std::time::Duration::from_millis(1000);
+                if state_changed || progress_tick {
+                    use tauri::Emitter;
+                    let dto = crate::models::SyncDto::from_manager(&st.sync_m, enabled, &sync_scope_view(&st));
+                    let _ = st.app.emit("sync-changed", serde_json::to_value(&dto).unwrap_or(serde_json::Value::Null));
+                    last_emit = std::time::Instant::now();
                 }
                 last = cur;
             }

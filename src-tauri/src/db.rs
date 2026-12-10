@@ -19,7 +19,9 @@ impl Db {
              CREATE TABLE manga_reader(manga_id INTEGER PRIMARY KEY REFERENCES manga(id) ON DELETE CASCADE, mode TEXT NOT NULL, rtl INTEGER NOT NULL, dual INTEGER NOT NULL);
              CREATE TABLE sources(id TEXT PRIMARY KEY, name TEXT NOT NULL, lang TEXT NOT NULL);
              CREATE TABLE tracker_link(manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, service TEXT NOT NULL, remote_id TEXT NOT NULL, remote_title TEXT DEFAULT '', PRIMARY KEY(manga_id, service));
-             CREATE TABLE IF NOT EXISTS user_stores(url TEXT PRIMARY KEY, added_at INTEGER DEFAULT 0);",
+             CREATE TABLE IF NOT EXISTS user_stores(url TEXT PRIMARY KEY, added_at INTEGER DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS sync_ts(kind TEXT NOT NULL, entity TEXT NOT NULL, field TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY(kind,entity,field));
+             CREATE TABLE IF NOT EXISTS sync_tombs(kind TEXT NOT NULL, entity TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY(kind,entity));",
         )
         .unwrap();
         Self(c)
@@ -234,7 +236,9 @@ impl Db {
                PRIMARY KEY(manga_id, service));
              CREATE TABLE IF NOT EXISTS category(
                id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, sort_order INTEGER DEFAULT 0);
-             CREATE TABLE IF NOT EXISTS user_stores(url TEXT PRIMARY KEY, added_at INTEGER DEFAULT 0);",
+             CREATE TABLE IF NOT EXISTS user_stores(url TEXT PRIMARY KEY, added_at INTEGER DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS sync_ts(kind TEXT NOT NULL, entity TEXT NOT NULL, field TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY(kind,entity,field));
+             CREATE TABLE IF NOT EXISTS sync_tombs(kind TEXT NOT NULL, entity TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY(kind,entity));",
         )?;
         // `CREATE TABLE IF NOT EXISTS` won't add columns to a chapter table created by an
         // older build, so bring existing databases up to date (bookmark is the first).
@@ -571,10 +575,17 @@ impl Db {
     }
 
     pub fn set_favorite(&self, id: i64, fav: bool) {
+        let t = now();
         let _ = self.0.execute(
             "UPDATE manga SET favorite=?, added_at=? WHERE id=?",
-            params![fav as i64, if fav { now() } else { 0 }, id],
+            params![fav as i64, if fav { t } else { 0 }, id],
         );
+        if let Some(m) = self.manga(id) {
+            self.sync_set_ts(&crate::syncdoc::canonical_id(&m.source, &m.title), "lib", t);
+            if !fav {
+                self.sync_add_tomb(&crate::syncdoc::canonical_id(&m.source, &m.title), t);
+            }
+        }
     }
 
     pub fn manga(&self, id: i64) -> Option<Manga> {
@@ -814,37 +825,50 @@ impl Db {
     }
 
     pub fn set_progress(&self, chapter_id: i64, page: i64, read: bool) {
+        let t = now();
         let _ = self.0.execute(
             "UPDATE chapter SET last_page=?, read=CASE WHEN ?=1 THEN 1 ELSE read END, read_at=? WHERE id=?",
-            params![page, read as i64, now(), chapter_id],
+            params![page, read as i64, t, chapter_id],
         );
+        if read {
+            self.sync_set_ts(&chapter_id.to_string(), "read", t);
+        }
     }
 
     pub fn mark_read(&self, chapter_id: i64, read: bool) {
+        let t = now();
         let _ = self.0.execute(
             "UPDATE chapter SET read=?, last_page=0, read_at=CASE WHEN ?=1 THEN ? ELSE read_at END WHERE id=?",
-            params![read as i64, read as i64, now(), chapter_id],
+            params![read as i64, read as i64, t, chapter_id],
         );
+        self.sync_set_ts(&chapter_id.to_string(), "read", t);
     }
 
     /// Marks many chapters at once. Does not touch read_at, so bulk changes don't flood History.
     pub fn mark_ids(&self, ids: &[i64], read: bool) {
+        let t = now();
         if let Ok(tx) = self.0.unchecked_transaction() {
             for id in ids {
                 let _ = tx.execute("UPDATE chapter SET read=?, last_page=0 WHERE id=?", params![read as i64, id]);
+                let _ = tx.execute(
+                    "INSERT INTO sync_ts(kind,entity,field,ts) VALUES('chapter',?,'read',?) ON CONFLICT(kind,entity,field) DO UPDATE SET ts=excluded.ts",
+                    params![id.to_string(), t],
+                );
             }
             let _ = tx.commit();
         }
     }
 
     pub fn mark_all(&self, manga_id: i64, read: bool) {
-        let _ = self.0.execute("UPDATE chapter SET read=?, last_page=0 WHERE manga_id=?", params![read as i64, manga_id]);
+        let ids: Vec<i64> = self.chapters(manga_id).iter().map(|c| c.id).collect();
+        self.mark_ids(&ids, read);
     }
 
     /// Bookmark/unbookmark one chapter. Deliberately independent of read state:
     /// bookmarking a read chapter (or an unread one) is allowed either way.
     pub fn set_bookmark(&self, chapter_id: i64, bookmark: bool) {
         let _ = self.0.execute("UPDATE chapter SET bookmark=? WHERE id=?", params![bookmark as i64, chapter_id]);
+        self.sync_set_ts(&chapter_id.to_string(), "bm", now());
     }
 
     /// Aggregate counts for the Stats page (visible library only — hidden excluded).
@@ -1123,6 +1147,136 @@ impl Db {
         let _ = self
             .0
             .execute("UPDATE manga SET auto_download=? WHERE id=?", params![on as i64, manga_id]);
+    }
+
+    // ---------- sync timestamps (sidecar; see syncdoc.rs) ----------
+
+    fn sync_set_ts(&self, entity: &str, field: &str, ts: i64) {
+        let kind = if field == "lib" { "series" } else { "chapter" };
+        let _ = self.0.execute(
+            "INSERT INTO sync_ts(kind,entity,field,ts) VALUES(?,?,?,?) ON CONFLICT(kind,entity,field) DO UPDATE SET ts=excluded.ts",
+            params![kind, entity, field, ts],
+        );
+    }
+
+    pub fn sync_add_tomb(&self, canon: &str, ts: i64) {
+        let _ = self.0.execute(
+            "INSERT INTO sync_tombs(kind,entity,ts) VALUES('series',?,?) ON CONFLICT(kind,entity) DO UPDATE SET ts=MAX(ts,excluded.ts)",
+            params![canon, ts],
+        );
+    }
+
+    pub fn sync_tombstones(&self) -> Vec<(String, i64)> {
+        let Ok(mut st) = self.0.prepare("SELECT entity,ts FROM sync_tombs WHERE kind='series'") else { return vec![] };
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)));
+        rows.map(|it| it.filter_map(|r| r.ok()).collect()).unwrap_or_default()
+    }
+
+    pub fn sync_lib_ts(&self, manga_id: i64) -> Option<i64> {
+        let Some(m) = self.manga(manga_id) else { return None };
+        self.sync_lib_ts_by_canon(&crate::syncdoc::canonical_id(&m.source, &m.title))
+    }
+
+    pub fn sync_lib_ts_by_canon(&self, canon: &str) -> Option<i64> {
+        self.0
+            .query_row("SELECT ts FROM sync_ts WHERE kind='series' AND entity=? AND field='lib'", [canon], |r| r.get::<_, i64>(0))
+            .ok()
+    }
+
+    /// (read_ts, bookmark_ts) per chapter id of one series.
+    pub fn sync_chapter_ts(&self, manga_id: i64) -> std::collections::HashMap<i64, (i64, i64)> {
+        let mut out = std::collections::HashMap::new();
+        for c in self.chapters(manga_id) {
+            let e = c.id.to_string();
+            let read_ts = self
+                .0
+                .query_row("SELECT ts FROM sync_ts WHERE kind='chapter' AND entity=? AND field='read'", [&e], |r| r.get::<_, i64>(0))
+                .unwrap_or(0);
+            let bm_ts = self
+                .0
+                .query_row("SELECT ts FROM sync_ts WHERE kind='chapter' AND entity=? AND field='bm'", [&e], |r| r.get::<_, i64>(0))
+                .unwrap_or(0);
+            out.insert(c.id, (read_ts, bm_ts));
+        }
+        out
+    }
+
+    pub fn sync_dl_ts(&self, _manga_id: i64, chapter_id: i64) -> Option<i64> {
+        self.0
+            .query_row(
+                "SELECT ts FROM sync_ts WHERE kind='chapter' AND entity=? AND field='dl'",
+                [chapter_id.to_string()],
+                |r| r.get::<_, i64>(0),
+            )
+            .ok()
+    }
+
+    pub fn sync_set_dl_ts(&self, _manga_id: i64, chapter_id: i64, ts: i64) {
+        self.sync_set_ts(&chapter_id.to_string(), "dl", ts);
+    }
+
+    /// Record a local chapter download/deletion with a fresh timestamp.
+    pub fn sync_mark_downloaded(&self, chapter_id: i64, _downloaded: bool) {
+        self.sync_set_ts(&chapter_id.to_string(), "dl", now());
+    }
+
+    pub fn sync_deleted_chapters(&self, _canon: &str) -> Vec<crate::syncdoc::TombRec> {
+        vec![]
+    }
+
+    pub fn canonical_manga_id_from_canon(&self, canon: &str) -> Option<i64> {
+        let (src, title) = canon.split_once('\u{1}')?;
+        self.canonical_manga_id(src, title)
+    }
+    pub fn sync_apply_read(&self, chapter_id: i64, read: bool, ts: i64) {
+        let _ = self.0.execute(
+            "UPDATE chapter SET read=?, last_page=CASE WHEN ?=1 THEN last_page ELSE 0 END, read_at=? WHERE id=?",
+            params![read as i64, read as i64, if read { ts } else { 0 }, chapter_id],
+        );
+        self.sync_set_ts(&chapter_id.to_string(), "read", ts);
+    }
+
+    pub fn sync_apply_bookmark(&self, chapter_id: i64, bookmark: bool, ts: i64) {
+        let _ = self.0.execute("UPDATE chapter SET bookmark=? WHERE id=?", params![bookmark as i64, chapter_id]);
+        self.sync_set_ts(&chapter_id.to_string(), "bm", ts);
+    }
+
+    pub fn sync_set_favorite(&self, manga_id: i64, fav: bool, ts: i64) {
+        let _ = self.0.execute(
+            "UPDATE manga SET favorite=?, added_at=? WHERE id=?",
+            params![fav as i64, if fav { ts } else { 0 }, manga_id],
+        );
+        if let Some(m) = self.manga(manga_id) {
+            let canon = crate::syncdoc::canonical_id(&m.source, &m.title);
+            self.sync_set_ts(&canon, "lib", ts);
+            if !fav {
+                self.sync_add_tomb(&canon, ts);
+            }
+        }
+    }
+
+    pub fn sync_insert_series(&self, s: &crate::syncdoc::SeriesRec) -> Result<i64> {
+        let id = self.0.query_row(
+            "INSERT INTO manga(source,key,title,cover,favorite,added_at) VALUES(?,?,?,?,1,?) RETURNING id",
+            params![s.source, s.key, s.title, s.cover, s.lib_ts],
+            |r| r.get::<_, i64>(0),
+        )?;
+        let canon = crate::syncdoc::canonical_id(&s.source, &s.title);
+        self.sync_set_ts(&canon, "lib", s.lib_ts);
+        for ch in &s.chapters {
+            let _ = self.0.execute(
+                "INSERT OR IGNORE INTO chapter(manga_id,key,name,scanlator,read,bookmark) VALUES(?,?,?,?,?,?)",
+                params![id, ch.key, ch.name, ch.scanlator, ch.read as i64, ch.bookmark as i64],
+            );
+        }
+        Ok(id)
+    }
+
+    pub fn sync_update_series_meta(&self, manga_id: i64, s: &crate::syncdoc::SeriesRec) {
+        let _ = self.0.execute(
+            "UPDATE manga SET key=CASE WHEN ?<>'' THEN ? ELSE key END, title=CASE WHEN ?<>'' THEN ? ELSE title END, cover=COALESCE(?,cover) WHERE id=?",
+            params![s.key, s.key, s.title, s.title, s.cover, manga_id],
+        );
     }
 
 }

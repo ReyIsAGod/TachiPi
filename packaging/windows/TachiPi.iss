@@ -35,10 +35,12 @@ Name: "{autodesktop}\TachiPi"; Filename: "{app}\TachiPi.exe"; Tasks: desktopicon
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Shortcuts:"; Flags: unchecked
 Name: "suwayomi"; Description: "Set up Suwayomi-Server on first launch (downloads ~330 MB with its Java runtime; enables Tachiyomi extensions)"; GroupDescription: "Extension server (optional):"; Flags: unchecked
+Name: "syncthing"; Description: "Enable built-in device sync on first launch (downloads the ~15 MB Syncthing engine; syncs the downloads folder with Android)"; GroupDescription: "Sync (optional):"; Flags: unchecked
 
 [UninstallDelete]
 ; User data (library, downloads folder choice) lives outside the install dir and is kept.
 Type: files; Name: "{localappdata}\TachiPi\setup-suwayomi.flag"
+Type: files; Name: "{localappdata}\TachiPi\setup-syncthing.flag"
 
 [Run]
 Filename: "{app}\TachiPi.exe"; Description: "Launch TachiPi"; Flags: nowait postinstall skipifsilent
@@ -53,10 +55,18 @@ var
   FlagPath: String;
   Key: String;
 begin
-  if (CurStep = ssPostInstall) and WizardIsTaskSelected('suwayomi') then begin
-    FlagPath := ExpandConstant('{localappdata}\TachiPi\setup-suwayomi.flag');
-    ForceDirectories(ExtractFileDir(FlagPath));
-    Key := 'windows:' + '{#AppVersion}' + ':' + IntToStr(GetTickCount64);
-    SaveStringToFile(FlagPath, Key, False);
+  if CurStep = ssPostInstall then begin
+    if WizardIsTaskSelected('suwayomi') then begin
+      FlagPath := ExpandConstant('{localappdata}\TachiPi\setup-suwayomi.flag');
+      ForceDirectories(ExtractFileDir(FlagPath));
+      Key := 'windows:' + '{#AppVersion}' + ':' + IntToStr(GetTickCount64);
+      SaveStringToFile(FlagPath, Key, False);
+    end;
+    if WizardIsTaskSelected('syncthing') then begin
+      FlagPath := ExpandConstant('{localappdata}\TachiPi\setup-syncthing.flag');
+      ForceDirectories(ExtractFileDir(FlagPath));
+      Key := 'windows:' + '{#AppVersion}' + ':' + IntToStr(GetTickCount64);
+      SaveStringToFile(FlagPath, Key, False);
+    end;
   end;
 end;
