@@ -1050,7 +1050,9 @@ function renderManga() {
           ${!m.hidden ? `<button class="btn" id="m-hide" ${S.hiddenHasPin ? "" : "disabled"} title="${S.hiddenHasPin ? "Hide in the locked Hidden section (downloads untouched)" : "Set a PIN in the Hidden tab first"}">🙈 Hide</button>` : ""}
         </div>
         <div id="m-remove-box"></div>
-        ${m.description ? `<div class="desc">${esc(m.description).replace(/\n/g, "<br>")}</div>` : ""}
+      </div>
+    </div>
+    ${m.description ? `<div class="desc">${esc(m.description).replace(/\n/g, "<br>")}</div>` : ""}
         <div class="detail-grid">
           <div class="detail-cell"><div class="k">Reader</div><div class="v">${esc(readerSummary(m, S.defaults))}</div>
             ${m.reader ? `<button class="btn small ghost" id="m-reader-reset" style="margin-top:6px">Reset to defaults</button>` : `<div class="faint small" style="margin-top:4px">change inside the reader to remember per-series settings</div>`}</div>
@@ -1067,8 +1069,6 @@ function renderManga() {
             <button class="btn small" id="m-migrate">Migrate to another source…</button>
             <div class="faint small" style="margin-top:5px">carries library, progress, bookmarks & trackers</div></div>
         </div>
-      </div>
-    </div>
     <div class="section-title">${S.chapters.length} chapters
       <div class="search-box" style="margin-left:auto"><input type="search" id="m-ch-q" placeholder="Search chapters by number or name…" value="${esc(S.chapterQuery || "")}" style="width:260px"></div>
       <label class="chk" style="font-weight:500"><input type="checkbox" id="m-bm-only" ${S.bookmarkedOnly ? "checked" : ""}> 🔖 Bookmarked only (${bookmarkedCount})</label>
