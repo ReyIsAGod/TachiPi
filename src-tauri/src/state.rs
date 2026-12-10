@@ -450,6 +450,7 @@ impl AppState {
         let st = self.clone();
         std::thread::spawn(move || {
             let mut last = st.srv.status();
+            let mut last_install_emit = std::time::Instant::now();
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(500));
                 st.srv.check();
@@ -458,10 +459,18 @@ impl AppState {
                 if manage && matches!(last, SrvStatus::Installing { .. }) && cur == SrvStatus::Stopped {
                     st.srv.start();
                 }
-                if cur != last || matches!(cur, SrvStatus::Installing { .. } | SrvStatus::Starting) {
+                // Installing emits every 500ms drove a full view re-render on
+                // every tick (the visible "page refreshing" while Suwayomi
+                // downloaded). Throttle progress ticks to ~1s and emit
+                // immediately on real state changes.
+                let state_changed = cur != last;
+                let progress_tick = matches!(cur, SrvStatus::Installing { .. } | SrvStatus::Starting)
+                    && last_install_emit.elapsed() >= std::time::Duration::from_millis(1000);
+                if state_changed || progress_tick {
                     use tauri::Emitter;
                     let dto = crate::models::ServerDto::from_manager(&st.srv, manage);
                     let _ = st.app.emit("server-changed", serde_json::to_value(&dto).unwrap_or(serde_json::Value::Null));
+                    last_install_emit = std::time::Instant::now();
                 }
                 last = cur;
             }
