@@ -31,7 +31,27 @@ input, select, textarea { font-family: inherit; }
   background: var(--bg-2); border-bottom: 1px solid var(--border); -webkit-user-select: none; user-select: none; flex: 0 0 auto; }
 .tb-left { display: flex; align-items: center; gap: 10px; }
 .tb-brand { display: flex; align-items: baseline; gap: 7px; }
-.tb-logo { font-size: 16px; }
+.tb-logo { display: inline-flex; align-items: center; line-height: 0; }
+.ic { width: 18px; height: 18px; fill: currentColor; stroke: none; flex: 0 0 auto; vertical-align: -3px; }
+.ic-sm { width: 14px; height: 14px; }
+.ic-xs { width: 12px; height: 12px; vertical-align: -2px; }
+.ic-hero { width: 44px; height: 44px; }
+.ic-faint { color: var(--faint); opacity: .75; }
+.banner-ic { display: inline-flex; align-items: center; color: var(--text); }
+.banner-ic .ic { width: 22px; height: 22px; }
+.thumb-fallback { display: flex; align-items: center; justify-content: center; color: var(--faint); }
+.manga-cover-fallback { display: flex; align-items: center; justify-content: center; }
+.badge.lib .ic { width: 12px; height: 12px; vertical-align: -2px; }
+.bm-mark { display: inline-flex; align-items: center; margin-left: 6px; color: var(--warn); vertical-align: -3px; }
+.bm-mark .ic { width: 14px; height: 14px; }
+.menu-ic { display: inline-flex; align-items: center; flex: 0 0 auto; }
+.menu-ic .ic { width: 18px; height: 18px; }
+.reader-error-ic { display: inline-flex; }
+.reader-error .ic { fill: currentColor; }
+.lock-icon { display: flex; justify-content: center; }
+.section-title .ic { width: 18px; height: 18px; }
+.set-section h2 .ic { width: 18px; height: 18px; }
+.tag .ic { vertical-align: -2px; }
 .tb-name { font-weight: 700; font-size: 15px; letter-spacing: .2px; }
 .tb-version { color: var(--faint); font-size: 11px; }
 .tb-drag { flex: 1; height: 100%; }
