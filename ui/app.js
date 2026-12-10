@@ -1397,19 +1397,11 @@ function renderGlobalHits(back, hits) {
 }
 
 /* ---- downloads view ---- */
-function renderDownloads() {
-  const root = $("#view-downloads");
+function downloadsBodyHtml() {
   const d = S.downloads;
-  root.innerHTML = `
-    <div class="view-head"><h1>Downloads</h1>
-      <button class="btn" id="dl-pause">${icon(d.paused ? "play" : "pause")} ${d.paused ? "Resume" : "Pause"}</button>
-      <button class="btn danger" id="dl-cancel-all">Cancel all</button>
-      <div class="spacer"></div>
-      <span class="subtitle">Saving to <span class="code">${esc(d.dlDir || "")}</span></span>
-    </div>
-    ${d.jobs.length === 0
-      ? `<div class="empty"><div class="big">⬇</div><h3>No active downloads</h3><p>Queue chapters from a series page.</p></div>`
-      : `<div class="list">${d.jobs.map((j) => `
+  return d.jobs.length === 0
+    ? `<div class="empty"><div class="big">⬇</div><h3>No active downloads</h3><p>Queue chapters from a series page.</p></div>`
+    : `<div class="list">${d.jobs.map((j) => `
         <div class="row">
           <div class="row-main">
             <strong>${esc(j.mangaTitle)}</strong>
@@ -1423,14 +1415,31 @@ function renderDownloads() {
           </div>
           ${j.state === "failed" ? `<button class="btn small" data-dl-retry="${j.id}">Retry</button>` : ""}
           <button class="btn small danger" data-dl-cancel="${j.id}">Cancel</button>
-        </div>`).join("")}</div>`}`;
+        </div>`).join("")}</div>`;
+}
+function bindDownloadsBody(scope) {
+  const root = scope || $("#view-downloads");
+  if (!root) return;
+  root.querySelectorAll("[data-dl-cancel]").forEach((b) => b.onclick = async () => { await invoke("cancel_download", { id: +b.dataset.dlCancel }); refreshDownloads(); });
+  root.querySelectorAll("[data-dl-retry]").forEach((b) => b.onclick = async () => { await invoke("retry_download", { id: +b.dataset.dlRetry }); refreshDownloads(); });
+}
+function renderDownloads() {
+  const root = $("#view-downloads");
+  const d = S.downloads;
+  root.innerHTML = `
+    <div class="view-head"><h1>Downloads</h1>
+      <button class="btn" id="dl-pause">${icon(d.paused ? "play" : "pause")} ${d.paused ? "Resume" : "Pause"}</button>
+      <button class="btn danger" id="dl-cancel-all">Cancel all</button>
+      <div class="spacer"></div>
+      <span class="subtitle">Saving to <span class="code">${esc(d.dlDir || "")}</span></span>
+    </div>
+    <div id="dl-body">${downloadsBodyHtml()}</div>`;
   $("#dl-pause", root).onclick = async () => {
     await invoke("set_downloads_paused", { paused: !S.downloads.paused });
     refreshDownloads();
   };
   $("#dl-cancel-all", root).onclick = async () => { await invoke("cancel_all_downloads"); refreshDownloads(); };
-  root.querySelectorAll("[data-dl-cancel]").forEach((b) => b.onclick = async () => { await invoke("cancel_download", { id: +b.dataset.dlCancel }); refreshDownloads(); });
-  root.querySelectorAll("[data-dl-retry]").forEach((b) => b.onclick = async () => { await invoke("retry_download", { id: +b.dataset.dlRetry }); refreshDownloads(); });
+  bindDownloadsBody(root);
 }
 async function refreshDownloads() {
   try {
@@ -2251,6 +2260,7 @@ async function renderSettings() {
     </div>`;
   }).join("");
   const srv = S.server || {};
+  const syn = S.sync || {};
   root.innerHTML = `
     <div class="view-head"><h1>Settings</h1></div>
     <div class="set-section"><h2>${icon("browse", { cls: "ic" })} Sidebar</h2>
@@ -2275,6 +2285,11 @@ async function renderSettings() {
       <p class="hint">Pin sources on the Browse page (pin icon) to keep them at the top of the source list. Turn this on to only show global-search results from pinned sources.</p>
       <div class="field"><label class="chk"><input type="checkbox" id="set-only-pinned" ${S.onlyPinnedSearch ? "checked" : ""}> Only pinned sources in global search</label>
       <span class="faint small">${S.pinnedSources.size} pinned</span></div>
+    </div>
+    <div class="set-section"><h2>${icon("sync")} Sync with other devices</h2>
+      <p class="hint">TachiPi can run a built-in Syncthing engine in the background (downloaded once, about 15&nbsp;MB) and keep your downloads folder in sync with Android or another computer — no separate sync tool to install. It runs only while TachiPi is open, on this computer only.</p>
+      <div class="field"><label class="chk"><input type="checkbox" id="set-sync-enabled" ${s.syncEnabled ? "checked" : ""}> Run the built-in sync engine</label></div>
+      <div id="set-sync-body">${syncSettingsHtml(syn, s)}</div>
     </div>
     <div id="settings-tail"></div>`;
   $("#settings-tail", root).innerHTML = settingsTailHtml(s);
@@ -2366,6 +2381,53 @@ function serverSettingsHtml(srv, s) {
     <input type="text" id="set-server-url" value="${esc(s.server || "http://127.0.0.1:4567")}" style="flex:1;max-width:380px">
     <button class="btn small primary" id="set-server-save">Save & reconnect</button></div>
     <p class="hint">Status: <span style="color:${color}">${esc(st)}</span> — your own Suwayomi-Server must be running at this URL.</p>`;
+}
+function syncSettingsHtml(sy, s) {
+  const stTxt = { notInstalled: "Not installed", installing: sy.message || "Installing…", stopped: "Stopped", starting: "Starting…", running: "Running", failed: sy.message || "Failed" }[sy.state] || sy.state || "—";
+  const color = sy.state === "running" ? "var(--good)" : sy.state === "failed" ? "var(--bad)" : ["installing", "starting"].includes(sy.state) ? "var(--warn)" : "var(--muted)";
+  if (!s.syncEnabled) return `<p class="hint">Turn on “Run the built-in sync engine” above to set this up. On the other device, install the Syncthing app, then scan the QR code below (or paste that device's ID).</p>`;
+  const remotes = (s.syncRemotes || "").split(",").map((x) => x.trim()).filter(Boolean);
+  const live = sy.devices || [];
+  const rows = remotes.map((id) => {
+    const d = live.find((x) => x.id.toLowerCase() === id.toLowerCase());
+    const seat = d && d.onFolder ? "Sharing sync data" : d ? "" : "";
+    const files = d && d.onFiles ? " + chapter files" : "";
+    return `<div class="field"><label>${esc(d?.name || "Remote device")}</label><span class="code" style="flex:1;max-width:420px;overflow:hidden;text-overflow:ellipsis">${esc(id)}</span><span class="faint small">${d ? (d.connected ? "Connected" : "Not connected") : sy.state === "running" ? "Not connected" : ""}${seat || files ? ` · ${esc(seat + files)}` : ""}</span><button class="btn small danger" data-sync-del="${esc(id)}" title="Remove this device">Remove</button></div>`;
+  }).join("");
+  const mode = s.syncScopeMode || "library";
+  const extOpts = (sy.sourcesInLibrary || []).map(([id, name]) => `<option value="${esc(id)}" ${(s.syncScopeExtension || "") === id ? "selected" : ""}>${esc(name)}</option>`).join("");
+  const selNames = sy.selectedNames || [];
+  const selList = selNames.length ? `<div class="field"><label>Selected series</label><span class="faint small">${selNames.map(([, n]) => esc(n)).join(", ")}</span></div>` : "";
+  return `
+    <div class="field"><label>Status</label><span style="color:${color}">${esc(stTxt)}</span>
+      ${sy.state === "installing" ? `<div class="progress" style="flex:1;max-width:300px"><div style="width:${Math.round((sy.frac || 0) * 100)}%"></div></div>` : ""}</div>
+    <div class="field"><label></label>
+      ${sy.state === "notInstalled" ? `<button class="btn primary small" id="set-sync-install">Download and set up (about 15 MB)</button>` : ""}
+      ${sy.state === "stopped" ? `<button class="btn small" id="set-sync-start">Start</button>` : ""}
+      ${sy.state === "running" ? `<button class="btn small" id="set-sync-stop">Stop</button><button class="btn small" id="set-sync-restart">Restart</button>` : ""}
+      ${sy.state === "failed" ? (sy.installed ? `<button class="btn small" id="set-sync-start">Start</button>` : `<button class="btn small primary" id="set-sync-install">Download and set up (about 15 MB)</button>`) : ""}
+    </div>
+    <div class="field"><label>This device</label><input type="text" id="set-sync-name" value="${esc(s.syncDeviceName || "")}" placeholder="This computer" style="max-width:220px">
+      <button class="btn small" id="set-sync-name-save">Save name</button></div>
+    <div class="field"><label>Device ID</label><span class="code" style="flex:1;max-width:460px;overflow-wrap:anywhere">${esc(sy.deviceId || "")}</span>
+      <button class="btn small" id="set-sync-copy">Copy</button></div>
+    ${sy.qrSvg ? `<div class="field"><label>Scan to pair</label><div class="sync-qr">${sy.qrSvg}</div><span class="faint small">In the Syncthing app on the other device: ⋮ → Add remote device → scan this.</span></div>` : ""}
+    <p class="hint">Syncs library membership, read progress, bookmarks and which chapters are downloaded (last change wins) — chapter files themselves stay on each device unless you turn sharing on below. On the other device accept folder “tachipi-sync”.</p>
+    <div class="field"><label>Share</label>
+      <div class="seg" id="set-sync-scope">
+        <button class="${mode === "library" ? "active" : ""}" data-scope="library">Whole library</button>
+        <button class="${mode === "extension" ? "active" : ""}" data-scope="extension">One extension</button>
+        <button class="${mode === "selected" ? "active" : ""}" data-scope="selected">Specific series</button>
+      </div></div>
+    ${mode === "extension" ? `<div class="field"><label>Extension</label><select id="set-sync-ext" style="flex:1;max-width:380px">${extOpts || `<option value="">(no library series yet)</option>`}</select></div>` : ""}
+    ${mode === "selected" ? `<div class="field"><label>Pick series</label><input type="search" id="set-sync-sel-q" placeholder="Filter library…" style="flex:1;max-width:300px"><button class="btn small" id="set-sync-sel-add-toggle">Add series…</button></div><div id="set-sync-sel-list"></div>${selList}` : ""}
+    <div class="field"><label class="chk"><input type="checkbox" id="set-sync-files" ${s.syncShareFiles ? "checked" : ""}> Also sync downloaded chapter files (large!)</label></div>
+    <div class="field"><label>Downloads folder</label><span class="code">${esc(sy.folderPath || s.dlDir || "")}</span><span class="faint small">${esc(sy.folderState || "")}</span></div>
+    <div class="field"><label>Add device</label>
+      <input type="text" id="set-sync-addid" placeholder="XXXXXXX-XXXXXXX-… (or scan the QR above)" style="flex:1;max-width:380px">
+      <button class="btn small primary" id="set-sync-add">Pair device</button></div>
+    ${rows}
+    <div class="field"><label>Log file</label><span class="code">${esc(sy.logPath || "")}</span></div>`;
 }
 function hiddenPinSettingsHtml(s) {
   if (s.hasHiddenPin) {
@@ -2544,6 +2606,14 @@ function bindSettings(root) {
     const picked = await pickFolder(dlDirInput?.value || "").catch(() => null);
     if (picked) { dlDirInput.value = picked; dlDirInput.dispatchEvent(new Event("change")); }
   });
+  $("#set-sync-enabled", root)?.addEventListener("change", async (e) => {
+    await set("sync_enabled", e.target.checked ? "1" : "0");
+    if (S.settings) S.settings.syncEnabled = e.target.checked;
+    // Section-only refresh (the checkbox itself stays put — no page reload).
+    const body = $("#set-sync-body", root);
+    if (body) { body.innerHTML = syncSettingsHtml(S.sync || {}, S.settings || {}); bindSyncButtons(root); }
+  });
+  bindSyncButtons(root);
   $("#set-cbz", root)?.addEventListener("change", (e) => set("dl_cbz", e.target.checked ? "1" : "0"));
   $("#set-autodl", root)?.addEventListener("change", (e) => {
     set("auto_download", e.target.checked ? "1" : "0");
@@ -2560,6 +2630,103 @@ function bindSettings(root) {
   });
   bindSettingsTail(root, set);
 }
+async function syncApplyScope(mode, extension, selected) {
+  const dto = await invoke("sync_set_scope", { mode, extension, selected });
+  if (dto && S.sync) S.sync = dto;
+  if (S.settings) {
+    S.settings.syncScopeMode = mode;
+    S.settings.syncScopeExtension = extension;
+    S.settings.syncScopeSelected = selected.join(",");
+  }
+}
+function refreshSyncSection(root) {
+  const body = $("#set-sync-body", root);
+  if (!body) { renderSettings(); return; }
+  body.innerHTML = syncSettingsHtml(S.sync || {}, S.settings || {});
+  bindSyncButtons(root);
+}
+function bindSyncButtons(root) {
+  $("#set-sync-scope", root)?.addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-scope]"); if (!b) return;
+    const mode = b.dataset.scope;
+    const ext = $("#set-sync-ext", root)?.value || S.settings?.syncScopeExtension || "";
+    const sel = (S.settings?.syncScopeSelected || "").split(",").map((x) => x.trim()).filter(Boolean);
+    await syncApplyScope(mode, ext, sel);
+    refreshSyncSection(root);
+  });
+  $("#set-sync-ext", root)?.addEventListener("change", async (e) => {
+    const sel = (S.settings?.syncScopeSelected || "").split(",").map((x) => x.trim()).filter(Boolean);
+    await syncApplyScope("extension", e.target.value, sel);
+    toast("Sync scope updated");
+  });
+  const selToggle = $("#set-sync-sel-add-toggle", root);
+  const selList = $("#set-sync-sel-list", root);
+  if (selToggle && selList) {
+    selToggle.addEventListener("click", async () => {
+      if (selList.dataset.open === "1") { selList.innerHTML = ""; selList.dataset.open = ""; return; }
+      selList.dataset.open = "1";
+      const lib = S.library && S.library.length ? S.library : (await invoke("get_library").catch(() => [])) || [];
+      const picked = new Set(((S.settings?.syncScopeSelected || "").split(",").map((x) => x.trim()).filter(Boolean)));
+      const q = ($("#set-sync-sel-q", root)?.value || "").toLowerCase();
+      selList.innerHTML = lib.filter((m) => !q || m.title.toLowerCase().includes(q)).slice(0, 60).map((m) => {
+        const canon = `${(m.source || "").toLowerCase()}\u0001${m.title.toLowerCase()}`.replace("\u0001", ";");
+        return `<label class="chk" style="display:block"><input type="checkbox" data-sync-sel="${esc(canon)}" ${picked.has(canon) ? "checked" : ""}> ${esc(m.title)}</label>`;
+      }).join("") || `<p class="hint">No series match.</p>`;
+    });
+    $("#set-sync-sel-q", root)?.addEventListener("input", () => { selToggle.click(); });
+    selList.addEventListener("change", async (e) => {
+      const cb = e.target.closest("[data-sync-sel]"); if (!cb) return;
+      const canon = cb.dataset.syncSel;
+      const cur = new Set(((S.settings?.syncScopeSelected || "").split(",").map((x) => x.trim()).filter(Boolean)));
+      if (cb.checked) cur.add(canon); else cur.delete(canon);
+      await syncApplyScope("selected", S.settings?.syncScopeExtension || "", [...cur]);
+    });
+  }
+  $("#set-sync-files", root)?.addEventListener("change", async (e) => {
+    await invoke("sync_set_share_files", { on: e.target.checked });
+    if (S.settings) S.settings.syncShareFiles = e.target.checked;
+    toast(e.target.checked ? "Chapter files will sync too (in-scope series only)" : "Chapter files stay on this device");
+    refreshSyncSection(root);
+  });
+  $("#set-sync-install", root)?.addEventListener("click", async () => { await invoke("sync_install"); toast("Setting up the sync engine…"); });
+  $("#set-sync-start", root)?.addEventListener("click", async () => { await invoke("sync_start"); });
+  $("#set-sync-stop", root)?.addEventListener("click", async () => { await invoke("sync_stop"); });
+  $("#set-sync-restart", root)?.addEventListener("click", async () => { await invoke("sync_restart"); });
+  $("#set-sync-copy", root)?.addEventListener("click", async () => {
+    const id = S.sync?.deviceId || "";
+    try { await navigator.clipboard.writeText(id); toast("Device ID copied"); }
+    catch { toast(id, {}); }
+  });
+  $("#set-sync-name-save", root)?.addEventListener("click", async () => {
+    const v = $("#set-sync-name", root)?.value.trim() || "";
+    await invoke("set_setting", { key: "sync_device_name", value: v });
+    if (S.settings) S.settings.syncDeviceName = v;
+    toast("Device name saved");
+  });
+  $("#set-sync-add", root)?.addEventListener("click", async () => {
+    const inp = $("#set-sync-addid", root);
+    const id = (inp?.value || "").trim();
+    if (!id) return;
+    try {
+      const canon = await invoke("sync_add_device", { deviceId: id });
+      if (S.settings) {
+        const cur = (S.settings.syncRemotes || "").split(",").map((x) => x.trim()).filter(Boolean);
+        if (canon && !cur.some((x) => x.toLowerCase() === canon.toLowerCase())) cur.push(canon);
+        S.settings.syncRemotes = cur.join(",");
+      }
+      if (inp) inp.value = "";
+      toast("Device paired — accept this computer on the other device, then accept folder tachipi-sync there");
+      refreshSyncSection(root);
+    } catch (e) { toast(String(e), { err: true }); }
+  });
+  root.querySelectorAll("[data-sync-del]").forEach((btn) => btn.addEventListener("click", async () => {
+    const id = btn.dataset.syncDel;
+    try { await invoke("sync_remove_device", { deviceId: id }); toast("Device removed"); }
+    catch (e) { toast(String(e), { err: true }); return; }
+    if (S.settings) S.settings.syncRemotes = (S.settings.syncRemotes || "").split(",").map((x) => x.trim()).filter((x) => x.toLowerCase() !== id.toLowerCase()).join(",");
+    refreshSyncSection(root);
+  }));
+}
 function bindServerButtons(root) {
   $("#set-srv-install", root)?.addEventListener("click", async () => { await invoke("server_install"); toast("Setting up Suwayomi-Server…"); });
   $("#set-srv-start", root)?.addEventListener("click", async () => { await invoke("server_start"); });
@@ -2568,12 +2735,26 @@ function bindServerButtons(root) {
 }
 
 
+function keybindRowsHtml() {
+  return KEYBIND_ACTIONS.map((a) => `
+        <div class="field keybind-row">
+          <label>${esc(a.label)}<span class="faint small" style="display:block;font-weight:400">${esc(a.hint)}</span></label>
+          <button class="btn small${capturingKeybind === a.id ? " primary" : ""}" data-kb-capture="${esc(a.id)}">${esc(capturingKeybind === a.id ? "Press a key… (Esc cancels)" : formatBinding(keybinds[a.id]))}</button>
+          <button class="btn small ghost" data-kb-clear="${esc(a.id)}" title="Unbind">Clear</button>
+        </div>`).join("");
+}
+function refreshKeybindRows(root) {
+  const host = $("#keybind-rows", root);
+  if (!host) { renderSettings(); return; }
+  host.innerHTML = keybindRowsHtml();
+  bindKeybindSettings(root);
+}
 function bindKeybindSettings(root) {
-  capturingKeybind = null;
+  capturingKeybind = capturingKeybind; // keep current capture across rebinds
   root.querySelectorAll("[data-kb-capture]").forEach((btn) => {
     btn.addEventListener("click", () => {
       capturingKeybind = btn.dataset.kbCapture;
-      renderSettings();
+      refreshKeybindRows(root);
     });
   });
   root.querySelectorAll("[data-kb-clear]").forEach((btn) => {
@@ -2582,14 +2763,14 @@ function bindKeybindSettings(root) {
       keybinds[id] = { key: "", ctrl: false, alt: false, meta: false };
       await persistKeybinds();
       toast(`${KEYBIND_ACTIONS.find((a) => a.id === id)?.label || id} unbound`);
-      renderSettings();
+      refreshKeybindRows(root);
     });
   });
   $("#set-kb-reset", root)?.addEventListener("click", async () => {
     keybinds = JSON.parse(JSON.stringify(DEFAULT_KEYBINDS));
     await persistKeybinds();
     toast("Keybinds reset to defaults");
-    renderSettings();
+    refreshKeybindRows(root);
   });
 }
 function handleKeybindCapture(e) {
@@ -2598,16 +2779,16 @@ function handleKeybindCapture(e) {
   e.stopPropagation();
   const actionId = capturingKeybind;
   capturingKeybind = null;
-  if (e.key === "Escape") { renderSettings(); return true; }
+  if (e.key === "Escape") { refreshKeybindRows(document); return true; }
   const candidate = bindingFromEvent(e);
-  if (!candidate) { toast("That key can't be used as a binding", { err: true }); renderSettings(); return true; }
-  if (candidate.key === "escape") { toast("Escape is reserved for closing dialogs", { err: true }); renderSettings(); return true; }
+  if (!candidate) { toast("That key can't be used as a binding", { err: true }); refreshKeybindRows(document); return true; }
+  if (candidate.key === "escape") { toast("Escape is reserved for closing dialogs", { err: true }); refreshKeybindRows(document); return true; }
   const conflict = keybindConflict(candidate, actionId);
-  if (conflict) { toast(`Can't use ${formatBinding(candidate)} — already used by ${conflict}`, { err: true }); renderSettings(); return true; }
+  if (conflict) { toast(`Can't use ${formatBinding(candidate)} — already used by ${conflict}`, { err: true }); refreshKeybindRows(document); return true; }
   keybinds[actionId] = candidate;
   persistKeybinds().then(() => {
     toast(`${KEYBIND_ACTIONS.find((a) => a.id === actionId)?.label || actionId}: ${formatBinding(candidate)}`);
-    renderSettings();
+    refreshKeybindRows(document);
     updateKeybindTitles();
   });
   return true;
@@ -2665,7 +2846,9 @@ function bindSettingsTail(root, set) {
       msg.style.color = "var(--good)";
       await invoke("lock_hidden").catch(() => {});
       S.hiddenUnlocked = false; S.hiddenHasPin = false;
-      renderSettings();
+      const host = $("#set-hidden-pin", root);
+      if (host) host.innerHTML = hiddenPinSettingsHtml(S.settings || {});
+      bindSettingsTail(root, (k, v) => invoke("set_setting", { key: k, value: v }).catch(() => {}));
     } else {
       msg.textContent = "Current PIN is wrong.";
       msg.style.color = "var(--bad)";
@@ -2692,10 +2875,14 @@ function bindSettingsTail(root, set) {
   });
   $("#set-rtl", root)?.addEventListener("change", (e) => set("rtl", e.target.checked ? "1" : "0"));
   $("#set-dual", root)?.addEventListener("change", (e) => set("dual", e.target.checked ? "1" : "0"));
-  $("#set-clear-covers", root)?.addEventListener("click", async () => {
+  $("#set-clear-covers", root)?.addEventListener("click", async (e) => {
     await invoke("clear_cover_cache").catch(() => {});
     toast("Cover cache cleared — covers re-download when online");
-    renderSettings();
+    // Update just the size text in place — no page reload.
+    const size = await invoke("get_settings").catch(() => null);
+    if (size && S.settings) S.settings.coversSize = size.coversSize;
+    const hint = e.target.closest(".set-section")?.querySelector(".hint");
+    if (hint && S.settings) hint.textContent = `Covers are saved locally so they show offline. Size: ${((S.settings.coversSize || 0) / 1048576).toFixed(1)} MB`;
   });
   $("#set-about-check", root)?.addEventListener("click", async () => {
     const host = $("#set-about-result", root);
@@ -2738,6 +2925,7 @@ async function bootRefresh() {
     S.navOrder = meta.navOrder || [];
     S.navHidden = new Set(meta.navHidden || []);
     S.server = meta.server || null;
+    S.sync = meta.sync || null;
     S.downloads.dlDir = meta.dlDir || "";
     $("#tb-version").textContent = meta.version ? `v${meta.version}` : "";
     applyTheme(meta.theme || "system");
@@ -2827,27 +3015,62 @@ async function boot() {
       e.preventDefault(); $(backZone)?.click();
     }
   });
+  // RULE (enforced here): a background event NEVER re-renders the visible
+  // page. Watchers update only their own section/banner/pill in place, and
+  // only when the payload actually changed; anything typed elsewhere on the
+  // page survives, and the next navigation/click re-renders fresh.
+  let lastSrvSig = "", lastSyncSig = "";
   await listen("server-changed", (v) => {
     const prev = S.server;
     S.server = v;
     renderServerPill();
-    // Never tear down the visible view for a background server change: the
-    // Settings page used to flicker/reload every watcher emit while
-    // Suwayomi was downloading. Update only the banner / server section in
-    // place; the underlying page (and anything typed into it) survives, and
-    // a full navigation re-renders from fresh state when the user moves.
     updateServerBannerInPlace(prev, v);
-    const setBody = $("#set-server-body");
-    if (setBody && S.settings) {
-      setBody.innerHTML = serverSettingsHtml(v || {}, S.settings);
-      bindServerButtons($("#view-settings"));
+    const sig = JSON.stringify([v?.state, v?.message, Math.round((v?.frac || 0) * 100)]);
+    if (sig !== lastSrvSig) {
+      lastSrvSig = sig;
+      const setBody = $("#set-server-body");
+      if (setBody && S.settings) {
+        setBody.innerHTML = serverSettingsHtml(v || {}, S.settings);
+        bindServerButtons($("#view-settings"));
+      }
     }
     bindServerBanner();
   });
+  await listen("sync-changed", (v) => {
+    S.sync = v;
+    const sig = JSON.stringify(v);
+    if (sig === lastSyncSig) return;
+    lastSyncSig = sig;
+    const setBody = $("#set-sync-body");
+    if (setBody && S.settings) {
+      setBody.innerHTML = syncSettingsHtml(v || {}, S.settings);
+      bindSyncButtons($("#view-settings"));
+    }
+  });
+  await listen("sync-merged", () => {
+    // Background merge changed local data. RULE: no page ever re-renders
+    // from a background event — the user sees fresh data on their next
+    // navigation/click. Just refresh the cached library silently.
+    refreshLibraryData().catch(() => {});
+  });
+  let lastDlSig = "";
   await listen("downloads-changed", (jobs) => {
     S.downloads.jobs = jobs || [];
     renderNav();
-    if (S.tab === "downloads" && !S.manga && !S.reader) renderDownloads();
+    // Progress ticks arrive ~3x/s while a chapter downloads. Re-rendering
+    // the whole Downloads page each tick resets scroll/inputs and looks
+    // like the page is refreshing — update the visible rows in place
+    // instead, and only when the payload actually changed.
+    const sig = JSON.stringify(S.downloads.jobs);
+    if (sig === lastDlSig) return;
+    lastDlSig = sig;
+    if (S.tab === "downloads" && !S.manga && !S.reader) {
+      const body = $("#dl-body");
+      if (body) {
+        body.innerHTML = downloadsBodyHtml();
+        bindDownloadsBody(body);
+      }
+    }
   });
   await listen("import-progress", (p) => {
     S.importing = true;

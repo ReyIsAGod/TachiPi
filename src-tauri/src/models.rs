@@ -6,6 +6,7 @@ use crate::db::{Category, Chapter, HistoryRow, LibManga, LibStats, Manga, Recent
 use crate::source::{MangaEntry, SourceInfo};
 use crate::source::suwayomi::{ExtInfo, StoreInfo};
 use crate::server::Status as SrvStatus;
+use crate::sync::Status as SyncStatus;
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -341,5 +342,89 @@ impl ServerDto {
             log_path: mgr.log_path().to_string_lossy().to_string(),
         }
     }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncDeviceDto {
+    pub id: String,
+    pub name: String,
+    pub connected: bool,
+    pub on_folder: bool,
+    pub on_files: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncDto {
+    pub state: String, // notInstalled | installing | stopped | starting | running | failed
+    pub message: String,
+    pub frac: f32,
+    pub installed: bool,
+    pub enabled: bool,
+    pub base_url: String,
+    pub log_path: String,
+    pub home_dir: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub folder_path: String,
+    pub folder_state: String,
+    pub devices: Vec<SyncDeviceDto>,
+    pub qr_svg: String,
+    pub share_files: bool,
+    pub scope_kind: String,
+    pub scope_extension: String,
+    pub scope_selected: Vec<String>,
+    pub sources_in_library: Vec<(String, String)>,
+    pub selected_names: Vec<(String, String)>,
+}
+
+impl SyncDto {
+    pub fn from_manager(mgr: &crate::sync::SyncManager, enabled: bool, scope: &SyncScopeView) -> Self {
+        let (state, message, frac) = match mgr.status() {
+            SyncStatus::NotInstalled => ("notInstalled".to_string(), String::new(), 0.0),
+            SyncStatus::Installing { msg, frac } => ("installing".to_string(), msg, frac),
+            SyncStatus::Stopped => ("stopped".to_string(), String::new(), 0.0),
+            SyncStatus::Starting => ("starting".to_string(), "Starting…".to_string(), 0.0),
+            SyncStatus::Running => ("running".to_string(), String::new(), 0.0),
+            SyncStatus::Failed(e) => ("failed".to_string(), e, 0.0),
+        };
+        let info = mgr.info();
+        Self {
+            state,
+            message,
+            frac,
+            installed: mgr.installed(),
+            enabled,
+            base_url: mgr.base_url(),
+            log_path: mgr.log_path().to_string_lossy().to_string(),
+            home_dir: mgr.home_dir().to_string_lossy().to_string(),
+            device_id: if info.device_id.is_empty() { mgr.device_id() } else { info.device_id },
+            device_name: mgr.device_name(),
+            folder_path: mgr.folder_path().to_string_lossy().to_string(),
+            folder_state: info.folder_state,
+            devices: info
+                .devices
+                .into_iter()
+                .map(|d| SyncDeviceDto { id: d.id, name: d.name, connected: d.connected, on_folder: d.on_folder, on_files: d.on_files })
+                .collect(),
+            qr_svg: mgr.device_qr_svg(),
+            share_files: mgr.share_files(),
+            scope_kind: scope.kind.clone(),
+            scope_extension: scope.extension.clone(),
+            scope_selected: scope.selected.clone(),
+            sources_in_library: scope.sources.clone(),
+            selected_names: scope.selected_names.clone(),
+        }
+    }
+}
+
+/// Scope as the Settings page needs it (filled from the settings store).
+pub struct SyncScopeView {
+    pub kind: String,
+    pub extension: String,
+    pub selected: Vec<String>,
+    pub sources: Vec<(String, String)>,
+    pub selected_names: Vec<(String, String)>,
 }
 

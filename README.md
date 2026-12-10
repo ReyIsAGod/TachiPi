@@ -39,6 +39,7 @@ Builds are unsigned: Windows SmartScreen and macOS Gatekeeper will warn — use
 - **Hidden** – a locked sidebar section for series you don't want visible: on any series page, 🙈 **Hide** moves it out of the Library, History and Browse (hiding is flag-only — download folders, paths and filenames never change). Opening **Hidden** asks for the PIN/passphrase you set there (salted + hashed; change/remove it in Settings → Hidden section); closing the app locks it again. There is no PIN recovery — if you forget it, hidden series stay hidden, so choose something you'll remember. Unhide from the series page inside the section.
 - **Trackers** – Settings holds an AniList, MyAnimeList and/or Kitsu access token (created at the service's developer settings; the app never sees your password), with a one-click token check that shows the connected username. Linked series report reading progress to the service automatically — never lowering the remote count.
 - **Appearance & scheduling** – Settings → Appearance & updates: system/dark/light theme, automatic library updates on an interval (1h/6h/12h/24h while the app is open), and an optional daily app-update check on startup. Removing a series from its page offers **Remove…** (keep files, with Undo) or delete its downloads too.
+- **Sync** – Settings → Sync with other devices runs a built-in Syncthing engine in the background (downloaded once, ~15 MB, like Suwayomi; nothing to install by hand). Scan the QR code with the Syncthing app on Android (or paste device IDs), pick what to share — **whole library**, **one extension** (e.g. Weeb Central), or **specific series** — and TachiPi syncs library membership, read progress, bookmarks and which chapters are downloaded (last change wins). Chapter files stay on each device unless you opt in. See “Syncing with Android”.
 - **Backup** – Settings → Backup exports the whole library (series, chapters with progress, categories, reader settings, tracker links, settings and the cover cache) to one `.zip`, and restores it elsewhere. Downloaded chapter files are not included (sync the downloads folder separately). Restore matches existing series instead of duplicating, and never downgrades read progress. Backup files contain tracker tokens — keep them private.
 - **Updates** – Settings → About shows the running version; **Check for updates** asks GitHub for the newest release and shows it (with notes and download link) when one exists. Manual only.
 - **Keybinds** – Settings → **Keybinds** lists every shortcut with a sensible default (Ctrl+F search, Ctrl+B sidebar, `1`–`6` tab switching, ←/→ page turns, `B` bookmark, Ctrl+L add-to-library, Ctrl+H hide/unhide). Click a binding and press a new key to remap it; bindings that are already used by another action — or reserved combinations such as Ctrl+W — are rejected. Clear unbinds (reader chapter keys then fall back to automatic advance at the chapter edge) and Reset restores all defaults. Remaps are remembered across restarts.
@@ -62,8 +63,30 @@ same extension (resolved from the `<Source name (LANG)>` folder) by exact title 
 found. The import shows a progress bar while it runs. Chapters still downloading (`*_tmp`)
 don't count. On Windows with OneDrive-redirected Documents, the default folder also probes
 the OneDrive location.
-Point both devices' sync tool (e.g. Syncthing) at this folder and your Android downloads folder.
-Android only recognises a chapter if the series title, the source name/language and the chapter name match.
+**Built-in sync (recommended):** Settings → **Sync with other devices** → turn on “Run the built-in sync engine”. TachiPi downloads a pinned
+Syncthing release (~15 MB, once) and runs it hidden in the background (GUI/API on 127.0.0.1:8385 only — deliberately not Syncthing's usual 8384, which a user-run instance may already own). It starts/stops with the app when
+enabled. Sync is **metadata-first**: a small `tachipi-sync.json` in its own Syncthing folder (`tachipi-sync`) carries **which series are in
+your library, how many chapters you've read, which chapters are bookmarked, and which chapters are downloaded on each device** — every field
+timestamped, merged last-write-wins (a chapter downloaded or deleted most recently wins on every device). Chapter *files* do not travel by
+default; turn on “Also sync downloaded chapter files” to share them too (restricted by a generated `.stignore` to in-scope series only).
+
+**What gets shared** is your choice under **Share**:
+
+- **Whole library** – every library series (hidden series are never shared).
+- **One extension** – only series from one source you pick (e.g. Weeb Central).
+- **Specific series** – only the series you tick.
+
+To pair: in the Syncthing app on Android, **Add remote device → scan the QR code** shown in Settings (or paste this computer's device ID),
+then accept folder `tachipi-sync` there. Or paste the Android device's ID into **Add device** here. The section shows each device's
+connection and whether sync data / chapter files are being shared.
+
+Prefer your own sync tool for the files? It still works — leave the built-in engine off and point your tool at this folder and your Android
+downloads folder. Android only recognises a chapter if the series title, the source name/language and the chapter name match.
+
+The managed engine lives in `src/sync.rs` (same pattern as `src/server.rs`; the scoped document/merge logic is in `src/syncdoc.rs`): its
+binary in `<app data>/TachiPi/syncthing-bin`, its identity/config in `<app data>/TachiPi/syncthing-home`, its sync data in
+`<app data>/TachiPi/sync-meta`, log in `<app data>/TachiPi/syncthing.log`. The Windows installer can also opt you in up front (“Enable
+built-in device sync on first launch”, off by default); TachiPi consumes that marker once at startup.
 
 ## Extensions
 Tachiyomi extensions are Android APKs (Kotlin on ART) and cannot be loaded by a native Rust binary.
@@ -117,7 +140,9 @@ matching `vX.Y.Z` tag — the workflow verifies the tag matches `Cargo.toml`:
 
 Choosing the installer’s Suwayomi option only drops a one-shot marker; TachiPi then
 downloads Suwayomi-Server (~330 MB) itself on first launch — the same download is
-always available later in Settings → Extension server. Unsigned builds: Windows
+always available later in Settings → Extension server. The Windows installer's optional
+“Enable built-in device sync on first launch” task works the same way (Settings → Sync with
+other devices afterwards). Unsigned builds: Windows
 SmartScreen and macOS Gatekeeper will warn; use “More info → Run anyway” /
 right-click → Open.
 Pushing a `v*` tag manually also works — the workflow verifies the tag matches `Cargo.toml`

@@ -12,6 +12,8 @@ mod models;
 mod server;
 mod source;
 mod state;
+mod sync;
+mod syncdoc;
 mod trackers;
 mod updates;
 
@@ -53,6 +55,13 @@ pub fn run() {
             let state = AppState::new(app.handle().clone());
             app.manage(state);
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Destroyed = event {
+                if let Some(state) = window.try_state::<std::sync::Arc<AppState>>() {
+                    state.sync_m.stop();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::app_meta,
@@ -114,6 +123,15 @@ pub fn run() {
             commands::server_start,
             commands::server_stop,
             commands::server_restart,
+            commands::get_sync_status,
+            commands::sync_install,
+            commands::sync_start,
+            commands::sync_stop,
+            commands::sync_restart,
+            commands::sync_set_scope,
+            commands::sync_set_share_files,
+            commands::sync_add_device,
+            commands::sync_remove_device,
             commands::get_settings,
             commands::set_setting,
             commands::save_nav_settings,

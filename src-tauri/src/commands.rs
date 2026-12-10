@@ -51,6 +51,7 @@ pub async fn app_meta(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Value> 
         "librarySort": state.db().setting("library_sort"),
         "librarySortAscending": state.db().setting("library_sort_ascending").as_deref() != Some("0"),
         "server": ServerDto::from_manager(&state.srv, state.manage_server.load(AO::SeqCst)),
+        "sync": SyncDto::from_manager(&state.sync_m, state.sync_enabled.load(AO::SeqCst), &state::sync_scope_view(&state)),
         "dlDir": state.dl_dir(),
         "downloadsRoot": state.dl_dir(),
         "coversDir": covers::dir().to_string_lossy(),
@@ -307,11 +308,15 @@ pub async fn set_favorite(state: State<'_, Arc<S>>, id: i64, favorite: bool) -> 
 pub async fn remove_from_library(state: State<'_, Arc<S>>, id: i64, delete_downloads: bool) -> CmdResult<()> {
     let st = state.inner().clone();
     run_blocking(move || {
-        if delete_downloads {
-            if let Some(m) = st.db().manga(id) {
+        if let Some(m) = st.db().manga(id) {
+            if delete_downloads {
                 if let Some(dir) = st.manga_dl_dir(&m) {
                     let _ = std::fs::remove_dir_all(&dir);
                 }
+            }
+            // Latest change wins everywhere: deleting downloads is a sync event too.
+            for c in st.db().chapters(id) {
+                st.db().sync_mark_downloaded(c.id, false);
             }
         }
         st.db().set_favorite(id, false);
@@ -511,6 +516,7 @@ pub async fn delete_chapter_download(state: State<'_, Arc<S>>, manga_id: i64, ch
         if let Some(dir) = st.manga_dl_dir(&m) {
             downloads::delete_chapter(&dir, &ch.scanlator, &ch.name)?;
         }
+        st.db().sync_mark_downloaded(ch.id, false);
         Ok(())
     })
     .await
@@ -622,7 +628,28 @@ pub async fn retry_download(state: State<'_, Arc<S>>, id: u64) -> CmdResult<()> 
 #[tauri::command]
 pub async fn import_downloaded(state: State<'_, Arc<S>>) -> CmdResult<String> {
     let st = state.inner().clone();
-    run_blocking(move || import_downloaded_blocking(&st)).await
+    run_blocking(move || {
+        let r = import_downloaded_blocking(&st);
+        if let Ok(_) = &r {
+            // Files that just appeared count as fresh download events.
+            let root = PathBuf::from(st.dl_dir());
+            let db = st.db();
+            for m in db.all_manga() {
+                let Some(dir) = st.manga_dl_dir(&m) else { continue };
+                let chs = db.chapters(m.id);
+                let list: Vec<(i64, String, String)> = chs.iter().map(|c| (c.id, c.scanlator.clone(), c.name.clone())).collect();
+                let on_disk = downloads::downloaded_set(&dir, &list);
+                for c in chs {
+                    if on_disk.contains(&c.id) && db.sync_dl_ts(m.id, c.id).is_none() {
+                        db.sync_mark_downloaded(c.id, true);
+                    }
+                }
+            }
+            let _ = root;
+        }
+        r
+    })
+    .await
 }
 
 pub fn import_downloaded_blocking(state: &Arc<AppState>) -> anyhow::Result<String> {
@@ -1088,6 +1115,118 @@ pub async fn server_restart(state: State<'_, Arc<S>>) -> CmdResult<()> {
     Ok(())
 }
 
+// ---- sync (managed Syncthing) management ----
+
+#[tauri::command]
+pub async fn get_sync_status(state: State<'_, Arc<S>>) -> CmdResult<SyncDto> {
+    let st = state.inner().clone();
+    st.sync_m.check();
+    Ok(SyncDto::from_manager(&st.sync_m, st.sync_enabled.load(AO::SeqCst), &state::sync_scope_view(&st)))
+}
+
+#[tauri::command]
+pub async fn sync_set_scope(state: State<'_, Arc<S>>, mode: String, extension: String, selected: Vec<String>) -> CmdResult<SyncDto> {
+    let st = state.inner().clone();
+    let mode = mode.trim().to_string();
+    let extension = extension.trim().to_string();
+    run_blocking(move || {
+        {
+            let db = st.db();
+            db.set_setting("sync_scope_mode", &mode);
+            db.set_setting("sync_scope_extension", &extension);
+            db.set_setting("sync_scope_selected", &crate::syncdoc::encode_selected(&selected));
+        }
+        // Restrict the opt-in files folder to the new scope.
+        if st.sync_m.share_files() {
+            let scope = {
+                let db = st.db();
+                state::sync_scope(&db)
+            };
+            let names = st.source_dir_names_map();
+            let db = st.db();
+            st.sync_m.write_stignore(&db, &scope, |sid| names.get(sid).cloned().unwrap_or_else(|| sid.to_string()));
+        }
+        Ok(SyncDto::from_manager(&st.sync_m, st.sync_enabled.load(AO::SeqCst), &state::sync_scope_view(&st)))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn sync_set_share_files(state: State<'_, Arc<S>>, on: bool) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        st.db().set_setting("sync_share_files", if on { "1" } else { "0" });
+        if on {
+            let scope = {
+                let db = st.db();
+                state::sync_scope(&db)
+            };
+            let names = st.source_dir_names_map();
+            let db = st.db();
+            st.sync_m.write_stignore(&db, &scope, |sid| names.get(sid).cloned().unwrap_or_else(|| sid.to_string()));
+        }
+        st.sync_m.set_share_files_now(on)?;
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn sync_install(state: State<'_, Arc<S>>) -> CmdResult<()> {
+    let st = state.inner().clone();
+    st.sync_m.install();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn sync_start(state: State<'_, Arc<S>>) -> CmdResult<()> {
+    let st = state.inner().clone();
+    st.sync_m.start();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn sync_stop(state: State<'_, Arc<S>>) -> CmdResult<()> {
+    let st = state.inner().clone();
+    st.sync_m.stop();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn sync_restart(state: State<'_, Arc<S>>) -> CmdResult<()> {
+    let st = state.inner().clone();
+    st.sync_m.stop();
+    st.sync_m.start();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn sync_add_device(state: State<'_, Arc<S>>, device_id: String) -> CmdResult<String> {
+    let st = state.inner().clone();
+    let id = device_id.trim().to_string();
+    run_blocking(move || {
+        let canon = crate::sync::validate_device_id(&id)?;
+        st.sync_m.add_remote(&canon)?;
+        let joined = st.sync_m.remotes().join(",");
+        st.db().set_setting("sync_remotes", &joined);
+        Ok(canon)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn sync_remove_device(state: State<'_, Arc<S>>, device_id: String) -> CmdResult<()> {
+    let st = state.inner().clone();
+    let id = device_id.trim().to_string();
+    run_blocking(move || {
+        st.sync_m.remove_remote(&id)?;
+        let joined = st.sync_m.remotes().join(",");
+        st.db().set_setting("sync_remotes", &joined);
+        Ok(())
+    })
+    .await
+}
+
 
 // ---- settings ----
 
@@ -1109,6 +1248,13 @@ pub async fn get_settings(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Val
             "server": st.server_url.lock().unwrap().clone(),
             "manageServer": st.manage_server.load(AO::SeqCst),
             "dlDir": st.dl_dir(),
+            "syncEnabled": st.sync_enabled.load(AO::SeqCst),
+            "syncDeviceName": get("sync_device_name", ""),
+            "syncRemotes": get("sync_remotes", ""),
+            "syncShareFiles": get("sync_share_files", "0") == "1",
+            "syncScopeMode": get("sync_scope_mode", "library"),
+            "syncScopeExtension": get("sync_scope_extension", ""),
+            "syncScopeSelected": get("sync_scope_selected", ""),
             "dlCbz": get("dl_cbz", "0") == "1",
             "autoDownload": get("auto_download", "0") == "1",
             "autoDlUnreadOnly": get("auto_dl_unread_only", "0") == "1",
@@ -1158,6 +1304,31 @@ pub async fn set_setting(state: State<'_, Arc<S>>, key: String, value: String) -
             "dl_dir" => {
                 *st.dl_dir.lock().unwrap() = value.clone();
                 db.set_setting("dl_dir", &value);
+                // Repoint the managed sync folder at the new downloads folder.
+                let _ = st.sync_m.set_folder(&PathBuf::from(&value));
+            }
+            "sync_enabled" => {
+                let on = value == "1" || value == "true";
+                st.sync_enabled.store(on, AO::SeqCst);
+                db.set_setting("sync_enabled", if on { "1" } else { "0" });
+                if on {
+                    if st.sync_m.installed() {
+                        st.sync_m.start();
+                    } else {
+                        st.sync_m.install();
+                    }
+                } else {
+                    st.sync_m.stop();
+                }
+            }
+            "sync_device_name" => {
+                db.set_setting("sync_device_name", value.trim());
+                let folder = st.sync_m.folder_path();
+                let remotes = st.sync_m.remotes();
+                st.sync_m.configure(folder, remotes, value.trim().to_string());
+            }
+            "sync_remotes" => {
+                db.set_setting("sync_remotes", value.trim());
             }
             "schedule_hours" => {
                 db.set_setting("schedule_hours", &value);
