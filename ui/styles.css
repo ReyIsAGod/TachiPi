@@ -115,7 +115,7 @@ select option { background: var(--bg-2); color: var(--text); }
 @keyframes spin { to { transform: rotate(360deg); } }
 
 /* ---------- cover cards ---------- */
-.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 18px 16px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 14px 12px; }
 .card { cursor: pointer; border-radius: var(--radius); transition: transform .15s; -webkit-user-select: none; user-select: none; }
 .card:hover { transform: translateY(-3px); }
 .card .cover-wrap { position: relative; aspect-ratio: 2/3; border-radius: var(--radius); overflow: hidden;
@@ -127,8 +127,8 @@ select option { background: var(--bg-2); color: var(--text); }
   background: #2563eb; color: #fff; font-size: 12px; font-weight: 700;
   display: flex; align-items: center; justify-content: center; }
 .badge.lib { left: auto; right: 8px; background: #059669; font-size: 11px; }
-.card .card-title { margin-top: 9px; font-size: 13px; font-weight: 600; line-height: 1.35; display: -webkit-box;
-  -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; min-height: 35px; }
+.card .card-title { margin-top: 7px; font-size: 12.5px; font-weight: 600; line-height: 1.3; display: -webkit-box;
+  -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; min-height: 32px; }
 .card .card-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
 .card.dragging { opacity: .45; } .card.drop-target .cover-wrap { outline: 3px solid var(--accent-2); outline-offset: 2px; }
 img.cover-broken { display: none !important; }
@@ -175,7 +175,7 @@ img.cover-broken { display: none !important; }
 
 /* ---------- manga page ---------- */
 .manga-hero { display: flex; gap: 26px; margin-bottom: 22px; }
-.manga-cover { width: 196px; aspect-ratio: 2/3; border-radius: 16px; object-fit: cover; border: 1px solid var(--border);
+.manga-cover { width: 140px; aspect-ratio: 2/3; border-radius: 16px; object-fit: cover; border: 1px solid var(--border);
   box-shadow: var(--shadow); flex: 0 0 auto; background: var(--panel-2); }
 .manga-info { flex: 1; min-width: 0; }
 .manga-info h1 { font-size: 27px; font-weight: 780; letter-spacing: -.4px; margin-bottom: 8px; }

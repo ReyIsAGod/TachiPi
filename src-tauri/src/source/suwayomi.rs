@@ -157,11 +157,13 @@ impl Suwayomi {
         let status = jstr(&m["status"]).to_lowercase().replace('_', " ");
         let mut chars = status.chars();
         let status = chars.next().map(|c| c.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default();
+        let description = jstr(&m["description"]);
         MangaEntry {
             key: jstr(&m["id"]),
             title: jstr(&m["title"]),
             cover: m["thumbnailUrl"].as_str().filter(|s| !s.is_empty()).map(|u| self.abs(u)),
-            description: jstr(&m["description"]),
+            related: crate::logic::related_from_description(&description),
+            description,
             author: jstr(&m["author"]),
             artist: jstr(&m["artist"]),
             genres: m["genre"].as_array().into_iter().flatten().map(jstr).collect(),

@@ -83,6 +83,8 @@ const S = {
   chapters: [],
   mangaLoading: false,
   bookmarkedOnly: false,
+  chapterQuery: "",
+  _sortRestored: false,
   reader: null,
   undoRemove: null,
   filterOpen: false,
@@ -949,6 +951,7 @@ async function openManga(id) {
   S.manga = { id };
   S.reader = null;
   S.bookmarkedOnly = false;
+  S.chapterQuery = "";
   S.mangaLoading = true;
   showView("manga");
   const root = $("#view-manga");
@@ -1034,6 +1037,7 @@ function renderManga() {
         ${m.status ? `<div class="meta-line">Status: <strong>${esc(m.status)}</strong></div>` : ""}
         ${m.sourceName ? `<div class="meta-line">Source: <strong>${esc(m.sourceName)}</strong></div>` : ""}
         ${(m.genres || []).length ? `<div class="genre-chips">${m.genres.map((g) => `<button data-meta="${esc(g)}" title="Search for this tag…">${esc(g)}</button>`).join("")}</div>` : ""}
+        ${(m.related || []).length ? `<div class="meta-line" style="margin-top:2px"><span class="faint">Related series:</span> ${m.related.map((r) => `<button class="linkish" data-related="${esc(r)}" title="Search for this related series…">${esc(r)}</button>`).join(", ")}</div>` : ""}
         <div class="action-row">
           ${m.hidden
             ? `<button class="btn" id="m-fav" disabled>🙈 Hidden</button><button class="btn" id="m-unhide">🙈 Unhide</button>`
@@ -1066,6 +1070,7 @@ function renderManga() {
       </div>
     </div>
     <div class="section-title">${S.chapters.length} chapters
+      <div class="search-box" style="margin-left:auto"><input type="search" id="m-ch-q" placeholder="Search chapters by number or name…" value="${esc(S.chapterQuery || "")}" style="width:260px"></div>
       <label class="chk" style="font-weight:500"><input type="checkbox" id="m-bm-only" ${S.bookmarkedOnly ? "checked" : ""}> 🔖 Bookmarked only (${bookmarkedCount})</label>
     </div>
     <div id="m-chapters"></div>`;
@@ -1164,16 +1169,43 @@ function bindMangaActions(unreadIdx) {
   $("#m-migrate", root).onclick = () => openMigrateModal();
   $("#m-trackers-open", root).onclick = () => openTrackerModal();
   $("#m-bm-only", root).onchange = (e) => { S.bookmarkedOnly = e.target.checked; renderChapterList(); };
+  const chQ = $("#m-ch-q", root);
+  if (chQ) {
+    chQ.oninput = debounce(() => { S.chapterQuery = chQ.value; renderChapterList(); }, 120);
+  }
   root.querySelectorAll("[data-meta]").forEach((b) => b.addEventListener("click", () => openMetaSearch(b.dataset.meta, m.source)));
+  root.querySelectorAll("[data-related]").forEach((b) => b.addEventListener("click", () => openMetaSearch(b.dataset.related, m.source)));
   loadTrackerStatus(m.id);
 }
 
 
+/* Does a chapter match the series-page chapter search? Matches by name
+   (substring, case-insensitive) OR by number: "12", "12.5", "ch 12" and
+   "chapter 12" all hit chapter 12 / 12.5, so whichever the user types works. */
+function chapterMatches(c, rawQuery) {
+  const q = (rawQuery || "").trim().toLowerCase();
+  if (!q) return true;
+  const name = (c.name || "").toLowerCase();
+  if (name.includes(q)) return true;
+  const numStr = q.replace(/^(ch\.?|chapter)\s*/i, "").trim();
+  const num = Number(numStr);
+  if (numStr !== "" && Number.isFinite(num) && typeof c.number === "number" && c.number >= 0) {
+    if (Math.abs(c.number - num) < 1e-9) return true;
+  }
+  // "12" should also find "Chapter 12.5"-style names not carried in `number`.
+  return false;
+}
 function renderChapterList() {
   const host = $("#m-chapters"); if (!host || !S.manga) return;
-  const shown = S.chapters.map((c, i) => [i, c]).filter(([, c]) => !S.bookmarkedOnly || c.bookmark);
+  const q = (S.chapterQuery || "").trim();
+  const shown = S.chapters.map((c, i) => [i, c]).filter(([, c]) => (!S.bookmarkedOnly || c.bookmark) && chapterMatches(c, q));
   if (!shown.length) {
-    host.innerHTML = `<p class="faint" style="padding:12px">${S.bookmarkedOnly ? "No bookmarked chapters yet — click 🔖 next to one." : S.chapters.length ? "No chapters match." : "No chapters."}</p>`;
+    const msg = q
+      ? `No chapters match “${esc(q)}”${S.bookmarkedOnly ? " among bookmarked chapters" : ""}.`
+      : S.bookmarkedOnly
+        ? "No bookmarked chapters yet — click 🔖 next to one."
+        : S.chapters.length ? "No chapters match." : "No chapters.";
+    host.innerHTML = `<p class="faint" style="padding:12px">${msg}</p>`;
     return;
   }
   host.innerHTML = `<div class="list">${shown.map(([i, c]) => `
@@ -2108,6 +2140,13 @@ async function bootRefresh() {
     $("#tb-version").textContent = meta.version ? `v${meta.version}` : "";
     applyTheme(meta.theme || "system");
     setCollapsed(!!meta.sidebarCollapsed, false);
+    // Restore the remembered library sort (the keys are written on every
+    // change; until now nothing read them back, so it always reset to Title).
+    if (meta.librarySort && SORTS.some(([k]) => k === meta.librarySort)) {
+      S.sort = meta.librarySort;
+      S.sortAsc = meta.librarySortAscending !== false;
+      S._sortRestored = true;
+    }
     renderServerPill();
     renderNav();
   }
@@ -2190,6 +2229,13 @@ async function boot() {
   if (settings) {
     S.settings = settings;
     applyTheme(settings.theme || "system");
+    // Belt and braces: also honour the sort remembered via get_settings.
+    if (settings.librarySort && !S._sortRestored) {
+      if (SORTS.some(([k]) => k === settings.librarySort)) {
+        S.sort = settings.librarySort;
+        S.sortAsc = settings.librarySortAscending !== false;
+      }
+    }
     if (settings.checkUpdatesOnStart) {
       invoke("check_for_updates").then((rel) => {
         if (rel) toast(`TachiPi ${rel.version} is available — see Settings → About`);

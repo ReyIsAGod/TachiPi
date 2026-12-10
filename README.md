@@ -73,10 +73,13 @@ Data lives in the OS data dir under `TachiPi/library.db` (unchanged from the egu
 existing libraries, covers and downloads carry over).
 
 ## Releases
-Releases stay in the `0.x` line. To cut one, open **Actions → Release → Run workflow** and
-pick a bump (patch/minor) or type an explicit `0.x.y` version: it bumps `Cargo.toml` +
-`Cargo.lock`, commits, tags `vX.Y.Z`, builds Windows, Linux, and macOS binaries, and
-publishes installers (plus portable archives) on the same GitHub Release:
+v1.0.0 is the first stable release. To cut one, either open **Actions → Release → Run
+workflow** and pick a bump (patch/minor) or type an explicit version — it bumps
+`Cargo.toml` + `Cargo.lock`, commits, tags `vX.Y.Z`, builds Windows, Linux, and macOS
+binaries, and publishes installers (plus portable archives) on the same GitHub Release.
+Major releases (1.x.x and up) are cut by bumping the version files directly
+(`src-tauri/Cargo.toml`, lockfiles, `tauri.conf.json`, `package.json`) and pushing a
+matching `vX.Y.Z` tag — the workflow verifies the tag matches `Cargo.toml`:
 
 - **Windows:** `TachiPi-<version>-windows-x64-setup.exe` (Inno Setup; optional
   “Set up Suwayomi-Server on first launch” component) and the portable

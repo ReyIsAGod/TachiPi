@@ -62,6 +62,7 @@ pub struct MangaDto {
     pub artist: String,
     pub genres: Vec<String>,
     pub status: String,
+    pub related: Vec<String>,
     pub favorite: bool,
     pub hidden: bool,
     pub category_id: i64,
@@ -83,6 +84,7 @@ impl From<&Manga> for MangaDto {
             artist: m.artist.clone(),
             genres: crate::logic::genre_tags(&m.genres),
             status: m.status.clone(),
+            related: crate::logic::genre_tags(&m.related),
             favorite: m.favorite,
             hidden: m.hidden,
             category_id: 0,
@@ -105,6 +107,7 @@ pub struct ReaderDto {
 pub struct ChapterDto {
     pub id: i64,
     pub name: String,
+    pub number: f64,
     pub scanlator: String,
     pub date: i64,
     pub read: bool,
@@ -120,6 +123,10 @@ impl From<&Chapter> for ChapterDto {
         Self {
             id: c.id,
             name: c.name.clone(),
+            // Chapter rows don't store the parsed number; recover it from the
+            // name (same logic as migration matching) so the series page can
+            // search by number ("12", "12.5", "ch 12") as well as by name.
+            number: crate::db::chapter_number_from_name(&c.name),
             scanlator: c.scanlator.clone(),
             date: c.date,
             read: c.read,
@@ -158,6 +165,7 @@ pub struct EntryDto {
     pub artist: String,
     pub genres: Vec<String>,
     pub status: String,
+    pub related: Vec<String>,
     pub in_library: bool,
 }
 
@@ -172,6 +180,7 @@ impl From<&MangaEntry> for EntryDto {
             artist: e.artist.clone(),
             genres: e.genres.clone(),
             status: e.status.clone(),
+            related: e.related.clone(),
             in_library: false,
         }
     }

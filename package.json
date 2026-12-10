@@ -1,7 +1,7 @@
 {
   "name": "tachipi",
   "private": true,
-  "version": "0.4.5",
+  "version": "1.0.0",
   "description": "TachiPi Tauri frontend (vanilla HTML/CSS/JS, no bundler)",
   "scripts": {
     "dev": "npx --yes serve ui -l 1420",

@@ -268,6 +268,141 @@ pub fn genre_tags(genres: &str) -> Vec<String> {
     genres.split(',').map(|g| g.trim().to_string()).filter(|g| !g.is_empty()).collect()
 }
 
+/// Extracts related-series titles from a description that carries a
+/// "Related Series:" (and variants) section — many Tachiyomi extensions embed
+/// sequel/spin-off lists there as plain text (comma/newline/bullet separated,
+/// sometimes with URLs or trailing author credits the parser must drop).
+/// Returns title-only entries, de-duplicated case-insensitively, capped.
+pub fn related_from_description(description: &str) -> Vec<String> {
+    const MARKERS: [&str; 6] = [
+        "related series:",
+        "related series",
+        "related manga:",
+        "related manga",
+        "related titles:",
+        "related titles",
+    ];
+    // Headings/labels that end the related list when they start a line.
+    const STOP_HEADS: [&str; 8] = [
+        "author", "artist", "story", "art", "original", "source", "synopsis", "description",
+    ];
+    let lower = description.to_lowercase();
+    let mut content_start: Option<usize> = None;
+    for m in MARKERS {
+        if let Some(pos) = lower.find(m) {
+            let mut end = pos + m.len();
+            // Lowercasing can change byte lengths for a few exotic chars; never
+            // slice mid-char in the original string.
+            while end < description.len() && !description.is_char_boundary(end) {
+                end += 1;
+            }
+            content_start = Some(end);
+            break;
+        }
+    }
+    let Some(start) = content_start else { return vec![] };
+    let rest = &description[start..];
+
+    let clean = |seg: &str| -> Option<String> {
+        // Markdown link [Title](url) -> Title
+        let mut s = seg.trim().to_string();
+        if s.starts_with('[') {
+            if let Some(close) = s.find("](") {
+                s = s[1..close].trim().to_string();
+            }
+        }
+        // Drop a trailing URL and the whitespace before it.
+        if let Some(u) = s.find(" http") {
+            s.truncate(u);
+        }
+        // Drop a parenthetical credit/URL tail: "Foo (Author: X)" / "Foo (https://…)".
+        if let Some(open) = s.rfind('(') {
+            let tail = s[open..].to_lowercase();
+            if tail.contains("http") || tail.contains("author") || tail.contains("artist") {
+                s.truncate(open);
+            }
+        }
+        let s = s
+            .trim()
+            .trim_matches(|c| matches!(c, '"' | '\'' | '`' | '[' | ']' | '(' | ')' | '*' | '_'))
+            .trim_end_matches(|c| matches!(c, '.' | ',' | ';' | ':'))
+            .trim()
+            .to_string();
+        let chars = s.chars().count();
+        if chars < 2 || chars > 120 || s.ends_with(':') {
+            return None;
+        }
+        if !s.chars().any(|c| c.is_alphanumeric()) {
+            return None;
+        }
+        // Heading-like fragments ("Author:") and credit labels are not titles.
+        let words = s.split_whitespace().count();
+        if words > 14 {
+            return None;
+        }
+        Some(s)
+    };
+
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut push_seg = |seg: &str, out: &mut Vec<String>| {
+        if let Some(t) = clean(seg) {
+            if seen.insert(t.to_lowercase()) && out.len() < 20 {
+                out.push(t);
+            }
+        }
+    };
+
+    let mut saw_any_line = false;
+    for (idx, raw_line) in rest.lines().enumerate() {
+        let line = raw_line.trim().trim_start_matches(|c| matches!(c, ':' | '-' | '—' | '–'));
+        let line = line.trim();
+        if line.is_empty() {
+            // A blank line ends the section once something was listed.
+            if saw_any_line || idx > 0 {
+                break;
+            }
+            continue;
+        }
+        let low = line.to_lowercase();
+        if STOP_HEADS.iter().any(|h| low.starts_with(h)) && (low.contains(':') || line.ends_with(':')) {
+            break;
+        }
+        // A short "Heading:" line ends the list (but the marker's own first
+        // content line is allowed through even if it is a plain title line).
+        if idx > 0 && line.ends_with(':') && line.split_whitespace().count() <= 4 {
+            break;
+        }
+        saw_any_line = true;
+        // Strip a bullet / enumeration prefix, then split comma/semicolon lists.
+        let stripped = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("• "))
+            .or_else(|| line.strip_prefix("* "))
+            .or_else(|| line.strip_prefix("– "))
+            .unwrap_or(line);
+        let stripped = {
+            let bytes = stripped.as_bytes();
+            let mut n = 0;
+            while n < bytes.len() && bytes[n].is_ascii_digit() {
+                n += 1;
+            }
+            if n > 0 && n < bytes.len() && matches!(bytes[n], b'.' | b')') {
+                stripped[n + 1..].trim_start()
+            } else {
+                stripped
+            }
+        };
+        for seg in stripped.split([';', ',']) {
+            push_seg(seg, &mut out);
+        }
+        if out.len() >= 20 {
+            break;
+        }
+    }
+    out
+}
+
 /// People credited on a series page: author first, then artist when different.
 pub fn credited_people(author: &str, artist: &str) -> Vec<String> {
     let mut v = vec![];
@@ -353,6 +488,22 @@ mod tests {
         assert!(lib_matches(&m, "one piece"));
         assert!(!lib_matches(&m, "naruto"));
         assert!(lib_matches(&m, ""));
+    }
+
+    #[test]
+    fn related_series_parse_from_description() {
+        // Comma list on the marker line, then author credit stops it.
+        let d = "A boy travels.\nRelated Series: Solo Leveling, Solo Leveling: Ragnarok\nAuthor: Chugong";
+        assert_eq!(
+            related_from_description(d),
+            vec!["Solo Leveling", "Solo Leveling: Ragnarok"]
+        );
+        // Bullet list on following lines, markdown links and a trailing URL.
+        let d2 = "Sequel of X.\nRelated series:\n- [Foo Bar](https://example.com/foo) https://example.com/foo\n- Baz (https://example.com/baz)\n- Foo Bar";
+        assert_eq!(related_from_description(d2), vec!["Foo Bar", "Baz"]);
+        // No section at all -> nothing, and never the prose itself.
+        assert!(related_from_description("A story about related matters of state.").is_empty());
+        assert!(related_from_description("").is_empty());
     }
 
     #[test]

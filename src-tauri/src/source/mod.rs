@@ -15,6 +15,11 @@ pub struct MangaEntry {
     pub artist: String,
     pub genres: Vec<String>,
     pub status: String,
+    /// Titles of related series (sequels/spin-offs/adaptations…). Sourced from
+    /// structured relationships (MangaDex) or parsed out of the description text
+    /// some extensions use ("Related Series: …"). Titles only — the frontend
+    /// searches for them, which works across every source.
+    pub related: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]

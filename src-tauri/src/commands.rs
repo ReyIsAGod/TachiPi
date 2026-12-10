@@ -60,6 +60,8 @@ pub async fn app_meta(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Value> 
         "firstTab": logic::first_visible_tab(&nav_order, &nav_hidden),
         "theme": state.db().setting("theme").unwrap_or_else(|| "system".into()),
         "sidebarCollapsed": state.db().setting("sidebar_collapsed").as_deref() == Some("1"),
+        "librarySort": state.db().setting("library_sort"),
+        "librarySortAscending": state.db().setting("library_sort_ascending").as_deref() != Some("0"),
         "server": ServerDto::from_manager(&state.srv, state.manage_server.load(AO::SeqCst)),
         "dlDir": state.dl_dir(),
         "downloadsRoot": state.dl_dir(),
@@ -236,6 +238,8 @@ pub struct EntryInput {
     pub artist: String,
     pub genres: Vec<String>,
     pub status: String,
+    #[serde(default)]
+    pub related: Vec<String>,
 }
 
 impl EntryInput {
@@ -249,6 +253,7 @@ impl EntryInput {
             artist: self.artist,
             genres: self.genres,
             status: self.status,
+            related: self.related,
         }
     }
 }
@@ -1103,6 +1108,8 @@ pub async fn get_settings(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Val
         Ok(serde_json::json!({
             "theme": get("theme", "system"),
             "sidebarCollapsed": get("sidebar_collapsed", "0") == "1",
+            "librarySort": get("library_sort", "title"),
+            "librarySortAscending": get("library_sort_ascending", "1") == "1",
             "server": st.server_url.lock().unwrap().clone(),
             "manageServer": st.manage_server.load(AO::SeqCst),
             "dlDir": st.dl_dir(),

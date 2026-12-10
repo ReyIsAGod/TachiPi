@@ -44,6 +44,9 @@ pub struct Manga {
     pub status: String,
     pub favorite: bool,
     pub hidden: bool,
+    /// Stored ", "-joined related-series titles; "" = none known. Kept tolerant
+    /// (missing column reads as "") so minimal test schemas keep working.
+    pub related: String,
 }
 
 #[derive(Clone, Debug)]
@@ -148,16 +151,16 @@ pub struct Category {
     pub sort_order: i64,
 }
 
-/// Chapter-number matching key for migration: the numeric part of a chapter row's
-/// identity ("Ch. 12.5" -> 1250 tenths). Rows without a parseable number fall back
-/// to name matching instead (i64::MIN sentinel never matches).
-fn chap_number_key(c: &Chapter) -> i64 {
-    // Chapter rows don't store the parsed number; recover it from the name.
-    let name = c.name.to_lowercase();
+/// The numeric part of a chapter name ("Ch. 12.5" -> 12.5), or -1 when the name
+/// carries no number. Chapter rows don't store the parsed number, so it's
+/// recovered from the name (first digit run). Used by migration matching and
+/// by the series-page chapter search.
+pub fn chapter_number_from_name(name: &str) -> f64 {
+    let lower = name.to_lowercase();
     let mut num = String::new();
     let mut seen_digit = false;
     let mut seen_dot = false;
-    for ch in name.chars() {
+    for ch in lower.chars() {
         if ch.is_ascii_digit() {
             seen_digit = true;
             if num.len() < 12 { num.push(ch); }
@@ -168,11 +171,16 @@ fn chap_number_key(c: &Chapter) -> i64 {
             break;
         }
     }
-    if !seen_digit { return i64::MIN; }
-    match num.parse::<f64>() {
-        Ok(v) if v >= 0.0 => (v * 10.0).round() as i64,
-        _ => i64::MIN,
-    }
+    if !seen_digit { return -1.0; }
+    num.parse::<f64>().unwrap_or(-1.0)
+}
+
+/// Chapter-number matching key for migration: the numeric part of a chapter row's
+/// identity ("Ch. 12.5" -> 1250 tenths). Rows without a parseable number fall back
+/// to name matching instead (i64::MIN sentinel never matches).
+fn chap_number_key(c: &Chapter) -> i64 {
+    let v = chapter_number_from_name(&c.name);
+    if v >= 0.0 { (v * 10.0).round() as i64 } else { i64::MIN }
 }
 
 pub fn normalize_category_name(s: &str) -> Result<String> {
@@ -278,6 +286,15 @@ impl Db {
         if !has_lib_order {
             c.execute("ALTER TABLE manga ADD COLUMN lib_order INTEGER DEFAULT 0", [])?;
         }
+        // Related-series titles (", "-joined): filled by details fetches.
+        let has_related: bool = c
+            .prepare("PRAGMA table_info(manga)")
+            .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(1)).map(|it| it.filter_map(|r| r.ok()).collect::<Vec<_>>()))
+            .map(|names| names.iter().any(|n| n == "related"))
+            .unwrap_or(false);
+        if !has_related {
+            c.execute("ALTER TABLE manga ADD COLUMN related TEXT DEFAULT ''", [])?;
+        }
         let db = Self(c);
         // Collapse any series that was stored twice under different source keys
         // (Suwayomi hands out a new internal id on each uncached fetch).
@@ -301,6 +318,7 @@ impl Db {
             description: r.get(5)?, author: r.get(6)?, artist: r.get(7)?, genres: r.get(8)?,
             status: r.get(9)?, favorite: r.get::<_, i64>(10)? != 0,
             hidden: r.get::<_, i64>(11).unwrap_or(0) != 0,
+            related: r.get::<_, String>(12).unwrap_or_default(),
         })
     }
 
@@ -316,6 +334,15 @@ impl Db {
             .unwrap_or(false)
     }
 
+    /// Does this database have the `related` column? (Same tolerance as above.)
+    fn has_related_column(&self) -> bool {
+        self.0
+            .prepare("PRAGMA table_info(manga)")
+            .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(1)).map(|it| it.filter_map(|r| r.ok()).collect::<Vec<_>>()))
+            .map(|names| names.iter().any(|n| n == "related"))
+            .unwrap_or(false)
+    }
+
     /// Does this database have the manual-order column? (Same tolerance as above.)
     fn has_lib_order_column(&self) -> bool {
         self.0
@@ -327,7 +354,8 @@ impl Db {
 
     pub fn all_manga(&self) -> Vec<Manga> {
         let hidden_expr = if self.has_hidden_column() { "hidden" } else { "0 AS hidden" };
-        let sql = format!("SELECT id,source,key,title,cover,description,author,artist,genres,status,favorite,{hidden_expr} FROM manga ORDER BY id ASC");
+        let related_expr = if self.has_related_column() { "COALESCE(related,'')" } else { "'' AS related" };
+        let sql = format!("SELECT id,source,key,title,cover,description,author,artist,genres,status,favorite,{hidden_expr},{related_expr} FROM manga ORDER BY id ASC");
         let mut st = match self.0.prepare(&sql) {
             Ok(s) => s,
             Err(_) => return vec![],
@@ -478,6 +506,12 @@ impl Db {
             "UPDATE manga SET key=CASE WHEN ?<>'' THEN ? ELSE key END, title=COALESCE(NULLIF(?,''),title), cover=COALESCE(?,cover), description=?, author=?, artist=?, genres=?, status=? WHERE id=?",
             params![m.key, m.key, m.title, m.cover, m.description, m.author, m.artist, m.genres.join(", "), m.status, id],
         );
+        // Related titles only overwrite when the fetch actually carried some —
+        // listing fetches leave the field empty and must not wipe known data.
+        if !m.related.is_empty() && self.has_related_column() {
+            let joined = m.related.join(", ");
+            let _ = self.0.execute("UPDATE manga SET related=? WHERE id=?", params![joined, id]);
+        }
     }
 
     pub fn set_favorite(&self, id: i64, fav: bool) {
@@ -489,7 +523,8 @@ impl Db {
 
     pub fn manga(&self, id: i64) -> Option<Manga> {
         let hidden_expr = if self.has_hidden_column() { "hidden" } else { "0 AS hidden" };
-        let sql = format!("SELECT id,source,key,title,cover,description,author,artist,genres,status,favorite,{hidden_expr} FROM manga WHERE id=?");
+        let related_expr = if self.has_related_column() { "COALESCE(related,'')" } else { "'' AS related" };
+        let sql = format!("SELECT id,source,key,title,cover,description,author,artist,genres,status,favorite,{hidden_expr},{related_expr} FROM manga WHERE id=?");
         self.0
             .query_row(
                 &sql,
