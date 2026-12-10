@@ -48,7 +48,7 @@ begin
   if (CurStep = ssPostInstall) and WizardIsTaskSelected('suwayomi') then begin
     FlagPath := ExpandConstant('{localappdata}\TachiPi\setup-suwayomi.flag');
     ForceDirectories(ExtractFileDir(FlagPath));
-    Key := 'windows:' + '{#AppVersion}' + ':' + IntToStr(GetTickCount64);
+    Key := 'windows:' + '{#AppVersion}' + ':' + IntToStr(GetTickCount);
     SaveStringToFile(FlagPath, Key, False);
   end;
 end;

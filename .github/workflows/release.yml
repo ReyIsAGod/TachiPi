@@ -91,31 +91,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Windows-first: this release ships the Windows executable installer
+          # only. Linux (.deb) and macOS (.pkg) legs/packaging are restored in
+          # the next commit once the Windows installer is proven (they built
+          # successfully in the v0.4.4 run).
           - label: Windows x64
             runner: windows-latest
             archive_name: windows-x64.zip
             binary_name: TachiPi.exe
             shell: pwsh
-          - label: Linux x64
-            runner: ubuntu-latest
-            archive_name: linux-x64.tar.gz
-            binary_name: TachiPi
-            shell: bash
-          # NOTE: GitHub retired the macos-13 (Intel) runner label — jobs queued
-          # forever. Build both macOS arches on macos-latest (Apple Silicon) by
-          # cross-compiling with an explicit Rust target instead.
-          - label: macOS x64
-            runner: macos-latest
-            target: x86_64-apple-darwin
-            archive_name: macos-x64.tar.gz
-            binary_name: TachiPi
-            shell: bash
-          - label: macOS arm64
-            runner: macos-latest
-            target: aarch64-apple-darwin
-            archive_name: macos-arm64.tar.gz
-            binary_name: TachiPi
-            shell: bash
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
