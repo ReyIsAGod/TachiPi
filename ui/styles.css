@@ -80,7 +80,8 @@ input, select, textarea { font-family: inherit; }
 .tb-name { font-family: "Georgia","Times New Roman",serif; font-weight: 800; font-size: 19px; letter-spacing: .6px;
   background: var(--gold); -webkit-background-clip: text; background-clip: text; color: transparent;
   text-shadow: 0 1px 0 rgba(0,0,0,.25); }
-.tb-version { color: var(--faint); font-size: 11px; }
+.tb-version { font-size: 11px; font-weight: 700; letter-spacing: .3px;
+  background: var(--gold); -webkit-background-clip: text; background-clip: text; color: transparent; }
 .tb-drag { flex: 1; height: 100%; }
 .tb-btn { background: transparent; border: none; color: var(--muted); width: 34px; height: 32px; border-radius: 8px;
   display: inline-flex; align-items: center; justify-content: center; font-size: 13px; transition: background .15s, color .15s; }
