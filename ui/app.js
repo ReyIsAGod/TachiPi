@@ -87,6 +87,7 @@ const S = {
   manga: null,
   chapters: [],
   mangaLoading: false,
+  genresExpanded: false,
   bookmarkedOnly: false,
   chapterQuery: "",
   _sortRestored: false,
@@ -1306,6 +1307,7 @@ async function openManga(id) {
   lastOpenId = id; lastOpenAt = now;
   S.manga = { id };
   S.reader = null;
+  S.genresExpanded = false;
   S.bookmarkedOnly = false;
   S.chapterQuery = "";
   S.mangaLoading = true;
@@ -1392,7 +1394,7 @@ function renderManga() {
         ${people.length ? `<div class="meta-line">Author: ${people.map((p) => `<button class="linkish" data-meta="${esc(p)}" title="Search for this author…">${esc(p)}</button>`).join(", ")}</div>` : ""}
         ${m.status ? `<div class="meta-line">Status: <strong>${esc(m.status)}</strong></div>` : ""}
         ${m.sourceName ? `<div class="meta-line">Source: <strong>${esc(m.sourceName)}</strong></div>` : ""}
-        ${(m.genres || []).length ? `<div class="genre-chips">${m.genres.map((g) => `<button data-meta="${esc(g)}" title="Search for this tag…">${esc(g)}</button>`).join("")}</div>` : ""}
+        ${(m.genres || []).length ? `<div class="genre-chips" id="genre-chips">${genreChipsHtml(m.genres, S.genresExpanded)}</div>` : ""}
         ${(m.related || []).length ? `<div class="meta-line" style="margin-top:2px"><span class="faint">Related series:</span> ${m.related.map((r) => `<button class="linkish" data-related="${esc(r)}" title="Search for this related series…">${esc(r)}</button>`).join(", ")}</div>` : ""}
         <div class="action-row">
           ${m.hidden
@@ -1403,27 +1405,26 @@ function renderManga() {
           ${unreadIdx !== undefined && unreadIdx >= 0 ? `<button class="btn" id="m-resume">${icon("play")} ${anyRead ? "Resume" : "Start reading"}</button>` : ""}
           <button class="btn" id="m-download-menu">${icon("download")} Download ${icon("arrowDropDown", { cls: "ic ic-sm" })}</button>
           <button class="btn" id="m-markall">${S.chapters.length && S.chapters.every((c) => c.read) ? "Mark all unread" : "Mark all read"}</button>
-          ${!m.hidden ? `<button class="btn" id="m-hide" ${S.hiddenHasPin ? "" : "disabled"} title="${S.hiddenHasPin ? "Hide in the locked Hidden section (downloads untouched)" : "Set a PIN in the Hidden tab first"}">${icon("visibilityOff", { outline: true })} Hide</button>` : ""}
+          ${!m.hidden ? (S.hiddenHasPin
+            ? `<button class="btn" id="m-hide" title="Move this series into the locked Hidden section. It disappears from your library list until you unlock it — nothing is deleted.">${icon("visibilityOff", { outline: true })} Hide</button>`
+            : `<span class="btn-wrap-disabled" title="You can't hide series yet because no PIN is set. Open the Hidden tab and set one first — then this button will work."><button class="btn" id="m-hide" disabled title="You can't hide series yet because no PIN is set. Open the Hidden tab and set one first — then this button will work.">${icon("visibilityOff", { outline: true })} Hide</button></span>`) : ""}
         </div>
         <div id="m-remove-box"></div>
       </div>
     </div>
     ${m.description ? `<div class="desc">${esc(m.description).replace(/\n/g, "<br>")}</div>` : ""}
         <div class="detail-grid">
-          <div class="detail-cell"><div class="k">Reader</div><div class="v">${esc(readerSummary(m, S.defaults))}</div>
-            ${m.reader ? `<button class="btn small ghost" id="m-reader-reset" style="margin-top:6px">Reset to defaults</button>` : `<div class="faint small" style="margin-top:4px">change inside the reader to remember per-series settings</div>`}</div>
-          <div class="detail-cell"><div class="k">Shelf</div><div class="v">${esc(catName(m.categoryId))}</div>
-            <select id="m-cat" style="margin-top:8px;max-width:100%">
+          <div class="detail-cell"><span class="k">Reader</span><span class="v">${esc(readerSummary(m, S.defaults))}</span>
+            ${m.reader ? `<button class="btn small ghost" id="m-reader-reset">Reset</button>` : ``}</div>
+          <div class="detail-cell"><span class="k">Shelf</span><span class="v">${esc(catName(m.categoryId))}</span>
+            <select id="m-cat">
               <option value="0" ${m.categoryId === 0 ? "selected" : ""}>Uncategorised</option>
               ${S.categories.map((c) => `<option value="${c.id}" ${m.categoryId === c.id ? "selected" : ""}>${esc(c.name)}</option>`).join("")}
             </select> <button class="btn small ghost" id="m-cat-manage">Manage…</button></div>
-          <div class="detail-cell"><div class="k">Auto-download</div>
-            <label class="chk" style="margin-top:4px"><input type="checkbox" id="m-autodl" ${m.autoDownload ? "checked" : ""}> New chapters (Settings must also be on)</label></div>
-          <div class="detail-cell"><div class="k">Trackers</div><div class="v" id="m-trackers">…</div>
-            <button class="btn small ghost" id="m-trackers-open" style="margin-top:6px">Manage…</button></div>
-          <div class="detail-cell"><div class="k">Migration</div>
-            <button class="btn small" id="m-migrate">Migrate to another source…</button>
-            <div class="faint small" style="margin-top:5px">carries library, progress, bookmarks & trackers</div></div>
+          <div class="detail-cell"><span class="k">Auto-download</span>
+            <label class="chk"><input type="checkbox" id="m-autodl" ${m.autoDownload ? "checked" : ""}> New chapters</label></div>
+          <div class="detail-cell"><span class="k">Migration</span>
+            <button class="btn small" id="m-migrate">Migrate…</button></div>
         </div>
     <div class="section-title">${S.chapters.length} chapters
       <div class="search-box" style="margin-left:auto"><input type="search" id="m-ch-q" placeholder="Search chapters by number or name…" value="${esc(S.chapterQuery || "")}" style="width:260px"></div>
@@ -1435,9 +1436,30 @@ function renderManga() {
 }
 
 
+function genreChipsHtml(genres, expanded) {
+  const LIMIT = 8;
+  const list = genres || [];
+  const shown = expanded ? list : list.slice(0, LIMIT);
+  const hidden = list.length - shown.length;
+  const chips = shown.map((g) => `<button data-meta="${esc(g)}" title="Search for this tag…">${esc(g)}</button>`).join("");
+  const toggle = list.length > LIMIT
+    ? `<button class="more-toggle" data-genres-toggle title="${expanded ? "Show fewer tags" : `Show ${hidden} more tag(s)`}">${expanded ? "Show less" : `Show more (+${hidden})`}</button>`
+    : "";
+  return chips + toggle;
+}
 function bindMangaActions(unreadIdx) {
   const root = $("#view-manga");
   const m = S.manga;
+  // Tag overflow toggle (re-renders just the chip row).
+  const chipsHost = $("#genre-chips", root);
+  if (chipsHost) {
+    chipsHost.addEventListener("click", (e) => {
+      if (e.target.closest("[data-genres-toggle]")) {
+        S.genresExpanded = !S.genresExpanded;
+        chipsHost.innerHTML = genreChipsHtml(m.genres || [], S.genresExpanded);
+      }
+    });
+  }
   $("#m-back", root).onclick = () => gotoTab(S.tab === "hidden" && S.manga?.hidden ? "hidden" : S.tab);
   $("#m-refresh", root).onclick = async () => {
     S.mangaLoading = true; renderManga();
@@ -1541,7 +1563,8 @@ function bindMangaActions(unreadIdx) {
     toast(e.target.checked ? "Auto-download on for this series" : "Auto-download off for this series");
   };
   $("#m-migrate", root).onclick = () => openMigrateModal();
-  $("#m-trackers-open", root).onclick = () => openTrackerModal();
+  // Tracker card removed from the series page (Trackers section gone);
+  // tracker linking remains available via the backend commands.
   $("#m-bm-only", root).onchange = (e) => { S.bookmarkedOnly = e.target.checked; renderChapterList(); };
   const chQ = $("#m-ch-q", root);
   if (chQ) {
@@ -1549,7 +1572,6 @@ function bindMangaActions(unreadIdx) {
   }
   root.querySelectorAll("[data-meta]").forEach((b) => b.addEventListener("click", () => openMetaSearch(b.dataset.meta, m.source)));
   root.querySelectorAll("[data-related]").forEach((b) => b.addEventListener("click", () => openMetaSearch(b.dataset.related, m.source)));
-  loadTrackerStatus(m.id);
 }
 
 
