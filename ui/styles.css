@@ -361,6 +361,12 @@ img.cover-broken { display: none !important; }
 .menu button.item:hover { background: var(--panel-2); }
 /* Library sort dropdown: direction arrow pinned to the right edge. */
 .menu button.item .sort-dir { margin-left: auto; color: var(--gold-text); display: inline-flex; align-items: center; padding-left: 18px; }
+.menu button.item .sort-dir .ic { width: 16px; height: 16px; }
+/* Fixed-width sort button: widest label + arrow, so the toolbar never
+   reflows when the selection changes. */
+#lib-sort { width: 210px; min-width: 210px; justify-content: flex-start; }
+#lib-sort .sort-arrow { margin-left: auto; display: inline-flex; align-items: center; }
+#lib-sort .sort-arrow .ic { width: 16px; height: 16px; }
 .menu button.item.sort-selected { background: var(--gold-soft); }
 .menu button.item.danger { color: #fca5a5; }
 .menu .sep { height: 1px; background: var(--border); margin: 5px 4px; }
