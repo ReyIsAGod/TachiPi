@@ -10,6 +10,9 @@ DefaultGroupName=TachiPi
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 OutputBaseFilename=TachiPi-{#AppVersion}-windows-x64-setup
+; ISCC resolves OutputDir relative to this script; ..\..\ is the repo root,
+; where the workflow's upload-artifact patterns look for the setup exe.
+OutputDir=..\..
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -40,6 +43,10 @@ Type: files; Name: "{localappdata}\TachiPi\setup-suwayomi.flag"
 Filename: "{app}\TachiPi.exe"; Description: "Launch TachiPi"; Flags: nowait postinstall skipifsilent
 
 [Code]
+// GetTickCount64 is a WinAPI function, not a Pascal Script built-in (calling it
+// bare fails ISCC with "Unknown identifier"), so declare it external.
+function GetTickCount64: Int64; external 'GetTickCount64@kernel32.dll stdcall';
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   FlagPath: String;
@@ -48,7 +55,7 @@ begin
   if (CurStep = ssPostInstall) and WizardIsTaskSelected('suwayomi') then begin
     FlagPath := ExpandConstant('{localappdata}\TachiPi\setup-suwayomi.flag');
     ForceDirectories(ExtractFileDir(FlagPath));
-    Key := 'windows:' + '{#AppVersion}' + ':' + IntToStr(GetTickCount);
+    Key := 'windows:' + '{#AppVersion}' + ':' + IntToStr(GetTickCount64);
     SaveStringToFile(FlagPath, Key, False);
   end;
 end;

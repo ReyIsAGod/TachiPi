@@ -3,7 +3,7 @@ name: Release
 # Automated releases. Two ways to cut one:
 #   1. Actions -> "Release" -> Run workflow, pick patch/minor (or type a version):
 #      bumps Cargo.toml + Cargo.lock, commits, tags vX.Y.Z — the tag build below
-#      then compiles and publishes the GitHub Release. Never pass 1.x.x.
+#      then compiles and publishes the GitHub Release.
 #   2. Push a version tag (e.g. v0.3.0) whose number matches Cargo.toml: builds
 #      Windows, Linux, and macOS binaries and publishes them on one release.
 on:
@@ -55,10 +55,9 @@ jobs:
           cur=$(grep -m1 '^version' src-tauri/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
           if [ -n "${OVERRIDE// }" ]; then
             next=$(echo "$OVERRIDE" | tr -d 'v ')
-            case "$next" in
-              0.*.*) ;;
-              *) echo "::error::Version must stay in the 0.x line (got $next)"; exit 1 ;;
-            esac
+            if ! [[ "$next" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Version must be numeric X.Y.Z (got $next)"; exit 1
+            fi
           else
             IFS='.' read -r major minor patch <<< "$cur"
             if [ "$BUMP" = "minor" ]; then minor=$((minor + 1)); patch=0; else patch=$((patch + 1)); fi
@@ -92,15 +91,31 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Windows-first: this release ships the Windows executable installer
-          # only. Linux (.deb) and macOS (.pkg) legs/packaging are restored in
-          # the next commit once the Windows installer is proven (they built
-          # successfully in the v0.4.4 run).
           - label: Windows x64
             runner: windows-latest
             archive_name: windows-x64.zip
-            binary_name: TachiPi.exe
+            binary_name: tachipi.exe
             shell: pwsh
+          - label: Linux x64
+            runner: ubuntu-latest
+            archive_name: linux-x64.tar.gz
+            binary_name: tachipi
+            shell: bash
+          # NOTE: GitHub retired the macos-13 (Intel) runner label — jobs queued
+          # forever. Build both macOS arches on macos-latest (Apple Silicon) by
+          # cross-compiling with an explicit Rust target instead.
+          - label: macOS x64
+            runner: macos-latest
+            target: x86_64-apple-darwin
+            archive_name: macos-x64.tar.gz
+            binary_name: tachipi
+            shell: bash
+          - label: macOS arm64
+            runner: macos-latest
+            target: aarch64-apple-darwin
+            archive_name: macos-arm64.tar.gz
+            binary_name: tachipi
+            shell: bash
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -141,6 +156,14 @@ jobs:
       - name: Install frontend deps
         run: npm install --ignore-scripts
 
+      - name: Install Linux build dependencies (Tauri/WebKitGTK)
+        if: matrix.label == 'Linux x64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev file
+
       - name: Build release binary
         working-directory: src-tauri
         run: cargo build --release --locked ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
@@ -157,13 +180,17 @@ jobs:
           ARCHIVE_NAME: ${{ matrix.archive_name }}
           BINARY_NAME: ${{ matrix.binary_name }}
         run: |
+          $ErrorActionPreference = 'Stop'
           $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ needs.tag.outputs.tag }}" } else { "${{ github.ref_name }}" }
           $version = $tag.TrimStart('v')
           $archiveBase = $env:ARCHIVE_NAME -replace '\.zip$', ''
           $stage = "dist/stage"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           # (Windows builds are native: no --target, binary at src-tauri/target/release/)
-          Copy-Item "src-tauri/target/release/$env:BINARY_NAME" "$stage/TachiPi.exe"
+          # The Tauri binary is named after the Cargo package ("tachipi").
+          $srcBin = "src-tauri/target/release/$env:BINARY_NAME"
+          if (-not (Test-Path $srcBin)) { throw "Build binary not found at $srcBin - cargo build output: $(Get-ChildItem src-tauri/target/release -Filter '*.exe' -ErrorAction SilentlyContinue | ForEach-Object Name | Out-String)" }
+          Copy-Item $srcBin "$stage/TachiPi.exe"
           Copy-Item README.md $stage/
           $portableStage = "dist/TachiPi-$version-$archiveBase"
           New-Item -ItemType Directory -Force -Path $portableStage | Out-Null
@@ -171,6 +198,10 @@ jobs:
           Compress-Archive -Path "$portableStage/*" -DestinationPath "TachiPi-$version-$env:ARCHIVE_NAME"
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" packaging/windows/TachiPi.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed with $LASTEXITCODE" }
+          # The installer must land at the repo root (OutputDir=..\.. in the .iss),
+          # where the upload-artifact patterns look for it.
+          $setupExe = "TachiPi-$version-windows-x64-setup.exe"
+          if (-not (Test-Path $setupExe)) { throw "Installer $setupExe not produced at repo root - ISCC output dir misconfigured" }
           Get-ChildItem "TachiPi-$version-windows-x64*" | ForEach-Object { Get-FileHash $_.FullName -Algorithm SHA256 | Format-List }
 
       - name: Package Linux .deb (+ portable tarball)
