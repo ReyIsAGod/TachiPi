@@ -299,10 +299,32 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [tag, build]
-    if: ${{ always() && needs.build.result == 'success' }}
+    # NOTE: do NOT add `tag` to needs — on a plain tag push that job is
+    # skipped, and a skipped needed job stops publish from ever running
+    # (this is what silently killed the first v1.2.5 attempt). Resolve the
+    # tag from the ref instead.
+    needs: build
+    # Publish if the matrix finished (even if one leg flaked): a partial
+    # release beats none. fail_on_unmatched_files below still guarantees
+    # that what we ship matched real files.
+    if: ${{ always() && needs.build.result != 'cancelled' }}
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
+      - name: Resolve release tag
+        id: reltag
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            tag="${{ needs.tag.outputs.tag }}"
+          else
+            tag="${{ github.ref_name }}"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Publishing release $tag"
+
       - name: Download all platform archives
         uses: actions/download-artifact@v4
         with:
@@ -313,7 +335,8 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event_name == 'workflow_dispatch' && needs.tag.outputs.tag || github.ref_name }}
-          name: TachiPi ${{ github.event_name == 'workflow_dispatch' && needs.tag.outputs.tag || github.ref_name }}
+          tag_name: ${{ steps.reltag.outputs.tag }}
+          name: TachiPi ${{ steps.reltag.outputs.tag }}
           files: release-assets/TachiPi-*
+          fail_on_unmatched_files: true
           generate_release_notes: true
