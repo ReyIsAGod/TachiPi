@@ -16,12 +16,12 @@ The sidebar is **collapsible** (expanded ↔ icon rail; toggle button or `Ctrl+B
 ## Download
 
 Grab the latest installers from the
-[**v1.2.3 release**](https://github.com/ReyIsAGod/TachiPi/releases/tag/v1.2.3)
+[**v1.2.4 release**](https://github.com/ReyIsAGod/TachiPi/releases/tag/v1.2.4)
 (or the [releases page](https://github.com/ReyIsAGod/TachiPi/releases) for all versions):
 
-- **Windows:** `TachiPi-1.2.3-windows-x64-setup.exe` (installer, optional Suwayomi setup) or the portable `.zip`
-- **Linux:** `TachiPi-1.2.3-linux-x64.deb` or the portable `.tar.gz`
-- **macOS:** `TachiPi-1.2.3-macos-x64.pkg` / `TachiPi-1.2.3-macos-arm64.pkg`, or the portable `.tar.gz`
+- **Windows:** `TachiPi-1.2.4-windows-x64-setup.exe` (installer, optional Suwayomi setup) or the portable `.zip`
+- **Linux:** `TachiPi-1.2.4-linux-x64.deb` or the portable `.tar.gz`
+- **macOS:** `TachiPi-1.2.4-macos-x64.pkg` / `TachiPi-1.2.4-macos-arm64.pkg`, or the portable `.tar.gz`
 
 Builds are unsigned: Windows SmartScreen and macOS Gatekeeper will warn — use
 “More info → Run anyway” / right-click → Open.
@@ -41,6 +41,7 @@ Builds are unsigned: Windows SmartScreen and macOS Gatekeeper will warn — use
 - **Appearance & scheduling** – Settings → Appearance & updates: system/dark/light theme, automatic library updates on an interval (1h/6h/12h/24h while the app is open), and an optional daily app-update check on startup. Removing a series from its page offers **Remove…** (keep files, with Undo) or delete its downloads too.
 - **Backup** – Settings → Backup exports the whole library (series, chapters with progress, categories, reader settings, tracker links, settings and the cover cache) to one `.zip`, and restores it elsewhere. Downloaded chapter files are not included (sync the downloads folder separately). Restore matches existing series instead of duplicating, and never downgrades read progress. Backup files contain tracker tokens — keep them private.
 - **Updates** – Settings → About shows the running version; **Check for updates** asks GitHub for the newest release and shows it (with notes and download link) when one exists. Manual only.
+- **Keybinds** – Settings → **Keybinds** lists every shortcut with a sensible default (Ctrl+F search, Ctrl+B sidebar, `1`–`6` tab switching, ←/→ page turns, `B` bookmark, Ctrl+L add-to-library, Ctrl+H hide/unhide). Click a binding and press a new key to remap it; bindings that are already used by another action — or reserved combinations such as Ctrl+W — are rejected. Clear unbinds (reader chapter keys then fall back to automatic advance at the chapter edge) and Reset restores all defaults. Remaps are remembered across restarts.
 
 ## Per-series reader settings
 Mode (paged/webtoon), right-to-left and two-page are remembered per series as soon as you change them in the reader; a **Reset** button returns the series to the defaults set in Settings.
@@ -96,7 +97,7 @@ Data lives in the OS data dir under `TachiPi/library.db` (unchanged from the egu
 existing libraries, covers and downloads carry over).
 
 ## Releases
-The current release is **v1.2.3**. To cut a new one, either open **Actions → Release → Run
+The current release is **v1.2.4**. To cut a new one, either open **Actions → Release → Run
 workflow** and pick a bump (patch/minor) or type an explicit version — it bumps
 `Cargo.toml` + `Cargo.lock`, commits, tags `vX.Y.Z`, builds Windows, Linux, and macOS
 binaries, and publishes installers (plus portable archives) on the same GitHub Release.
