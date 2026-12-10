@@ -340,16 +340,18 @@ function openModal(title, bodyHtml, footButtons = [], titleIcon = "") {
   return back;
 }
 function closeModal() { $("#modal-backdrop")?.remove(); }
-function openMenu(anchor, items) {
+function openMenu(anchor, items, opts = {}) {
   closeMenu();
   const m = document.createElement("div");
   m.className = "menu"; m.id = "ctx-menu";
+  if (opts.keepOpen) m.dataset.keepOpen = "1";
   for (const it of items) {
     if (it.sep) { m.innerHTML += `<div class="sep"></div>`; continue; }
     const b = document.createElement("button");
     b.className = "item" + (it.danger ? " danger" : "") + (it.selected ? " sort-selected" : "");
+    if (it.keyValue) b.dataset.keyValue = it.keyValue;
     b.innerHTML = `${it.icon ? `<span class="menu-ic">${typeof it.icon === "string" && it.icon.startsWith("<svg") ? it.icon : icon(it.icon, it.outline ? { outline: true } : {})}</span>` : ""}<span>${esc(it.label)}</span>${it.trailing ? `<span class="sort-dir">${it.trailing}</span>` : ""}`;
-    b.onclick = () => { closeMenu(); it.onClick?.(); };
+    b.onclick = () => { if (!opts.keepOpen) closeMenu(); it.onClick?.(); };
     m.appendChild(b);
   }
   document.body.appendChild(m);
@@ -490,7 +492,7 @@ async function renderLibrary() {
     ${serverBannerHtml()}
     <div class="toolbar">
       <div class="search-box"><input type="search" id="lib-q" placeholder="Search title, author, tag…" value="${esc(S.libQuery)}"></div>
-      <button class="btn" id="lib-sort" title="Sort library — click the current sort again to flip direction">${icon("label")} ${(SORTS.find(([k]) => k === S.sort) || SORTS[0])[1]}${manual ? "" : ` ${icon(S.sortAsc ? "arrowUp" : "arrowDown", { cls: "ic ic-sm" })} ${S.sortAsc ? "Asc" : "Desc"}`}</button>
+      <button class="btn" id="lib-sort" title="Sort library — pick a field; click the selected field again to flip direction. Click away or press Esc to close.">${icon("label")} ${(SORTS.find(([k]) => k === S.sort) || SORTS[0])[1]}${manual ? "" : `<span class="sort-arrow">${icon(S.sortAsc ? "arrowUp" : "arrowDown", { cls: "ic ic-sm" })}</span>`}</button>
       <label class="chk"><input type="checkbox" id="lib-unread" ${S.onlyUnread ? "checked" : ""}> Unread only</label>
       <button class="btn" id="lib-update" ${S.updating ? "disabled" : ""}>${icon("refresh")} Update library</button>
       <button class="btn" id="lib-meta" ${S.refreshingMeta ? "disabled" : ""}>${S.refreshingMeta ? "Refreshing…" : "Refresh metadata & covers"}</button>
@@ -505,36 +507,44 @@ async function renderLibrary() {
     <div id="lib-body">${libraryBodyHtml(items, manual, catLabel)}</div>`;
   const qInput = $("#lib-q", root);
   qInput.oninput = debounce(() => { S.libQuery = qInput.value; renderLibraryBodyOnly(); }, 160);
-  // Sort picker: first click on a field selects it ascending; clicking the
-  // already-selected field flips to descending (arrow pinned to the right
-  // edge of the selected row). No separate Asc/Desc button any more.
-  // Date-like fields keep their descending default (newest first), matching
-  // the previous behaviour; title/unread/total default ascending.
-  const SORT_DEFAULT_DESC = ["last_read", "latest_chapter", "added", "date_fetched"];
+  // Sort picker: stays open while picking. Every *new* field defaults to
+  // ascending; clicking the already-selected field flips to descending
+  // (and back). The menu closes on click-away / Escape / re-clicking the
+  // sort button — never on a selection.
   async function applySort(key) {
     if (key === S.sort && key !== "drag_and_drop") {
       S.sortAsc = !S.sortAsc;
     } else {
       S.sort = key;
-      S.sortAsc = key !== "drag_and_drop" && !SORT_DEFAULT_DESC.includes(key);
+      S.sortAsc = key !== "drag_and_drop"; // always ascending for a new field
     }
     await invoke("set_setting", { key: "library_sort", value: S.sort });
     await invoke("set_setting", { key: "library_sort_ascending", value: S.sortAsc ? "1" : "0" });
-    renderLibrary();
+    await renderLibrary();
+    // Re-open the menu over the freshly rendered button so picking can
+    // continue without re-clicking.
+    const btn = $("#lib-sort", root);
+    if (btn && $("#ctx-menu")?.dataset.keepOpen === "1") openSortMenu(btn);
   }
-  $("#lib-sort", root)?.addEventListener("click", (e) => {
-    const anchor = e.currentTarget;
+  function openSortMenu(anchor) {
     const items = SORTS.map(([k, l]) => {
       const selected = k === S.sort;
       const arrow = selected && k !== "drag_and_drop" ? icon(S.sortAsc ? "arrowUp" : "arrowDown", { cls: "ic ic-sm" }) : "";
       return {
         label: l,
+        keyValue: k,
         selected,
         trailing: arrow,
         onClick: () => applySort(k),
       };
     });
-    openMenu(anchor, items);
+    openMenu(anchor, items, { keepOpen: true });
+  }
+  $("#lib-sort", root)?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const existing = $("#ctx-menu");
+    if (existing && existing.dataset.keepOpen === "1") { closeMenu(); return; }
+    openSortMenu(e.currentTarget);
   });
   $("#lib-unread", root).onchange = (e) => { S.onlyUnread = e.target.checked; renderLibraryBodyOnly(); };
   $("#lib-chips", root).addEventListener("click", (e) => {
