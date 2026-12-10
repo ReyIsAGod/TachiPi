@@ -230,6 +230,9 @@ function icon(name, opts = {}) {
   return `<svg class="${opts.cls || "ic"}" viewBox="0 0 24 24" aria-hidden="true">${paths}</svg>`;
 }
 const bookPlaceholder = (cls = "ic ic-faint") => icon("book", { cls });
+function loadingBlockHtml(label = "Loading…") {
+  return `<div class="loading-block"><span class="spinner lg"></span><div class="bars"><div class="bar"></div><div class="bar"></div><div class="bar"></div></div><span>${esc(label)}</span></div>`;
+}
 function thumbFallbackHtml() {
   return `<div class="thumb thumb-fallback">${bookPlaceholder("ic")}</div>`;
 }
@@ -1022,7 +1025,7 @@ function renderListingBody() {
   if (S.browseErr && !S.browseResults.length)
     host.innerHTML = `<div class="banner err"><div class="grow">Error: ${esc(S.browseErr)}</div><button class="btn small" id="listing-retry">Retry</button></div>`;
   else if (!S.browseResults.length && S.browseLoading)
-    host.innerHTML = `<div class="empty"><span class="spinner"></span><p style="margin-top:14px">Loading…</p></div>`;
+    host.innerHTML = loadingBlockHtml("Loading from source…");
   else if (!S.browseResults.length)
     host.innerHTML = `<div class="empty"><div class="big">${navIcon("browse", false, "ic ic-hero")}</div><h3>No results</h3><p>Try a different search or mode.</p></div>`;
   else
@@ -1255,7 +1258,7 @@ async function openManga(id) {
   S.mangaLoading = true;
   showView("manga");
   const root = $("#view-manga");
-  root.innerHTML = `<div class="empty"><span class="spinner"></span><p style="margin-top:14px">Loading…</p></div>`;
+  root.innerHTML = loadingBlockHtml("Loading series…");
   try {
     const page = await invoke("get_manga", { id });
     S.manga = page.manga; S.chapters = page.chapters; S.defaults = page.defaults;
@@ -1715,7 +1718,7 @@ function renderReader() {
     <div class="reader-progressbar"><div style="width:${pct}%"></div></div>
     <div class="reader-stage ${rd.mode === "webtoon" ? "webtoon" : ""}" id="rd-stage">
       ${rd.loading && !rd.pages.length
-        ? `<div class="reader-loading"><span class="spinner"></span><span>Loading chapter…</span></div>`
+        ? `<div class="reader-loading"><span class="spinner lg"></span><span>Loading chapter…</span></div>`
         : rd.error
           ? `<div class="reader-error"><div class="reader-error-ic">${icon("errorOutline", { outline: true, cls: "ic ic-hero" })}</div><span>${esc(rd.error)}</span><button class="btn" id="rd-retry">${icon("refresh")} Retry</button></div>`
           : rd.mode === "webtoon"
