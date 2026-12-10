@@ -374,7 +374,8 @@ pub fn queue_chapter_rows(state: &AppState, m: &db::Manga, chs: Vec<db::Chapter>
 
 
 /// Queues chapters first seen after `since` for one series, when the global
-/// switch and the series' own toggle are both on. Returns how many were queued.
+/// switch is on and the series is not excluded (per-series opt-out). Returns
+/// how many were queued.
 pub fn queue_auto_downloads(state: &AppState, manga_id: i64, since: i64) -> usize {
     let global_on = state.db().setting("auto_download").as_deref() == Some("1");
     if !global_on {

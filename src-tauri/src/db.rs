@@ -12,7 +12,7 @@ impl Db {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(
             "PRAGMA foreign_keys=ON;
-             CREATE TABLE manga(id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, description TEXT DEFAULT '', author TEXT DEFAULT '', artist TEXT DEFAULT '', genres TEXT DEFAULT '', status TEXT DEFAULT '', favorite INTEGER DEFAULT 0, added_at INTEGER DEFAULT 0, category_id INTEGER DEFAULT 0, auto_download INTEGER DEFAULT 0, hidden INTEGER DEFAULT 0, lib_order INTEGER DEFAULT 0, UNIQUE(source,key));
+             CREATE TABLE manga(id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, description TEXT DEFAULT '', author TEXT DEFAULT '', artist TEXT DEFAULT '', genres TEXT DEFAULT '', status TEXT DEFAULT '', favorite INTEGER DEFAULT 0, added_at INTEGER DEFAULT 0, category_id INTEGER DEFAULT 0, auto_download INTEGER DEFAULT 1, hidden INTEGER DEFAULT 0, lib_order INTEGER DEFAULT 0, UNIQUE(source,key));
              CREATE TABLE chapter(id INTEGER PRIMARY KEY, manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, key TEXT NOT NULL, name TEXT NOT NULL, number REAL DEFAULT -1, scanlator TEXT DEFAULT '', date INTEGER DEFAULT 0, ord INTEGER DEFAULT 0, read INTEGER DEFAULT 0, last_page INTEGER DEFAULT 0, read_at INTEGER DEFAULT 0, bookmark INTEGER DEFAULT 0, first_seen INTEGER DEFAULT 0, UNIQUE(manga_id,key));
              CREATE TABLE category(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, sort_order INTEGER DEFAULT 0);
              CREATE TABLE settings(k TEXT PRIMARY KEY, v TEXT);
@@ -263,7 +263,26 @@ impl Db {
             .map(|names| names.iter().any(|n| n == "auto_download"))
             .unwrap_or(false);
         if !has_auto_download {
-            c.execute("ALTER TABLE manga ADD COLUMN auto_download INTEGER DEFAULT 0", [])?;
+            c.execute("ALTER TABLE manga ADD COLUMN auto_download INTEGER DEFAULT 1", [])?;
+        }
+        // Auto-download flipped from per-series opt-in to opt-out: every series
+        // is included unless the user excluded it. Rows written by older builds
+        // stored 0 for "never opted in", so convert them once to excluded (2)
+        // to preserve their previous behaviour; rows the user explicitly opted
+        // in (1) stay included. New rows default to included (see upsert_manga
+        // and the table DEFAULT 1 above).
+        {
+            let done: bool = c
+                .query_row("SELECT 1 FROM settings WHERE k='auto_download_optout_migrated_v1'", [], |_| Ok(()))
+                .optional()
+                .is_ok_and(|o| o.is_some());
+            if !done {
+                let _ = c.execute("UPDATE manga SET auto_download=2 WHERE auto_download=0", []);
+                let _ = c.execute(
+                    "INSERT INTO settings(k,v) VALUES('auto_download_optout_migrated_v1','1') ON CONFLICT(k) DO UPDATE SET v='1'",
+                    [],
+                );
+            }
         }
         // chapters.first_seen: when this build first saw the chapter row (0 = unknown,
         // e.g. backfilled old rows). Auto-download only queues chapters whose first_seen
@@ -1088,15 +1107,19 @@ impl Db {
 
     // ---------- auto-download ----------
 
-    /// Per-series auto-download toggle (Tachiyomi: "Auto-download new chapters").
+    /// Per-series auto-download inclusion (opt-out): true unless the user
+    /// excluded this series on its page. Stored values: 1 = included,
+    /// 0 = explicitly excluded (new opt-out UI), 2 = legacy row that was never
+    /// opted in under the old opt-in scheme (migrated to excluded on open).
     pub fn manga_auto_download(&self, manga_id: i64) -> bool {
         self.0
             .query_row("SELECT auto_download FROM manga WHERE id=?", [manga_id], |r| r.get::<_, i64>(0))
-            .map(|v| v != 0)
-            .unwrap_or(false)
+            .map(|v| v == 1)
+            .unwrap_or(true)
     }
 
     pub fn set_manga_auto_download(&self, manga_id: i64, on: bool) {
+        // `on` = included (new chapters auto-download); off = explicitly excluded.
         let _ = self
             .0
             .execute("UPDATE manga SET auto_download=? WHERE id=?", params![on as i64, manga_id]);
@@ -1241,7 +1264,7 @@ mod tests {
     fn test_db() -> Db {
         let db = Db(Connection::open_in_memory().unwrap());
         db.0.execute_batch("PRAGMA foreign_keys=ON;
-          CREATE TABLE manga(id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, description TEXT DEFAULT '', author TEXT DEFAULT '', artist TEXT DEFAULT '', genres TEXT DEFAULT '', status TEXT DEFAULT '', favorite INTEGER DEFAULT 0, added_at INTEGER DEFAULT 0, category_id INTEGER DEFAULT 0, auto_download INTEGER DEFAULT 0, hidden INTEGER DEFAULT 0, lib_order INTEGER DEFAULT 0, UNIQUE(source,key));
+          CREATE TABLE manga(id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, description TEXT DEFAULT '', author TEXT DEFAULT '', artist TEXT DEFAULT '', genres TEXT DEFAULT '', status TEXT DEFAULT '', favorite INTEGER DEFAULT 0, added_at INTEGER DEFAULT 0, category_id INTEGER DEFAULT 0, auto_download INTEGER DEFAULT 1, hidden INTEGER DEFAULT 0, lib_order INTEGER DEFAULT 0, UNIQUE(source,key));
           CREATE TABLE chapter(id INTEGER PRIMARY KEY, manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, key TEXT NOT NULL, name TEXT NOT NULL, number REAL DEFAULT -1, scanlator TEXT DEFAULT '', date INTEGER DEFAULT 0, ord INTEGER DEFAULT 0, read INTEGER DEFAULT 0, last_page INTEGER DEFAULT 0, read_at INTEGER DEFAULT 0, bookmark INTEGER DEFAULT 0, first_seen INTEGER DEFAULT 0, UNIQUE(manga_id,key));
           CREATE TABLE category(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, sort_order INTEGER DEFAULT 0);
           CREATE TABLE settings(k TEXT PRIMARY KEY, v TEXT);
@@ -1295,9 +1318,13 @@ mod tests {
     fn auto_download_only_queues_chapters_seen_since_last_update() {
         let db = test_db();
         let (a, b, _) = seed_two_library_series(&db);
+        // Opt-out: new series are included by default; opting out excludes one.
+        assert!(db.manga_auto_download(a));
+        assert!(db.manga_auto_download(b));
+        db.set_manga_auto_download(b, false);
+        assert!(!db.manga_auto_download(b));
         db.set_manga_auto_download(a, true);
         assert!(db.manga_auto_download(a));
-        assert!(!db.manga_auto_download(b));
 
         let chs: Vec<ChapterEntry> = (0..3)
             .rev()
