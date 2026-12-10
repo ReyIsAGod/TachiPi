@@ -31,15 +31,22 @@ pub fn run() {
         .register_uri_scheme_protocol("tachipi", |ctx, request| {
             let _ = ctx;
             match crate::commands::serve_image(request.uri().to_string()) {
-                Ok((bytes, mime)) => Response::builder()
-                    .header(header::CONTENT_TYPE, mime)
-                    .header(header::CACHE_CONTROL, "public, max-age=86400")
-                    .body(bytes)
-                    .unwrap_or_else(|_| Response::new(Vec::new())),
-                Err(_) => Response::builder()
-                    .status(404)
-                    .body(Vec::new())
-                    .unwrap_or_else(|_| Response::new(Vec::new())),
+                Ok((bytes, mime)) => {
+                    let len = bytes.len().to_string();
+                    Response::builder()
+                        .header(header::CONTENT_TYPE, mime)
+                        .header(header::CONTENT_LENGTH, len)
+                        .header(header::CACHE_CONTROL, "public, max-age=86400")
+                        .header("Access-Control-Allow-Origin", "*")
+                        .body(bytes)
+                        .unwrap_or_else(|_| Response::new(Vec::new()))
+                }
+                Err(_) => {
+                    Response::builder()
+                        .status(404)
+                        .body(Vec::new())
+                        .unwrap_or_else(|_| Response::new(Vec::new()))
+                }
             }
         })
         .setup(|app| {

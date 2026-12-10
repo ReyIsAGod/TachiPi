@@ -13,20 +13,25 @@ const fmtDate = (ts) => {
 const debounce = (fn, ms = 220) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
 
 /* ---- Tauri bridge (falls back to a stub for plain-browser previews) ---- */
-const inTauri = typeof window.__TAURI__ !== "undefined";
+const T = () => window.__TAURI__;
+const inTauri = () => !!window.__TAURI__;
 async function invoke(cmd, args = {}) {
-  if (inTauri) return window.__TAURI__.core.invoke(cmd, args);
-  console.warn("[preview] invoke", cmd, args);
+  if (inTauri()) return window.__TAURI__.core.invoke(cmd, args);
+  if (location.protocol.startsWith("http")) console.warn("[preview] invoke", cmd, args);
   return undefined;
 }
 async function listen(event, fn) {
-  if (!inTauri) return () => {};
+  if (!inTauri()) return () => {};
   return window.__TAURI__.event.listen(event, (e) => fn(e.payload));
 }
-const imgUrl = (url) => (url ? `tachipi://img/${encodeURIComponent(url)}` : "");
+const imgUrl = (url) => {
+  if (!url) return "";
+  const base = S.meta?.imageBase;
+  return base ? `${base}/img/${encodeURIComponent(url)}` : `tachipi://img/${encodeURIComponent(url)}`;
+};
 const coverImg = (url, title) =>
   url
-    ? `<img class="cover" loading="lazy" src="${esc(imgUrl(url))}" alt="${esc(title)}" onerror="this.remove();this.parentNode&&this.parentNode.insertAdjacentHTML('beforeend','<div class=cover-fallback>📖</div>')">`
+    ? `<img class="cover" loading="lazy" src="${esc(imgUrl(url))}" alt="${esc(title)}">`
     : `<div class="cover-fallback">📖</div>`;
 
 /* ---- global state ---- */
@@ -169,6 +174,7 @@ async function gotoTab(tab) {
   else if (tab === "stats") await renderStats();
   else if (tab === "hidden") await renderHidden();
   else if (tab === "settings") await renderSettings();
+}
 
 /* ---- modal / menu helpers ---- */
 function openModal(title, bodyHtml, footButtons = []) {
@@ -280,6 +286,14 @@ function bindCards(root, items, onOpen, opts = {}) {
   root.querySelectorAll(".card").forEach((el) => {
     const id = +el.dataset.id;
     const item = items.find((x) => (x.id ?? x.mangaId) === id);
+    let downAt = null;
+    el.addEventListener("mousedown", (e) => { downAt = { x: e.clientX, y: e.clientY }; });
+    el.addEventListener("mouseup", (e) => {
+      if (!downAt || el.classList.contains("dragging")) return;
+      const moved = Math.hypot(e.clientX - downAt.x, e.clientY - downAt.y);
+      downAt = null;
+      if (moved < 8 && item) onOpen(item, el);
+    });
     el.addEventListener("click", () => { if (!el.classList.contains("dragging")) onOpen(item, el); });
     if (opts.draggable) {
       el.addEventListener("dragstart", (e) => {
@@ -556,9 +570,8 @@ async function renderStats() {
     </div>
     <div class="ring-wrap">
       <svg width="130" height="130" viewBox="0 0 130 130">
-        <defs><linearGradient id="rg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7c3aed"/><stop offset="1" stop-color="#06b6d4"/></linearGradient></defs>
         <circle cx="65" cy="65" r="52" fill="none" stroke="var(--panel-2)" stroke-width="11"/>
-        <circle cx="65" cy="65" r="52" fill="none" stroke="url(#rg)" stroke-width="11" stroke-linecap="round"
+        <circle cx="65" cy="65" r="52" fill="none" stroke="var(--accent)" stroke-width="11" stroke-linecap="round"
           stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - pct / 100)}" transform="rotate(-90 65 65)"/>
         <text x="65" y="72" text-anchor="middle" font-size="24" font-weight="800" fill="var(--text)">${pct}%</text>
       </svg>
@@ -928,7 +941,11 @@ async function refreshDownloads() {
 
 
 /* ---- manga page ---- */
+let lastOpenAt = 0, lastOpenId = null;
 async function openManga(id) {
+  const now = Date.now();
+  if (id === lastOpenId && now - lastOpenAt < 400) return; // mouseup+click double-fire
+  lastOpenId = id; lastOpenAt = now;
   S.manga = { id };
   S.reader = null;
   S.bookmarkedOnly = false;
@@ -2076,6 +2093,11 @@ async function saveFile(defaultName, filters) { return invoke("save_file", { def
 
 /* ---- boot ---- */
 async function bootRefresh() {
+  // defaults so the shell always renders even if the first call fails
+  if (!S.navOrder.length) {
+    S.navOrder = ["library", "recents", "history", "browse", "downloads", "stats", "hidden", "settings"];
+    S.navHidden = new Set();
+  }
   const meta = await invoke("app_meta").catch(() => null);
   if (meta) {
     S.meta = meta;
@@ -2175,12 +2197,30 @@ async function boot() {
     }
   }
 }
+// Broken cover/page images (e.g. offline) → swap in a placeholder glyph.
+document.addEventListener("error", (e) => {
+  const t = e.target;
+  if (t && t.tagName === "IMG" && !t.dataset.fallback) {
+    t.dataset.fallback = "1";
+    t.classList.add("cover-broken");
+    t.removeAttribute("src");
+    const wrap = t.parentElement;
+    if (wrap && !wrap.querySelector(".cover-fallback")) {
+      const fb = document.createElement("div");
+      fb.className = "cover-fallback";
+      fb.textContent = "📖";
+      wrap.appendChild(fb);
+    }
+  }
+}, true);
+
 document.addEventListener("DOMContentLoaded", () => {
   boot().catch((e) => {
     console.error(e);
-    $("#view-library").innerHTML = `<div class="empty"><div class="big">⚠</div><h3>Startup error</h3><p>${esc(e)}</p></div>`;
+    const host = $("#view-library");
+    if (host) host.innerHTML = `<div class="empty"><div class="big">⚠</div><h3>Startup error</h3><p>${esc(e)}</p></div>`;
+    const pill = $("#server-pill");
+    if (pill) pill.innerHTML = `<span class="server-dot failed"></span><span class="side-foot-text">Startup error</span>`;
     showView("library");
   });
 });
-
-}

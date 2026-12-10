@@ -66,6 +66,7 @@ pub async fn app_meta(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Value> 
         "coversDir": covers::dir().to_string_lossy(),
         "coversSize": covers::size(),
         "dataDir": db::data_dir().to_string_lossy(),
+        "imageBase": state.image_base(),
     }))
 }
 
@@ -157,13 +158,12 @@ pub async fn set_library_order(state: State<'_, Arc<S>>, ids: Vec<i64>) -> CmdRe
 
 // ---- manga page ----
 
-pub fn manga_dto(state: &AppState, m: &db::Manga) -> MangaDto {
-    let db = state.db();
+pub fn manga_dto(state: &AppState, db: &Db, m: &db::Manga) -> MangaDto {
     let mut d = MangaDto::from(m);
     d.category_id = db.manga_category(m.id);
     d.auto_download = db.manga_auto_download(m.id);
     d.reader = db.manga_reader(m.id).map(|(mode, rtl, dual)| ReaderDto { mode, rtl, dual });
-    d.source_name = state.source_display_name(&m.source);
+    d.source_name = state.source_display_name_with(db, &m.source);
     d
 }
 
@@ -201,8 +201,7 @@ pub struct MangaPageDto {
     pub defaults: ReaderDto,
 }
 
-pub fn reader_defaults(state: &AppState) -> ReaderDto {
-    let db = state.db();
+pub fn reader_defaults(db: &Db) -> ReaderDto {
     ReaderDto {
         mode: if db.setting("mode").as_deref() == Some("webtoon") { "webtoon".into() } else { "paged".into() },
         rtl: db.setting("rtl").as_deref() == Some("1"),
@@ -216,8 +215,8 @@ pub async fn get_manga(state: State<'_, Arc<S>>, id: i64) -> CmdResult<MangaPage
     run_blocking(move || {
         let db = st.db();
         let m = db.manga(id).ok_or_else(|| anyhow::anyhow!("series not found"))?;
-        let dto = manga_dto(&st, &m);
-        let defaults = reader_defaults(&st);
+        let dto = manga_dto(&st, &db, &m);
+        let defaults = reader_defaults(&db);
         drop(db);
         let downloaded = st.downloaded_ids(id);
         let chapters = chapter_dtos(&st, id, &downloaded);
@@ -1394,16 +1393,34 @@ pub fn open_url(url: &str) -> std::io::Result<()> {
     }
 }
 
-// ---- image protocol (tachipi://img/<encoded-url>) ----
+// ---- image serving (loopback HTTP + custom protocol fallback) ----
 
-/// Serves cover/page bytes: local `file:`/`cbz:` pages via the downloads
-/// helpers, remote covers through the on-disk cover cache (same as egui).
+/// Extracts the encoded target URL from a full request URI
+/// (`tachipi://img/<enc>`, `http://tachipi.localhost/img/<enc>`, ...).
 pub fn serve_image(uri: String) -> Result<(Vec<u8>, &'static str), String> {
     let raw = uri
-        .strip_prefix("tachipi://img/")
-        .or_else(|| uri.strip_prefix("tachipi://localhost/img/"))
+        .split_once("/img/")
+        .map(|(_, rest)| rest)
+        .or_else(|| uri.strip_prefix("tachipi://img/"))
         .ok_or("bad image uri")?;
-    let url = percent_decode(raw);
+    serve_image_path(raw)
+}
+
+/// Serves cover/page bytes for the percent-encoded target URL taken from the
+/// `/img/<encoded>` path segment: local `file:`/`cbz:` pages via the downloads
+/// helpers, remote covers through the on-disk cover cache (same as egui).
+pub fn serve_image_path(encoded: &str) -> Result<(Vec<u8>, &'static str), String> {
+    let url = {
+        let d = percent_decode(encoded);
+        // double-encoded payloads (e.g. %252F) — decode until stable, max 3x
+        let mut cur = d;
+        for _ in 0..2 {
+            let n = percent_decode(&cur);
+            if n == cur { break; }
+            cur = n;
+        }
+        cur
+    };
     let bytes = if url.starts_with("file:") || url.starts_with("cbz:") {
         downloads::read_local(&url).map_err(|e| e.to_string())?
     } else if let Some(b) = covers::read(&url) {
@@ -1458,4 +1475,53 @@ fn percent_decode(s: &str) -> String {
     }
     String::from_utf8_lossy(&out).into_owned()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Db;
+    use crate::source::MangaEntry;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// Regression: `get_manga` held the Db mutex while `manga_dto` resolved
+    /// the source display name — with an empty live-sources list that fell
+    /// back to `state.db()`, re-locking the same non-reentrant mutex and
+    /// hanging forever on “Loading…”. Both halves are pinned here.
+    #[test]
+    fn manga_dto_builds_under_held_guard() {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let db = Db::open_in_memory_for_test();
+            let id = db
+                .upsert_manga("tachidesk:2131019126180322627", &MangaEntry { key: "33".into(), title: "Frieren".into(), ..Default::default() })
+                .unwrap();
+            db.set_favorite(id, true);
+            // saved source row so the db fallback path is exercised
+            let _ = db.0.execute(
+                "INSERT INTO sources(id,name,lang) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, lang=excluded.lang",
+                rusqlite::params!["tachidesk:2131019126180322627", "Weeb Central", "en"],
+            );
+            let m = db.manga(id).unwrap();
+            // Empty live-sources list, exactly the state that triggered the
+            // hang (Browse never visited); the guard stays held throughout.
+            let dto = {
+                let guard = &db;
+                let mut d = MangaDto::from(&m);
+                d.category_id = guard.manga_category(m.id);
+                d.auto_download = guard.manga_auto_download(m.id);
+                d.reader = guard.manga_reader(m.id).map(|(mode, rtl, dual)| ReaderDto { mode, rtl, dual });
+                d.source_name = crate::state::resolve_source_name(&[], guard, &m.source);
+                d
+            };
+            let defaults = reader_defaults(&db);
+            let _ = tx.send((dto.title, dto.source_name, defaults.mode));
+        });
+        let (title, source_name, mode) = rx.recv_timeout(Duration::from_secs(10)).expect("get_manga helpers deadlocked");
+        assert_eq!(title, "Frieren");
+        assert_eq!(source_name, "Weeb Central");
+        assert_eq!(mode, "paged");
+    }
+}
+
 

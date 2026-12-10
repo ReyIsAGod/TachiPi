@@ -40,6 +40,11 @@ pub struct AppState {
     pub dl_next_id: AtomicU64,
     pub hidden_unlocked: AtomicBool,
     pub app: AppHandle,
+    /// Base URL (`http://127.0.0.1:<port>`) of the app's own loopback image
+    /// server. Empty until it starts. WebView2 doesn't reliably deliver
+    /// custom-scheme (`tachipi://`) <img> requests to the Rust handler, so
+    /// covers/pages are served over plain loopback HTTP instead.
+    pub image_base: Mutex<String>,
 }
 
 pub fn default_downloads_dir() -> PathBuf {
@@ -80,7 +85,9 @@ impl AppState {
             dl_next_id: AtomicU64::new(0),
             hidden_unlocked: AtomicBool::new(false),
             app,
+            image_base: Mutex::new(String::new()),
         });
+        state.spawn_image_server();
         // one-shot installer setup request (same contract as the egui build)
         if manage && !state.srv.installed() {
             if let Some(key) = state.srv.installer_setup_request() {
@@ -146,13 +153,30 @@ impl AppState {
 
 impl AppState {
     pub fn source_info(&self, id: &str) -> Option<SourceInfo> {
-        self.sources
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|s| s.id == id)
-            .cloned()
-            .or_else(|| self.db().source_info(id).map(|(name, lang)| SourceInfo { id: id.into(), name, lang, latest: true, nsfw: false }))
+        // NOTE: never hold the sources guard (or a caller's db guard) across
+        // the db fallback — std Mutex is not reentrant and this deadlocks.
+        let live = {
+            let guard = self.sources.lock().unwrap();
+            guard.iter().find(|s| s.id == id).cloned()
+        };
+        live.or_else(|| self.db().source_info(id).map(|(name, lang)| SourceInfo { id: id.into(), name, lang, latest: true, nsfw: false }))
+            .or_else(|| {
+                if id == "mangadex" {
+                    Some(SourceInfo { id: id.into(), name: "MangaDex".into(), lang: "en".into(), latest: true, nsfw: false })
+                } else {
+                    None
+                }
+            })
+    }
+
+    /// Like `source_info`, but uses an already-held db guard for the fallback
+    /// (for callers that hold one — re-locking would deadlock).
+    pub fn source_info_with(&self, db: &Db, id: &str) -> Option<SourceInfo> {
+        let live = {
+            let guard = self.sources.lock().unwrap();
+            guard.iter().find(|s| s.id == id).cloned()
+        };
+        live.or_else(|| db.source_info(id).map(|(name, lang)| SourceInfo { id: id.into(), name, lang, latest: true, nsfw: false }))
             .or_else(|| {
                 if id == "mangadex" {
                     Some(SourceInfo { id: id.into(), name: "MangaDex".into(), lang: "en".into(), latest: true, nsfw: false })
@@ -164,6 +188,11 @@ impl AppState {
 
     pub fn source_display_name(&self, id: &str) -> String {
         self.source_info(id).map(|s| s.name).unwrap_or_else(|| id.to_string())
+    }
+
+    pub fn source_display_name_with(&self, db: &Db, id: &str) -> String {
+        let live = self.sources.lock().unwrap().clone();
+        resolve_source_name(&live, db, id)
     }
 
     pub fn source_dir_name(&self, id: &str) -> Option<String> {
@@ -181,8 +210,13 @@ impl AppState {
         if want == "mangadex (en)" {
             return Some("mangadex".to_string());
         }
-        if let Some(s) = self.sources.lock().unwrap().iter().find(|s| self.source_dir_name(&s.id).map(|d| d.to_lowercase()) == Some(want.clone())) {
-            return Some(s.id.clone());
+        // Clone the list first: source_dir_name() re-locks `sources` (and maybe
+        // the db), and std Mutex is not reentrant.
+        let live: Vec<SourceInfo> = self.sources.lock().unwrap().clone();
+        for s in &live {
+            if self.source_dir_name(&s.id).map(|d| d.to_lowercase()) == Some(want.clone()) {
+                return Some(s.id.clone());
+            }
         }
         self.db().all_sources().into_iter().find_map(|(id, name, lang)| {
             if format!("{} ({})", name, lang.to_uppercase()).to_lowercase() == want {
@@ -202,13 +236,15 @@ impl AppState {
     }
 
     pub fn downloaded_ids(&self, manga_id: i64) -> HashSet<i64> {
-        let (dir, list) = {
+        let (m, chs) = {
             let db = self.db();
             let Some(m) = db.manga(manga_id) else { return HashSet::new() };
             let chs = db.chapters(manga_id);
-            let Some(dir) = self.manga_dl_dir(&m) else { return HashSet::new() };
-            (dir, chs.iter().map(|c| (c.id, c.scanlator.clone(), c.name.clone())).collect::<Vec<_>>())
+            (m, chs)
         };
+        // manga_dl_dir may lock the db again (via source_info) — never while held.
+        let Some(dir) = self.manga_dl_dir(&m) else { return HashSet::new() };
+        let list: Vec<(i64, String, String)> = chs.iter().map(|c| (c.id, c.scanlator.clone(), c.name.clone())).collect();
         downloads::downloaded_set(&dir, &list)
     }
 }
@@ -233,6 +269,21 @@ pub fn snapshot_jobs(state: &AppState) -> Vec<serde_json::Value> {
             })
         })
         .collect()
+}
+
+/// Display name for a source id: live list first, then the saved sources
+/// table (via the caller's db guard — never re-lock), then the id itself.
+pub fn resolve_source_name(live: &[SourceInfo], db: &Db, id: &str) -> String {
+    if let Some(s) = live.iter().find(|s| s.id == id) {
+        return s.name.clone();
+    }
+    if let Some((name, _)) = db.source_info(id) {
+        return name;
+    }
+    if id == "mangadex" {
+        return "MangaDex".to_string();
+    }
+    id.to_string()
 }
 
 pub fn make_source(id: &str, base: &str) -> Option<Arc<dyn Source>> {
@@ -462,4 +513,98 @@ impl AppState {
         });
     }
 }
+
+// ---------- loopback image server ----------
+
+impl AppState {
+    /// Serves covers/pages on an ephemeral loopback port so the webview can
+    /// load them with plain <img src="http://127.0.0.1:<port>/img/<encoded>">.
+    /// Std-only HTTP/1.1; binds 127.0.0.1:0 (OS-assigned port).
+    pub fn spawn_image_server(self: &Arc<Self>) {
+        let st = self.clone();
+        std::thread::spawn(move || {
+            let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
+                Ok(l) => l,
+                Err(_) => return,
+            };
+            let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+            if port == 0 {
+                return;
+            }
+            *st.image_base.lock().unwrap() = format!("http://127.0.0.1:{port}");
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let st2 = st.clone();
+                std::thread::spawn(move || handle_image_request(&mut s, &st2));
+            }
+        });
+    }
+
+    pub fn image_base(&self) -> String {
+        self.image_base.lock().unwrap().clone()
+    }
+}
+
+fn handle_image_request(s: &mut std::net::TcpStream, _state: &Arc<AppState>) {
+    use std::io::{Read, Write};
+    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+    let _ = s.set_write_timeout(Some(std::time::Duration::from_secs(30)));
+    let mut buf = vec![0u8; 8192];
+    let n = match s.read(&mut buf) {
+        Ok(n) if n > 0 => n,
+        _ => return,
+    };
+    let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+    let mut lines = head.lines();
+    let first = lines.next().unwrap_or_default();
+    let mut parts = first.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    if method.is_empty() || target.is_empty() {
+        respond(s, 400, "text/plain", b"bad request");
+        return;
+    }
+    if method != "GET" && method != "HEAD" {
+        respond(s, 405, "text/plain", b"method not allowed");
+        return;
+    }
+    // target is the raw request-target, e.g. /img/http%3A%2F%2F...
+    let path = target.split('?').next().unwrap_or(target);
+    let Some(encoded) = path.strip_prefix("/img/") else {
+        respond(s, 404, "text/plain", b"not found");
+        return;
+    };
+    match crate::commands::serve_image_path(encoded) {
+        Ok((bytes, mime)) => {
+            let head_out = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: public, max-age=86400\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+                bytes.len()
+            );
+            let _ = s.write_all(head_out.as_bytes());
+            if method == "GET" {
+                let _ = s.write_all(&bytes);
+            }
+            let _ = s.flush();
+        }
+        Err(e) => respond(s, 404, "text/plain", e.as_bytes()),
+    }
+}
+
+fn respond(s: &mut std::net::TcpStream, code: u16, mime: &str, body: &[u8]) {
+    use std::io::Write;
+    let reason = match code {
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        _ => "Error",
+    };
+    let head = format!(
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = s.write_all(head.as_bytes());
+    let _ = s.write_all(body);
+    let _ = s.flush();
+}
+
 
