@@ -141,17 +141,32 @@ pub fn remove_store(base: &str, url: &str) -> Result<()> {
 /// of the same repository must compare equal (case / trailing slash aside).
 pub fn canonical_store_url(url: &str) -> String {
     let u = url.trim().trim_end_matches('/').to_lowercase();
-    let u = u.split('?').next().unwrap_or(&u).to_string();
-    match u.strip_suffix("/index.min.json") {
+    let mut u = u.split('?').next().unwrap_or(&u).to_string();
+    // All published Keiyoushi hosts/paths are the same repository.
+    for prefix in [
+        "https://github.com/keiyoushi/extensions/raw/repo/",
+        "https://raw.githubusercontent.com/keiyoushi/extensions/repo/",
+        "https://raw.githubusercontent.com/keiyoushi/extensions-source/repo/",
+        "https://keiyoushi.github.io/extensions-source/repo/",
+        "https://keiyoushi.github.io/extensions/repo/",
+    ] {
+        if let Some(rest) = u.strip_prefix(prefix) {
+            u = format!("keiyoushi-repo/{rest}");
+            break;
+        }
+    }
+    match u.strip_suffix("/index.min.json").or_else(|| u.strip_suffix("/index.pb")) {
         Some(base) => format!("{base}/repo.json"),
         None => u,
     }
 }
 
 /// The Keiyoushi extension repository — TachiPi's default store (restored
-/// in 1.2.5+; it was briefly un-defaulted in 1.2.3). Canonical `repo.json`
-/// spelling; Suwayomi accepts the legacy `index.min.json` form too.
-pub const KEIYOUSHI_STORE_URL: &str = "https://raw.githubusercontent.com/keiyoushi/extensions-source/repo/repo.json";
+/// in 1.2.5+; it was briefly un-defaulted in 1.2.3). This is the URL
+/// Keiyoushi currently publishes (the old `extensions-source/repo/…` URLs
+/// 404); Suwayomi also accepts its `index.min.json`/`repo.json` spellings
+/// and normalizes them to this form.
+pub const KEIYOUSHI_STORE_URL: &str = "https://github.com/keiyoushi/extensions/raw/repo/index.pb";
 
 /// Is this store the Keiyoushi repository (in any of its published forms:
 /// raw.githubusercontent.com/keiyoushi/…, keiyoushi.github.io…, …/repo.json)?
@@ -328,6 +343,8 @@ mod tests {
             "https://raw.githubusercontent.com/keiyoushi/extensions-source/repo/repo.json",
             "https://keiyoushi.github.io/extensions-source/repo/index.min.json",
             "HTTPS://RAW.GITHUBUSERCONTENT.COM/KEIYOUSHI/extensions-source/repo/repo.json",
+            "https://github.com/keiyoushi/extensions/raw/repo/index.pb",
+            "https://raw.githubusercontent.com/keiyoushi/extensions/repo/index.pb",
         ] {
             assert!(is_keiyoushi_store(u), "should detect: {u}");
         }
@@ -343,6 +360,18 @@ mod tests {
             canonical_store_url("https://raw.githubusercontent.com/keiyoushi/extensions-source/repo/index.min.json"),
             canonical_store_url("https://RAW.githubusercontent.com/keiyoushi/extensions-source/repo/repo.json/")
         );
+        // Every published Keiyoushi host/path/index-file spelling is one repository.
+        let canon = canonical_store_url(KEIYOUSHI_STORE_URL);
+        for u in [
+            "https://github.com/keiyoushi/extensions/raw/repo/index.pb",
+            "https://github.com/keiyoushi/extensions/raw/repo/index.min.json",
+            "https://github.com/keiyoushi/extensions/raw/repo/repo.json",
+            "https://raw.githubusercontent.com/keiyoushi/extensions/repo/index.pb",
+            "https://raw.githubusercontent.com/keiyoushi/extensions-source/repo/index.min.json",
+            "https://keiyoushi.github.io/extensions-source/repo/index.min.json",
+        ] {
+            assert_eq!(canonical_store_url(u), canon, "should canonicalize: {u}");
+        }
 
         let present = vec![
             StoreInfo { name: "Keiyoushi".into(), url: "https://raw.githubusercontent.com/keiyoushi/extensions-source/repo/repo.json".into() },
