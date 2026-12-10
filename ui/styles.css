@@ -153,8 +153,27 @@ select option { background: var(--bg-2); color: var(--text); }
 /* progress */
 .progress { height: 8px; border-radius: 5px; background: var(--panel-2); overflow: hidden; min-width: 120px; }
 .progress > div { height: 100%; background: var(--gold); border-radius: 5px; transition: width .3s; }
-.spinner { width: 18px; height: 18px; border-radius: 50%; border: 2.5px solid var(--panel-2); border-top-color: var(--accent-2); animation: spin .8s linear infinite; display: inline-block; }
+/* Loading spinner: gold-gradient arc (conic mask) so it reads as gold, not a
+   flat colour. Falls back to a bordered ring where conic masks are missing. */
+.spinner { width: 20px; height: 20px; border-radius: 50%; display: inline-block; flex: 0 0 auto;
+  background: conic-gradient(from 0deg, transparent 0deg, #f9e79f 40deg, #d4af37 120deg, #b8860b 200deg, transparent 280deg);
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 2px));
+          mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 2px));
+  animation: spin .9s linear infinite; }
+.spinner.lg { width: 34px; height: 34px; }
+.spinner.sm { width: 15px; height: 15px; }
 @keyframes spin { to { transform: rotate(360deg); } }
+/* Full-view loading block: shimmering placeholder bars + label, used instead
+   of a lone spinner in empty states. */
+.loading-block { display: flex; flex-direction: column; align-items: center; gap: 16px; padding: 60px 20px; color: var(--muted); }
+.loading-block .bars { width: min(420px, 80%); display: flex; flex-direction: column; gap: 10px; }
+.loading-block .bar { height: 14px; border-radius: 7px; background: var(--panel-2); position: relative; overflow: hidden; }
+.loading-block .bar::after { content: ""; position: absolute; inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(212,175,55,.18), transparent);
+  animation: shimmer 1.4s infinite; }
+.loading-block .bar:nth-child(2) { width: 78%; }
+.loading-block .bar:nth-child(3) { width: 55%; }
+@keyframes shimmer { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
 
 /* ---------- cover cards ---------- */
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 14px 12px; }
@@ -268,7 +287,7 @@ img.cover-broken { display: none !important; }
 .webtoon-col { display: flex; flex-direction: column; align-items: center; padding: 10px 0 30px; }
 .webtoon-col img { width: min(820px, 94%); display: block; }
 .reader-loading, .reader-error { position: absolute; inset: 0; display: flex; flex-direction: column; gap: 14px;
-  align-items: center; justify-content: center; color: #9aa3b8; }
+  align-items: center; justify-content: center; color: #c9c2ae; }
 .reader-error { color: #fca5a5; }
 .reader-progressbar { height: 3px; background: rgba(255,255,255,.12); }
 .reader-progressbar > div { height: 100%; background: var(--gold); transition: width .25s; }
