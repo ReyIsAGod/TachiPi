@@ -175,7 +175,7 @@ img.cover-broken { display: none !important; }
 
 /* ---------- manga page ---------- */
 .manga-hero { display: flex; gap: 18px; margin-bottom: 16px; }
-.manga-cover { width: 104px; aspect-ratio: 2/3; border-radius: 12px; object-fit: cover; border: 1px solid var(--border);
+.manga-cover { width: 140px; height: 140px; border-radius: 12px; object-fit: cover; border: 1px solid var(--border);
   box-shadow: var(--shadow); flex: 0 0 auto; background: var(--panel-2); }
 .manga-info { flex: 1; min-width: 0; }
 .manga-info h1 { font-size: 22px; font-weight: 780; letter-spacing: -.4px; margin-bottom: 6px; }
