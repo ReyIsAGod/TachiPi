@@ -171,6 +171,7 @@ const ICON_PATHS = {
   delete: '<path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/>',
   check: '<path d="M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/>',
   moreHoriz: '<path d="M6 10c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm12 0c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm-6 0c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z"/>',
+  dragVertical: '<path d="M7 15.5c0 .28.22.5.5.5s.5-.22.5-.5-.22-.5-.5-.5-.5.22-.5.5zm0-9C7 6.78 7.22 7 7.5 7S8 6.78 8 6.5 7.78 6 7.5 6 7 6.22 7 6.5zm0 4.5c0 .28.22.5.5.5s.5-.22.5-.5S7.78 10 7.5 10 7 10.22 7 10.5zM7 19c-.28 0-.5.22-.5.5s.22.5.5.5.5-.22.5-.5S7.78 19 7.5 19zm9-12.5c0-.28-.22-.5-.5-.5s-.5.22-.5.5.22.5.5.5.5-.22.5-.5zm0 4.5c0-.28-.22-.5-.5-.5s-.5.22-.5.5.22.5.5.5.5-.22.5-.5zm0 4.5c0-.28-.22-.5-.5-.5s-.5.22-.5.5.22.5.5.5.5-.22.5-.5zm0 4.5c0-.28-.22-.5-.5-.5s-.5.22-.5.5.22.5.5.5.5-.22.5-.5z"/>',
   play: '<path d="M8 5v14l11-7z"/>',
   pause: '<path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/>',
   skipNext: '<path d="m6 18 8.5-6L6 6v12zM16 6v12h2V6h-2z"/>',
@@ -1944,8 +1945,7 @@ async function renderSettings() {
     const t = TABS[key]; if (!t) return "";
     const hideable = key !== "settings" && key !== "hidden";
     return `<div class="nav-row" data-navrow="${key}">
-      <button class="icon-btn" data-navmove="-1" ${i === 0 ? "disabled" : ""} title="Move up">${icon("arrowUp")}</button>
-      <button class="icon-btn" data-navmove="1" ${i === S.navOrder.length - 1 ? "disabled" : ""} title="Move down">${icon("arrowDown")}</button>
+      <span class="nav-grip" title="Drag to reorder" aria-hidden="true">${icon("dragVertical")}</span>
       <div class="grow"><span class="nav-icon">${navIcon(key, S.tab === key)}</span><span>${esc(t.label)}</span></div>
       ${hideable
         ? `<label class="chk"><input type="checkbox" data-navshow="${key}" ${S.navHidden.has(key) ? "" : "checked"}> Show</label>`
@@ -2066,17 +2066,70 @@ async function saveNavAndRerender() {
 }
 function bindSettings(root) {
   const set = (key, value) => invoke("set_setting", { key, value }).catch(() => {});
-  $("#nav-rows", root)?.addEventListener("click", async (e) => {
-    const mv = e.target.closest("[data-navmove]");
-    if (mv) {
-      const row = mv.closest("[data-navrow]");
-      const i = S.navOrder.indexOf(row.dataset.navrow);
-      const j = i + (+mv.dataset.navmove);
-      if (j < 0 || j >= S.navOrder.length) return;
-      [S.navOrder[i], S.navOrder[j]] = [S.navOrder[j], S.navOrder[i]];
+  const navRowsHost = $("#nav-rows", root);
+  if (navRowsHost) {
+    // Drag & drop reorder: enable dragging only from the grip handle so the
+    // Show checkbox and row text stay normally clickable.
+    let dragKey = null;
+    navRowsHost.addEventListener("mousedown", (e) => {
+      const grip = e.target.closest(".nav-grip");
+      const row = grip?.closest("[data-navrow]");
+      navRowsHost.querySelectorAll("[data-navrow]").forEach((r) => r.removeAttribute("draggable"));
+      if (row) row.setAttribute("draggable", "true");
+    });
+    navRowsHost.addEventListener("dragstart", (e) => {
+      const row = e.target.closest("[data-navrow]");
+      if (!row) return;
+      dragKey = row.dataset.navrow;
+      row.classList.add("dragging");
+      if (e.dataTransfer) {
+        e.dataTransfer.setData("text/plain", dragKey);
+        e.dataTransfer.effectAllowed = "move";
+      }
+    });
+    navRowsHost.addEventListener("dragover", (e) => {
+      const row = e.target.closest("[data-navrow]");
+      if (!row || !dragKey || row.dataset.navrow === dragKey) return;
+      e.preventDefault();
+      const r = row.getBoundingClientRect();
+      const after = e.clientY > r.top + r.height / 2;
+      navRowsHost.querySelectorAll("[data-navrow]").forEach((x) => x.classList.remove("drop-before", "drop-after"));
+      row.classList.add(after ? "drop-after" : "drop-before");
+    });
+    navRowsHost.addEventListener("dragleave", (e) => {
+      if (!navRowsHost.contains(e.relatedTarget)) {
+        navRowsHost.querySelectorAll("[data-navrow]").forEach((x) => x.classList.remove("drop-before", "drop-after"));
+      }
+    });
+    navRowsHost.addEventListener("drop", async (e) => {
+      e.preventDefault();
+      const row = e.target.closest("[data-navrow]");
+      const fromKey = dragKey || (e.dataTransfer ? e.dataTransfer.getData("text/plain") : "");
+      navRowsHost.querySelectorAll("[data-navrow]").forEach((x) => {
+        x.classList.remove("dragging", "drop-before", "drop-after");
+        x.removeAttribute("draggable");
+      });
+      dragKey = null;
+      if (!row || !fromKey || fromKey === row.dataset.navrow) return;
+      const from = S.navOrder.indexOf(fromKey);
+      let to = S.navOrder.indexOf(row.dataset.navrow);
+      if (from < 0 || to < 0) return;
+      const rect = row.getBoundingClientRect();
+      const after = e.clientY > rect.top + rect.height / 2;
+      const [moved] = S.navOrder.splice(from, 1);
+      to = S.navOrder.indexOf(row.dataset.navrow);
+      S.navOrder.splice(after ? to + 1 : to, 0, moved);
       await saveNavAndRerender();
-      return;
-    }
+    });
+    navRowsHost.addEventListener("dragend", () => {
+      dragKey = null;
+      navRowsHost.querySelectorAll("[data-navrow]").forEach((x) => {
+        x.classList.remove("dragging", "drop-before", "drop-after");
+        x.removeAttribute("draggable");
+      });
+    });
+  }
+  $("#nav-rows", root)?.addEventListener("click", async (e) => {
     const show = e.target.closest("[data-navshow]");
     if (show) {
       const key = show.dataset.navshow;
