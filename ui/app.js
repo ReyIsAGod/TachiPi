@@ -590,7 +590,7 @@ function serverBannerHtml() {
   if (s.state === "notInstalled")
     return `<div class="banner"><div class="banner-ic">${icon("extension")}</div><div class="grow"><strong>Set up extensions.</strong><div class="subtitle">Tachiyomi extensions run through Suwayomi-Server. The app can download it once (~330 MB) and run it silently in the background.</div></div><button class="btn primary" id="banner-setup">${icon("download")} Download & set up</button></div>`;
   if (s.state === "installing")
-    return `<div class="banner"><span class="spinner"></span><div class="grow">${esc(s.message || "Setting up…")}<div class="progress" style="margin-top:8px"><div style="width:${Math.round((s.frac || 0) * 100)}%"></div></div></div></div>`;
+    return `<div class="banner"><span class="spinner"></span><div class="grow">${esc(s.message || "Setting up…")}<div class="progress banner-progress"><div style="width:${Math.round((s.frac || 0) * 100)}%"></div></div></div></div>`;
   if (s.state === "starting")
     return `<div class="banner"><span class="spinner"></span><div class="grow">Starting the extension server… first start can take a minute.</div></div>`;
   if (s.state === "stopped")
@@ -598,6 +598,33 @@ function serverBannerHtml() {
   if (s.state === "failed")
     return `<div class="banner err"><div class="grow">${esc(s.message)}</div><button class="btn" id="banner-retry">Try again</button></div>`;
   return "";
+}
+function updateServerBannerInPlace(prev, next) {
+  // Swap just the banner node; a same-state progress tick (installing)
+  // updates the bar/message in place without touching anything else.
+  const banners = $$(".banner", document).filter((el) => el.querySelector("#banner-setup,#banner-start,#banner-retry") || el.querySelector(".spinner") || el.textContent.includes("extension server"));
+  for (const el of banners) {
+    const host = document.createElement("div");
+    host.innerHTML = serverBannerHtmlFor(next);
+    const fresh = host.firstElementChild;
+    if (!fresh) { el.remove(); continue; }
+    if (prev?.state === next?.state && next?.state === "installing") {
+      const bar = el.querySelector(".banner-progress > div, .progress > div");
+      const freshBar = fresh.querySelector(".progress > div");
+      const msg = el.querySelector(".grow");
+      const freshMsg = fresh.querySelector(".grow");
+      if (bar && freshBar) bar.style.width = freshBar.style.width;
+      if (msg && freshMsg) msg.childNodes[0].textContent = freshMsg.childNodes[0].textContent;
+      continue;
+    }
+    el.replaceWith(fresh);
+  }
+  bindServerBanner();
+}
+function serverBannerHtmlFor(sv) {
+  const save = S.server;
+  S.server = sv;
+  try { return serverBannerHtml(); } finally { S.server = save; }
 }
 function bindServerBanner() {
   // The banner is rendered by Library/Browse; bindServerBanner must be
@@ -2554,14 +2581,20 @@ async function boot() {
     }
   });
   await listen("server-changed", (v) => {
+    const prev = S.server;
     S.server = v;
     renderServerPill();
-    if (S.tab === "browse") {
-      if (S.curSource) { renderListing(); fetchListing(true); }
-      else renderBrowse();
+    // Never tear down the visible view for a background server change: the
+    // Settings page used to flicker/reload every watcher emit while
+    // Suwayomi was downloading. Update only the banner / server section in
+    // place; the underlying page (and anything typed into it) survives, and
+    // a full navigation re-renders from fresh state when the user moves.
+    updateServerBannerInPlace(prev, v);
+    const setBody = $("#set-server-body");
+    if (setBody && S.settings) {
+      setBody.innerHTML = serverSettingsHtml(v || {}, S.settings);
+      bindServerButtons($("#view-settings"));
     }
-    if (S.tab === "settings") renderSettings();
-    if (S.tab === "library") renderLibrary();
     bindServerBanner();
   });
   await listen("downloads-changed", (jobs) => {

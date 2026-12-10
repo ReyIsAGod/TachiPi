@@ -181,6 +181,7 @@ img.cover-broken { display: none !important; }
 .banner.warn { border-color: rgba(251,191,36,.4); background: rgba(251,191,36,.07); }
 .banner.err { border-color: rgba(248,113,113,.4); background: rgba(248,113,113,.07); }
 .banner .grow { flex: 1; }
+.banner-progress { margin-top: 8px; }
 
 /* shelf chips */
 .chips { display: flex; gap: 7px; flex-wrap: wrap; margin-bottom: 16px; }
