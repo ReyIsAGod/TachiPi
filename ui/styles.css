@@ -330,13 +330,18 @@ img.cover-broken { display: none !important; }
 .field { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
 .field label { min-width: 150px; color: var(--muted); font-size: 13px; font-weight: 600; }
 .field input[type="text"], .field input[type="password"] { flex: 1; min-width: 200px; max-width: 420px; }
-.nav-row { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 10px; }
+.nav-row { position: relative; display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 10px; }
 .nav-row:hover { background: var(--panel-2); }
 .nav-row .grow { flex: 1; display: flex; align-items: center; gap: 10px; font-weight: 600; }
 /* Settings → Sidebar: drag to reorder (grip handle on the left). */
 .nav-row.dragging { opacity: .45; }
-.nav-row.drop-before { box-shadow: inset 0 2px 0 var(--gold-2, #d4af37); }
-.nav-row.drop-after { box-shadow: inset 0 -2px 0 var(--gold-2, #d4af37); }
+/* Drop indicator: a SHORT straight gold segment (was a full-width inset
+   shadow that curved at the rounded ends and ran the whole row length). */
+.nav-row.drop-before::after, .nav-row.drop-after::after {
+  content: ""; position: absolute; left: 14px; width: 56px; height: 2px; border-radius: 1px;
+  background: var(--gold-2, #d4af37); pointer-events: none; }
+.nav-row.drop-before::after { top: -1px; }
+.nav-row.drop-after::after { bottom: -1px; }
 .nav-grip { display: inline-flex; align-items: center; color: var(--faint); cursor: grab; flex: 0 0 auto; padding: 4px 6px; border-radius: 6px; touch-action: none; }
 .nav-grip .ic { width: 20px; height: 20px; }
 .nav-grip:hover { color: var(--text); }
