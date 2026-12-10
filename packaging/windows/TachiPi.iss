@@ -16,8 +16,10 @@ WizardStyle=modern
 UninstallDisplayName=TachiPi
 
 [Files]
-Source: "dist\stage\TachiPi.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "dist\stage\README.md"; DestDir: "{app}"; Flags: ignoreversion
+; Inno resolves Source paths relative to this script (packaging\windows\), so
+; the CI staging folder is two levels up: <repo>\dist\stage.
+Source: "..\..\dist\stage\TachiPi.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\dist\stage\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Dirs]
 Name: "{localappdata}\TachiPi"
