@@ -72,7 +72,9 @@ input, select, textarea { font-family: inherit; }
 .section-title .ic { width: 18px; height: 18px; }
 .set-section h2 .ic { width: 18px; height: 18px; }
 .tag .ic { vertical-align: -2px; }
-.tb-name { font-weight: 700; font-size: 15px; letter-spacing: .2px; }
+.tb-name { font-family: "Georgia","Times New Roman",serif; font-weight: 800; font-size: 19px; letter-spacing: .6px;
+  background: var(--gold); -webkit-background-clip: text; background-clip: text; color: transparent;
+  text-shadow: 0 1px 0 rgba(0,0,0,.25); }
 .tb-version { color: var(--faint); font-size: 11px; }
 .tb-drag { flex: 1; height: 100%; }
 .tb-btn { background: transparent; border: none; color: var(--muted); width: 34px; height: 32px; border-radius: 8px;
