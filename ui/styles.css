@@ -278,6 +278,14 @@ img.cover-broken { display: none !important; }
 .nav-row { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 10px; }
 .nav-row:hover { background: var(--panel-2); }
 .nav-row .grow { flex: 1; display: flex; align-items: center; gap: 10px; font-weight: 600; }
+/* Settings → Sidebar: drag to reorder (grip handle on the left). */
+.nav-row.dragging { opacity: .45; }
+.nav-row.drop-before { box-shadow: inset 0 2px 0 var(--gold-2, #d4af37); }
+.nav-row.drop-after { box-shadow: inset 0 -2px 0 var(--gold-2, #d4af37); }
+.nav-grip { display: inline-flex; align-items: center; color: var(--faint); cursor: grab; flex: 0 0 auto; padding: 2px 2px; border-radius: 6px; }
+.nav-grip:hover { color: var(--text); }
+.nav-grip:active { cursor: grabbing; }
+.nav-row[draggable="true"] { cursor: grab; }
 .code { font-family: ui-monospace, Consolas, monospace; font-size: 12px; color: var(--muted); word-break: break-all; }
 
 
