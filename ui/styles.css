@@ -1,9 +1,16 @@
-/* TachiPi design system — solid black dark theme, solid light theme. No gradients. */
+/* TachiPi design system — solid black dark theme, solid light theme.
+   Gold accents use a gradient, never a flat gold fill. */
 :root {
   --bg: #000000; --bg-2: #0a0a0a; --panel: #141414; --panel-2: #1e1e1e;
   --border: #262626; --text: #f5f5f5; --muted: #a3a3a3; --faint: #737373;
   --accent: #ffffff; --accent-2: #d4d4d4;
   --good: #4ade80; --warn: #fbbf24; --bad: #f87171;
+  /* Gold (gradient, never solid): rich highlight sheen for accents. */
+  --gold-1: #f6e27a; --gold-2: #d4af37; --gold-3: #b8860b; --gold-deep: #8a6512;
+  --gold: linear-gradient(135deg, #f9e79f 0%, #f1d27a 30%, #d4af37 55%, #b8860b 78%, #f3d67b 100%);
+  --gold-soft: linear-gradient(135deg, rgba(249,231,159,.20), rgba(212,175,55,.10) 55%, rgba(184,134,11,.16));
+  --gold-border: linear-gradient(135deg, #f9e79f, #d4af37 55%, #b8860b);
+  --gold-text: #d4af37;
   --sidebar-w: 232px; --sidebar-rail: 72px; --radius: 14px;
   --shadow: 0 18px 50px rgba(0,0,0,.6);
   --font: "Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,"Noto Sans CJK SC","Microsoft YaHei",sans-serif;
@@ -12,6 +19,8 @@
   --bg: #f5f5f2; --bg-2: #ffffff; --panel: #eceae4; --panel-2: #dfddd4;
   --border: #d4d1c7; --text: #1c1b17; --muted: #5f5b52; --faint: #98938a;
   --accent: #1c1b17; --accent-2: #44403a;
+  --gold-soft: linear-gradient(135deg, rgba(212,175,55,.22), rgba(212,175,55,.08) 55%, rgba(184,134,11,.18));
+  --gold-text: #9a7414;
   --shadow: 0 18px 50px rgba(60,55,40,.18);
 }
 * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -42,7 +51,7 @@ input, select, textarea { font-family: inherit; }
 .thumb-fallback { display: flex; align-items: center; justify-content: center; color: var(--faint); }
 .manga-cover-fallback { display: flex; align-items: center; justify-content: center; }
 .badge.lib .ic { width: 12px; height: 12px; vertical-align: -2px; }
-.bm-mark { display: inline-flex; align-items: center; margin-left: 6px; color: var(--warn); vertical-align: -3px; }
+.bm-mark { display: inline-flex; align-items: center; margin-left: 6px; color: var(--gold-text); vertical-align: -3px; }
 .bm-mark .ic { width: 14px; height: 14px; }
 .menu-ic { display: inline-flex; align-items: center; flex: 0 0 auto; }
 .menu-ic .ic { width: 18px; height: 18px; }
@@ -72,8 +81,8 @@ body.sidebar-collapsed #sidebar { width: var(--sidebar-rail); }
   border: 1px solid transparent; background: transparent; color: var(--muted); font-size: 14px; font-weight: 550;
   text-align: left; width: 100%; white-space: nowrap; transition: background .15s, color .15s; }
 .nav-item:hover { background: var(--panel); color: var(--text); }
-.nav-item.active { background: var(--panel-2); color: var(--text); border-color: var(--border); }
-.nav-item.active::before { content:""; position:absolute; left:-10px; top:20%; height:60%; width:3px; border-radius:3px; background: var(--accent); }
+.nav-item.active { background: var(--gold-soft); color: var(--text); border-color: rgba(212,175,55,.28); }
+.nav-item.active::before { content:""; position:absolute; left:-10px; top:20%; height:60%; width:3px; border-radius:3px; background: var(--gold); }
 .nav-icon { width: 24px; height: 20px; flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; line-height: 0; }
 .nav-svg { width: 20px; height: 20px; display: block; }
 .nav-item .nav-svg { fill: #fff; stroke: none; opacity: .62; transition: opacity .15s; }
@@ -122,6 +131,10 @@ select option { background: var(--bg-2); color: var(--text); }
 .btn:disabled { opacity: .45; cursor: default; }
 .btn.primary { background: var(--accent); color: var(--bg); border: none; }
 .btn.primary:hover { filter: brightness(.88); }
+/* Gold sheen on the primary action buttons (download/setup, resume, save…).
+   Kept monochrome-adjacent: a faint gold edge + tiny gradient wash so it
+   reads as an accent, not a colour change. */
+.btn.primary { box-shadow: inset 0 0 0 1px rgba(212,175,55,.35), inset 0 -6px 12px rgba(212,175,55,.06); }
 .btn.danger { color: #fca5a5; border-color: rgba(248,113,113,.35); }
 .btn.danger:hover { background: rgba(248,113,113,.12); }
 .btn.small { padding: 5px 10px; font-size: 12px; border-radius: 8px; }
@@ -135,7 +148,7 @@ select option { background: var(--bg-2); color: var(--text); }
 
 /* progress */
 .progress { height: 8px; border-radius: 5px; background: var(--panel-2); overflow: hidden; min-width: 120px; }
-.progress > div { height: 100%; background: var(--accent); border-radius: 5px; transition: width .3s; }
+.progress > div { height: 100%; background: var(--gold); border-radius: 5px; transition: width .3s; }
 .spinner { width: 18px; height: 18px; border-radius: 50%; border: 2.5px solid var(--panel-2); border-top-color: var(--accent-2); animation: spin .8s linear infinite; display: inline-block; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
@@ -174,7 +187,7 @@ img.cover-broken { display: none !important; }
 .chip { padding: 6px 13px; border-radius: 999px; border: 1px solid var(--border); background: var(--panel);
   color: var(--muted); font-size: 12.5px; font-weight: 600; }
 .chip:hover { color: var(--text); }
-.chip.active { background: var(--accent); color: var(--bg); border: none; }
+.chip.active { background: var(--accent); color: var(--bg); border: none; box-shadow: inset 0 0 0 1px rgba(212,175,55,.45); }
 .chip .n { opacity: .7; font-weight: 500; margin-left: 4px; }
 
 /* lists (history / chapters / extensions / downloads) */
@@ -196,7 +209,12 @@ img.cover-broken { display: none !important; }
 .icon-btn { background: transparent; border: 1px solid transparent; color: var(--muted); border-radius: 8px;
   width: 32px; height: 32px; display: inline-flex; align-items: center; justify-content: center; font-size: 15px; flex: 0 0 auto; }
 .icon-btn:hover { background: var(--panel-2); color: var(--text); }
-.icon-btn.on { color: var(--warn); }
+.icon-btn.on { color: var(--gold-text); }
+/* Bookmarked chapter: gold-gradient outline. The row has a transparent
+   border by default, so this never shifts layout. */
+.chapter-row.bookmarked { border-color: rgba(212,175,55,.55); background: linear-gradient(90deg, rgba(212,175,55,.10), transparent 55%); }
+.chapter-row.bookmarked .icon-btn[data-bm] .ic { fill: url(#goldGrad); }
+.chapter-row.bookmarked .row-title { color: var(--text); }
 
 /* ---------- manga page ---------- */
 .manga-hero { display: flex; gap: 18px; margin-bottom: 10px; align-items: stretch; }
@@ -230,7 +248,8 @@ img.cover-broken { display: none !important; }
   border-bottom: 1px solid #222; color: #f5f5f5; flex-wrap: wrap; }
 .reader-bar .btn { background: #1a1a1a; border-color: #2c2c2c; color: #f5f5f5; }
 .reader-bar .btn:hover { background: #262626; }
-.reader-bar .btn.on { background: rgba(251,191,36,.25); color: #fcd34d; border-color: rgba(251,191,36,.5); }
+.reader-bar .btn.on { background: linear-gradient(135deg, rgba(249,231,159,.28), rgba(212,175,55,.16) 55%, rgba(184,134,11,.24)); color: #f3d67b; border-color: rgba(212,175,55,.55); }
+.reader-bar .btn.on .ic { fill: url(#goldGrad); }
 .reader-title { font-weight: 700; font-size: 14px; }
 .reader-page-ind { color: #9aa3b8; font-size: 12.5px; font-variant-numeric: tabular-nums; }
 .reader-stage { position: absolute; top: 52px; bottom: 0; left: 0; right: 0; overflow: hidden; }
@@ -247,7 +266,7 @@ img.cover-broken { display: none !important; }
   align-items: center; justify-content: center; color: #9aa3b8; }
 .reader-error { color: #fca5a5; }
 .reader-progressbar { height: 3px; background: rgba(255,255,255,.12); }
-.reader-progressbar > div { height: 100%; background: #fff; transition: width .25s; }
+.reader-progressbar > div { height: 100%; background: var(--gold); transition: width .25s; }
 
 /* ---------- settings ---------- */
 .set-section { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 20px 22px; margin-bottom: 16px; }
@@ -266,6 +285,7 @@ img.cover-broken { display: none !important; }
 .stat-grid { display: grid; grid-template-columns: repeat(auto-fill,minmax(200px,1fr)); gap: 14px; }
 .stat-card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 20px; }
 .stat-card .num { font-size: 30px; font-weight: 800; letter-spacing: -.5px; color: var(--accent); }
+.stat-card.gold .num { background: var(--gold); -webkit-background-clip: text; background-clip: text; color: transparent; }
 .stat-card .lbl { color: var(--muted); font-size: 12.5px; margin-top: 4px; }
 .ring-wrap { display: flex; align-items: center; gap: 22px; margin-top: 18px; background: var(--panel);
   border: 1px solid var(--border); border-radius: var(--radius); padding: 20px 22px; }

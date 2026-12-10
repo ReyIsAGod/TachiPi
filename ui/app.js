@@ -683,7 +683,7 @@ async function renderStats() {
   const s = (await invoke("get_stats")) || {};
   S.stats = s;
   const pct = s.chaptersTotal > 0 ? Math.round((s.chaptersRead / s.chaptersTotal) * 100) : 0;
-  const card = (num, lbl) => `<div class="stat-card"><div class="num">${num}</div><div class="lbl">${lbl}</div></div>`;
+  const card = (num, lbl, gold = false) => `<div class="stat-card ${gold ? "gold" : ""}"><div class="num">${num}</div><div class="lbl">${lbl}</div></div>`;
   const C = 2 * Math.PI * 52;
   root.innerHTML = `<div class="view-head"><h1>Stats</h1><span class="subtitle">your library at a glance</span></div>
     <div class="stat-grid">
@@ -691,7 +691,7 @@ async function renderStats() {
       ${card(s.chaptersRead ?? 0, "Chapters read")}
       ${card(s.chaptersTotal ?? 0, "Chapters total")}
       ${card(s.unread ?? 0, "Unread chapters")}
-      ${card(s.bookmarks ?? 0, "Bookmarked chapters")}
+      ${card(s.bookmarks ?? 0, "Bookmarked chapters", true)}
       ${card(s.downloadedChapters ?? 0, "Downloaded on disk")}
       ${card(s.categories ?? 0, "Categories")}
       ${card(s.trackersLinked ?? 0, "Tracker links")}
@@ -699,7 +699,7 @@ async function renderStats() {
     <div class="ring-wrap">
       <svg width="130" height="130" viewBox="0 0 130 130">
         <circle cx="65" cy="65" r="52" fill="none" stroke="var(--panel-2)" stroke-width="11"/>
-        <circle cx="65" cy="65" r="52" fill="none" stroke="var(--accent)" stroke-width="11" stroke-linecap="round"
+        <circle cx="65" cy="65" r="52" fill="none" stroke="url(#goldGrad)" stroke-width="11" stroke-linecap="round"
           stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - pct / 100)}" transform="rotate(-90 65 65)"/>
         <text x="65" y="72" text-anchor="middle" font-size="24" font-weight="800" fill="var(--text)">${pct}%</text>
       </svg>
@@ -1353,7 +1353,7 @@ function renderChapterList() {
     return;
   }
   host.innerHTML = `<div class="list">${shown.map(([i, c]) => `
-    <div class="row chapter-row ${c.read ? "read" : ""}" data-idx="${i}">
+    <div class="row chapter-row ${c.read ? "read" : ""} ${c.bookmark ? "bookmarked" : ""}" data-idx="${i}">
       <button class="icon-btn ${c.bookmark ? "on" : ""}" data-bm="${c.id}" title="${c.bookmark ? "Bookmarked — click to remove" : "Bookmark this chapter"}">${icon("bookmark", { outline: !c.bookmark })}</button>
       <div class="row-main">
         <span class="row-title" data-read="${i}">${esc(c.name)}</span>
