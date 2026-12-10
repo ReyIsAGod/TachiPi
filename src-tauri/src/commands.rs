@@ -1125,6 +1125,7 @@ pub async fn get_settings(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Val
             "coversSize": covers::size(),
             "coversDir": covers::dir().to_string_lossy(),
             "defaultStoreDone": get("default_store_done", "0") == "1",
+            "keybinds": get("keybinds", ""),
         }))
     })
     .await

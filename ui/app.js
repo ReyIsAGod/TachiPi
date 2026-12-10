@@ -10,6 +10,143 @@ const fmtDate = (ts) => {
   const p = (n) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 };
+
+/* ---- keybinds ----
+   One persisted JSON object (`keybinds` setting). A binding is
+   { key, ctrl, alt, meta } with the event's `key` lowercased (Shift is
+   implied by an uppercase char, so it is not stored). Empty key = unbound.
+   `null` chapter binds mean "advance automatically at the chapter edge". */
+const KEYBIND_ACTIONS = [
+  { id: "search", label: "Search", hint: "Focus the current screen's search — or open Global Search from Browse. Press again while a search field is focused to clear it." },
+  { id: "toggleSidebar", label: "Toggle sidebar", hint: "Collapse / expand the sidebar (or the icon rail)." },
+  { id: "tabLibrary", label: "Go to Library", hint: "Switch to the Library tab." },
+  { id: "tabRecents", label: "Go to Recents", hint: "Switch to the Recents tab." },
+  { id: "tabHistory", label: "Go to History", hint: "Switch to the History tab." },
+  { id: "tabBrowse", label: "Go to Browse", hint: "Switch to the Browse tab." },
+  { id: "tabDownloads", label: "Go to Downloads", hint: "Switch to the Downloads tab." },
+  { id: "tabStats", label: "Go to Stats", hint: "Switch to the Stats tab." },
+  { id: "nextPage", label: "Next page", hint: "Reader: turn to the next page (respects right-to-left). Space / PageDown / ArrowDown also advance." },
+  { id: "prevPage", label: "Previous page", hint: "Reader: turn to the previous page. PageUp / ArrowUp also go back." },
+  { id: "nextChapter", label: "Next chapter", hint: "Reader: jump to the next chapter. Leave unbound to advance automatically at the end of a chapter." },
+  { id: "prevChapter", label: "Previous chapter", hint: "Reader: jump to the previous chapter. Leave unbound to go back automatically at the start of a chapter." },
+  { id: "bookmarkChapter", label: "Bookmark chapter", hint: "Toggle the bookmark on the chapter being read." },
+  { id: "addToLibrary", label: "Add to library", hint: "On a series page: add to your library (or open the library menu when already added)." },
+  { id: "toggleHide", label: "Hide / unhide series", hint: "On a series page: hide it in the locked Hidden section, or unhide it." },
+];
+const KEYBIND_TAB_ORDER = ["library", "recents", "history", "browse", "downloads", "stats"];
+const DEFAULT_KEYBINDS = {
+  search: { key: "f", ctrl: true, alt: false, meta: false },
+  toggleSidebar: { key: "b", ctrl: true, alt: false, meta: false },
+  tabLibrary: { key: "1", ctrl: false, alt: false, meta: false },
+  tabRecents: { key: "2", ctrl: false, alt: false, meta: false },
+  tabHistory: { key: "3", ctrl: false, alt: false, meta: false },
+  tabBrowse: { key: "4", ctrl: false, alt: false, meta: false },
+  tabDownloads: { key: "5", ctrl: false, alt: false, meta: false },
+  tabStats: { key: "6", ctrl: false, alt: false, meta: false },
+  nextPage: { key: "arrowright", ctrl: false, alt: false, meta: false },
+  prevPage: { key: "arrowleft", ctrl: false, alt: false, meta: false },
+  nextChapter: null,
+  prevChapter: null,
+  bookmarkChapter: { key: "b", ctrl: false, alt: false, meta: false },
+  addToLibrary: { key: "l", ctrl: true, alt: false, meta: false },
+  toggleHide: { key: "h", ctrl: true, alt: false, meta: false },
+};
+const KEYBIND_SETTING_KEY = "keybinds";
+let keybinds = JSON.parse(JSON.stringify(DEFAULT_KEYBINDS));
+function normalizeKeyName(key) {
+  if (key === " ") return "space";
+  if (key === "Esc") return "escape";
+  return String(key || "").toLowerCase();
+}
+function bindingFromEvent(e) {
+  const key = normalizeKeyName(e.key);
+  if (!key || ["control", "shift", "alt", "meta", "capslock", "numlock", "scrolllock"].includes(key)) return null;
+  return { key, ctrl: !!e.ctrlKey, alt: !!e.altKey, meta: !!e.metaKey };
+}
+function bindingEqual(a, b) {
+  if (!a || !b) return false;
+  return a.key === b.key && !!a.ctrl === !!b.ctrl && !!a.alt === !!b.alt && !!a.meta === !!b.meta;
+}
+function formatBinding(b) {
+  if (!b || !b.key) return "(none)";
+  const names = { arrowleft: "←", arrowright: "→", arrowup: "↑", arrowdown: "↓", escape: "Esc", space: "Space", pageup: "PgUp", pagedown: "PgDn", home: "Home", end: "End", delete: "Del", backspace: "Backspace", tab: "Tab", enter: "Enter" };
+  const parts = [];
+  if (b.ctrl) parts.push("Ctrl");
+  if (b.alt) parts.push("Alt");
+  if (b.meta) parts.push("⌘");
+  parts.push(names[b.key] || (b.key.length === 1 ? b.key.toUpperCase() : b.key));
+  return parts.join("+");
+}
+const KEYBIND_RESERVED_LABELS = {
+  "ctrl+w": "Close window/tab", "ctrl+q": "Quit", "ctrl+n": "New window",
+  "ctrl+t": "New tab", "alt+f4": "Close window", "alt+tab": "Switch windows",
+  "ctrl+alt+delete": "Task Manager / security screen", "meta+l": "Lock screen",
+  "ctrl+alt+t": "Terminal", "alt+space": "Window menu",
+};
+function bindingComboId(b) {
+  return `${b.ctrl ? "ctrl+" : ""}${b.alt ? "alt+" : ""}${b.meta ? "meta+" : ""}${b.key}`;
+}
+function keybindConflict(candidate, actionId) {
+  if (!candidate) return null;
+  for (const a of KEYBIND_ACTIONS) {
+    if (a.id === actionId) continue;
+    if (bindingEqual(candidate, keybinds[a.id])) return a.label;
+  }
+  const label = KEYBIND_RESERVED_LABELS[bindingComboId(candidate)];
+  return label ? `reserved (${label})` : null;
+}
+function sanitizeKeybinds(raw) {
+  const out = JSON.parse(JSON.stringify(DEFAULT_KEYBINDS));
+  if (!raw || typeof raw !== "object") return out;
+  for (const a of KEYBIND_ACTIONS) {
+    const v = raw[a.id];
+    if (v === null) { out[a.id] = null; continue; }
+    if (v && typeof v.key === "string" && v.key) {
+      const b = { key: normalizeKeyName(v.key), ctrl: !!v.ctrl, alt: !!v.alt, meta: !!v.meta };
+      out[a.id] = KEYBIND_ACTIONS.some((x) => x.id !== a.id && bindingEqual(b, x.id in out ? out[x.id] : DEFAULT_KEYBINDS[x.id])) ? DEFAULT_KEYBINDS[a.id] : b;
+    } else if (v && typeof v.key === "string") {
+      out[a.id] = { key: "", ctrl: false, alt: false, meta: false };
+    }
+  }
+  const seen = new Set();
+  for (const a of KEYBIND_ACTIONS) {
+    const b = out[a.id];
+    if (!b || !b.key) continue;
+    const id = bindingComboId(b);
+    if (seen.has(id)) out[a.id] = JSON.parse(JSON.stringify(DEFAULT_KEYBINDS[a.id]));
+    else seen.add(id);
+  }
+  return out;
+}
+async function persistKeybinds() {
+  await invoke("set_setting", { key: KEYBIND_SETTING_KEY, value: JSON.stringify(keybinds) }).catch(() => {});
+  if (S.settings) S.settings.keybinds = keybinds;
+}
+function keybindMatches(e, actionId) {
+  const b = keybinds[actionId];
+  if (!b || !b.key) return false;
+  return bindingEqual(bindingFromEvent(e), b);
+}
+function isTypingTarget(e) {
+  const t = e.target;
+  return !!t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable);
+}
+function focusSearch() {
+  const fields = ["#lib-q", "#browse-global-q", "#src-filter", "#ext-filter", "#listing-q", "#m-ch-q", "#global-q"];
+  const active = fields.map((sel) => $(sel)).find((el) => el && document.activeElement === el);
+  if (active) {
+    if (active.value) {
+      active.value = "";
+      active.dispatchEvent(new Event("input", { bubbles: true }));
+      if (active.id === "lib-q") S.libQuery = "";
+    }
+    return;
+  }
+  const el = fields.map((sel) => $(sel)).find(Boolean);
+  if (el) { el.focus(); el.select?.(); return; }
+  if (S.tab === "browse" && !S.reader) openGlobalSearch("");
+}
+let capturingKeybind = null;
 const debounce = (fn, ms = 220) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
 
 /* ---- Tauri bridge (falls back to a stub for plain-browser previews) ---- */
@@ -2188,6 +2325,16 @@ function settingsTailHtml(s) {
         <label class="chk"><input type="checkbox" id="set-dual" ${s.dual ? "checked" : ""}> Two pages at a time (paged)</label>
       </div>
     </div>
+    <div class="set-section"><h2>${icon("menuBook")} Keybinds</h2>
+      <p class="hint">Click a binding, then press the new key (with Ctrl/Alt/⌘ as needed). Conflicting and reserved keys (e.g. Ctrl+W) are rejected. Escape cancels capture; Clear unbinds (reader chapter keys fall back to automatic advance).</p>
+      <div id="keybind-rows">${KEYBIND_ACTIONS.map((a) => `
+        <div class="field keybind-row">
+          <label>${esc(a.label)}<span class="faint small" style="display:block;font-weight:400">${esc(a.hint)}</span></label>
+          <button class="btn small${capturingKeybind === a.id ? " primary" : ""}" data-kb-capture="${esc(a.id)}">${esc(capturingKeybind === a.id ? "Press a key… (Esc cancels)" : formatBinding(keybinds[a.id]))}</button>
+          <button class="btn small ghost" data-kb-clear="${esc(a.id)}" title="Unbind">Clear</button>
+        </div>`).join("")}</div>
+      <button class="btn small ghost" id="set-kb-reset">Reset keybinds</button>
+    </div>
     <div class="set-section"><h2>${icon("photoLibrary")} Cover cache</h2>
       <p class="hint">Covers are saved locally so they show offline. Size: ${((s.coversSize || 0) / 1048576).toFixed(1)} MB</p>
       <button class="btn" id="set-clear-covers">Clear cover cache</button>
@@ -2421,7 +2568,58 @@ function bindServerButtons(root) {
 }
 
 
+function bindKeybindSettings(root) {
+  capturingKeybind = null;
+  root.querySelectorAll("[data-kb-capture]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      capturingKeybind = btn.dataset.kbCapture;
+      renderSettings();
+    });
+  });
+  root.querySelectorAll("[data-kb-clear]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.dataset.kbClear;
+      keybinds[id] = { key: "", ctrl: false, alt: false, meta: false };
+      await persistKeybinds();
+      toast(`${KEYBIND_ACTIONS.find((a) => a.id === id)?.label || id} unbound`);
+      renderSettings();
+    });
+  });
+  $("#set-kb-reset", root)?.addEventListener("click", async () => {
+    keybinds = JSON.parse(JSON.stringify(DEFAULT_KEYBINDS));
+    await persistKeybinds();
+    toast("Keybinds reset to defaults");
+    renderSettings();
+  });
+}
+function handleKeybindCapture(e) {
+  if (!capturingKeybind) return false;
+  e.preventDefault();
+  e.stopPropagation();
+  const actionId = capturingKeybind;
+  capturingKeybind = null;
+  if (e.key === "Escape") { renderSettings(); return true; }
+  const candidate = bindingFromEvent(e);
+  if (!candidate) { toast("That key can't be used as a binding", { err: true }); renderSettings(); return true; }
+  if (candidate.key === "escape") { toast("Escape is reserved for closing dialogs", { err: true }); renderSettings(); return true; }
+  const conflict = keybindConflict(candidate, actionId);
+  if (conflict) { toast(`Can't use ${formatBinding(candidate)} — already used by ${conflict}`, { err: true }); renderSettings(); return true; }
+  keybinds[actionId] = candidate;
+  persistKeybinds().then(() => {
+    toast(`${KEYBIND_ACTIONS.find((a) => a.id === actionId)?.label || actionId}: ${formatBinding(candidate)}`);
+    renderSettings();
+    updateKeybindTitles();
+  });
+  return true;
+}
+function updateKeybindTitles() {
+  const t = $("#sidebar-toggle");
+  if (t) t.title = `Toggle sidebar (${formatBinding(keybinds.toggleSidebar)})`;
+  const bm = $("#rd-bookmark");
+  if (bm) bm.title = `Bookmark this chapter (${formatBinding(keybinds.bookmarkChapter)})`;
+}
 function bindSettingsTail(root, set) {
+  bindKeybindSettings(root);
   for (const [svc] of TRACKER_SVCS) {
     const inp = $(`#tok-${svc}`, root);
     if (inp) inp.addEventListener("change", () => set(`tracker_token_${svc}`, inp.value));
@@ -2572,39 +2770,60 @@ async function boot() {
   });
   $("#win-close")?.addEventListener("click", () => win()?.close());
   document.addEventListener("keydown", (e) => {
-    const tag = (e.target.tagName || "").toLowerCase();
-    const typing = tag === "input" || tag === "textarea" || tag === "select";
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") {
+    if (handleKeybindCapture(e)) return;
+    if (keybindMatches(e, "toggleSidebar")) {
       e.preventDefault();
       setCollapsed(!S.collapsed);
       return;
     }
+    if (!S.reader && keybindMatches(e, "search")) {
+      e.preventDefault();
+      focusSearch();
+      return;
+    }
     if (S.reader) return; // reader handles its own keys (registered separately below)
     if (e.key === "Escape") { closeModal(); closeMenu(); }
-    if (typing) return;
-    const map = { "1": "library", "2": "recents", "3": "history", "4": "browse", "5": "downloads", "6": "stats" };
-    if (map[e.key] && !S.navHidden.has(map[e.key])) gotoTab(map[e.key]);
+    if (isTypingTarget(e)) return;
+    for (const tab of KEYBIND_TAB_ORDER) {
+      const action = `tab${tab[0].toUpperCase()}${tab.slice(1)}`;
+      if (keybindMatches(e, action) && !S.navHidden.has(tab)) { gotoTab(tab); return; }
+    }
+    if (S.manga && !S.reader) {
+      if (keybindMatches(e, "addToLibrary")) {
+        e.preventDefault();
+        $("#m-fav")?.click();
+        return;
+      }
+      if (keybindMatches(e, "toggleHide")) {
+        e.preventDefault();
+        const btn = S.manga.hidden ? $("#m-unhide") : $("#m-hide");
+        if (btn && !btn.disabled) btn.click();
+        else if (!S.manga.hidden) toast("Set a PIN in the Hidden tab first — then this series can be hidden", { err: true });
+        return;
+      }
+    }
   });
-  // reader keyboard (arrows/space/B/Esc) — separate listener so it also runs
-  // when focus is in the reader chrome
+  // reader keyboard — separate listener so it also runs when focus is in the
+  // reader chrome. Page binds come from Settings; the directional aliases
+  // (arrows/Space/PageUp/PageDown) stay as fixed convenience keys on top.
   document.addEventListener("keydown", (e) => {
+    if (capturingKeybind) return; // capture is handled by the global listener
     if (!S.reader) return;
     const rd = S.reader;
-    const tag = (e.target.tagName || "").toLowerCase();
-    if (tag === "input" || tag === "textarea" || tag === "select") return;
-    if (e.key === "b" || e.key === "B") { toggleReaderBookmark(); return; }
+    if (isTypingTarget(e)) return;
+    if (keybindMatches(e, "bookmarkChapter")) { e.preventDefault(); toggleReaderBookmark(); return; }
     if (e.key === "Escape") { e.preventDefault(); closeReader(); return; }
+    if (keybindMatches(e, "nextChapter")) { e.preventDefault(); gotoChapter(rd.idx - 1, false); return; }
+    if (keybindMatches(e, "prevChapter")) { e.preventDefault(); gotoChapter(rd.idx + 1, false); return; }
     if (rd.mode !== "paged") return;
-    const fwd = rd.rtl ? "ArrowLeft" : "ArrowRight";
-    const back = rd.rtl ? "ArrowRight" : "ArrowLeft";
-    // RTL: Left arrow goes forward, Right arrow goes back. Click the zone
-    // whose handler steps in that direction (left zone = forward in RTL,
-    // right zone = forward in LTR) — not simply the same-side zone.
+    // RTL defaults: Left = forward, Right = back. The bound page keys step by
+    // reading direction (forward/back), not by screen side; clicks go to the
+    // zone whose handler steps that way (left zone = forward in RTL).
     const fwdZone = rd.rtl ? "#rd-zone-l" : "#rd-zone-r";
     const backZone = rd.rtl ? "#rd-zone-r" : "#rd-zone-l";
-    if (e.key === fwd || e.key === " " || e.key === "PageDown" || e.key === "ArrowDown") {
+    if (keybindMatches(e, "nextPage") || e.key === " " || e.key === "PageDown" || e.key === "ArrowDown") {
       e.preventDefault(); $(fwdZone)?.click();
-    } else if (e.key === back || e.key === "PageUp" || e.key === "ArrowUp") {
+    } else if (keybindMatches(e, "prevPage") || e.key === "PageUp" || e.key === "ArrowUp") {
       e.preventDefault(); $(backZone)?.click();
     }
   });
@@ -2646,6 +2865,11 @@ async function boot() {
   await bootRefresh();
   const settings = await invoke("get_settings").catch(() => null);
   if (settings) {
+    if (settings.keybinds) {
+      try { keybinds = sanitizeKeybinds(typeof settings.keybinds === "string" ? JSON.parse(settings.keybinds) : settings.keybinds); }
+      catch { keybinds = JSON.parse(JSON.stringify(DEFAULT_KEYBINDS)); }
+      updateKeybindTitles();
+    }
     S.settings = settings;
     if (typeof settings.pinnedSources === "string") {
       S.pinnedSources = new Set(settings.pinnedSources.split(",").map((x) => x.trim()).filter(Boolean));
