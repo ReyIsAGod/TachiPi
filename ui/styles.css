@@ -247,6 +247,16 @@ img.cover-broken { display: none !important; }
   width: 32px; height: 32px; display: inline-flex; align-items: center; justify-content: center; font-size: 15px; flex: 0 0 auto; }
 .icon-btn:hover { background: var(--panel-2); color: var(--text); }
 .icon-btn.on { color: var(--gold-text); }
+/* Pin button on source rows: fixed square box so the glyph never stretches. */
+.pin-btn { width: 34px; height: 34px; overflow: hidden; }
+.pin-btn .ic { width: 19px; height: 19px; flex: 0 0 auto; }
+/* Language dropdown next to the source filter: padded custom select with
+   the chevron inset from the edge (native arrow sits too close to the text). */
+.select-wrap { position: relative; display: inline-flex; }
+.select-wrap select { appearance: none; -webkit-appearance: none; padding: 9px 34px 9px 12px; border-radius: 10px; cursor: pointer; }
+.select-wrap .sel-chev { position: absolute; right: 11px; top: 50%; transform: translateY(-50%); color: var(--muted); pointer-events: none; display: inline-flex; }
+.select-wrap .sel-chev .ic { width: 18px; height: 18px; }
+.select-wrap select:hover { border-color: var(--accent-2); }
 /* Bookmarked chapter: gold-gradient outline. The row has a transparent
    border by default, so this never shifts layout. */
 .chapter-row.bookmarked { border-color: rgba(212,175,55,.55); background: linear-gradient(90deg, rgba(212,175,55,.10), transparent 55%); }

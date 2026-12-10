@@ -179,8 +179,12 @@ const ICON_PATHS = {
   dragVertical: '<path d="M7 15.5c0 .28.22.5.5.5s.5-.22.5-.5-.22-.5-.5-.5-.5.22-.5.5zm0-9C7 6.78 7.22 7 7.5 7S8 6.78 8 6.5 7.78 6 7.5 6 7 6.22 7 6.5zm0 4.5c0 .28.22.5.5.5s.5-.22.5-.5S7.78 10 7.5 10 7 10.22 7 10.5zM7 19c-.28 0-.5.22-.5.5s.22.5.5.5.5-.22.5-.5S7.78 19 7.5 19zm9-12.5c0-.28-.22-.5-.5-.5s-.5.22-.5.5.22.5.5.5.5-.22.5-.5zm0 4.5c0-.28-.22-.5-.5-.5s-.5.22-.5.5.22.5.5.5.5-.22.5-.5zm0 4.5c0-.28-.22-.5-.5-.5s-.5.22-.5.5.22.5.5.5.5-.22.5-.5zm0 4.5c0-.28-.22-.5-.5-.5s-.5.22-.5.5.22.5.5.5.5-.22.5-.5z"/>',
   // ≡ two horizontal lines: the universal "drag me" handle hint.
   dragHandle: '<path d="M3 8h18v2H3V8zm0 6h18v2H3v-2z"/>',
+  // Push-pin glyph; filled = pinned, outline twin below = unpinned. The
+  // distortion came from the square pin button flex-stretching the svg —
+  // fixed via .pin-btn (fixed square box) + preserveAspectRatio="meet".
   pin: '<path d="M16 9V4h1c.55 0 1-.45 1-1V2c0-.55-.45-1-1-1H7c-.55 0-1 .45-1 1v1c0 .55.45 1 1 1h1v5c0 1.66-1.34 3-3 3H4c-.55 0-1 .45-1 1v1c0 .55.45 1 1 1h7v5c0 .55.45 1 1 1h2c.55 0 1-.45 1-1v-5h7c.55 0 1-.45 1-1v-1c0-.55-.45-1-1-1h-1c-1.66 0-3-1.34-3-3z"/>',
   play: '<path d="M8 5v14l11-7z"/>',
+  radioButtonChecked: '<path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8zm0-13c-2.76 0-5 2.24-5 5s2.24 5 5 5 5-2.24 5-5-2.24-5-5-5z"/>',
   pause: '<path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/>',
   skipNext: '<path d="m6 18 8.5-6L6 6v12zM16 6v12h2V6h-2z"/>',
   skipPrevious: '<path d="M6 6h2v12H6zm3.5 6 8.5 6V6z"/>',
@@ -229,7 +233,7 @@ function icon(name, opts = {}) {
   if (navKey && NAV_ICON_PATHS[navKey]) return navIcon(navKey, !opts.outline, opts.cls || "ic");
   const paths = ICON_OUTLINES[name] && opts.outline ? ICON_OUTLINES[name] : (ICON_PATHS[name] || ICON_PATHS2[name]);
   if (!paths) return "";
-  return `<svg class="${opts.cls || "ic"}" viewBox="0 0 24 24" aria-hidden="true">${paths}</svg>`;
+  return `<svg class="${opts.cls || "ic"}" viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" aria-hidden="true">${paths}</svg>`;
 }
 const bookPlaceholder = (cls = "ic ic-faint") => icon("book", { cls });
 function loadingBlockHtml(label = "Loading…") {
@@ -918,23 +922,24 @@ function browseSearchHtml() {
     <button class="btn" id="browse-search-clear">${icon("arrowBack")} Back to sources</button></div>`;
   }
   let last = "";
-  return `<div class="list">${hits.map((h, i) => `
+  return `<div class="toolbar"><button class="btn small" id="browse-search-clear">${icon("arrowBack")} Clear search &amp; back to sources</button>
+    <span class="subtitle">${hits.length} result(s)${S.onlyPinnedSearch ? " · pinned sources only" : ""}</span></div>
+  <div class="list">${hits.map((h, i) => `
     ${h.sourceName !== last ? ((last = h.sourceName), `<div class="section-title" style="margin-top:14px">${esc(h.sourceName)}</div>`) : ""}
     <div class="row">
       ${h.entry.cover ? `<img class="thumb" loading="lazy" src="${esc(imgUrl(h.entry.cover))}" alt="">` : thumbFallbackHtml()}
       <div class="row-main"><strong>${esc(h.entry.title)}</strong>
         <div class="row-sub">${esc((h.entry.genres || []).join(", "))}</div></div>
       <button class="btn small" data-ghit-open="${i}">Open</button>
-    </div>`).join("")}</div>
-  <div style="text-align:center;margin-top:18px"><button class="btn" id="browse-search-clear">${icon("arrowBack")} Back to sources</button></div>`;
+    </div>`).join("")}</div>`;
 }
 function sourcesHtml(list, langs) {
   return `<div class="toolbar">
       <input type="search" id="src-filter" placeholder="Filter sources…" value="${esc(S.sourceFilter)}" style="width:230px">
-      <select id="src-lang">
+      <span class="select-wrap"><select id="src-lang" title="Source language">
         <option value="*" ${S.srcLang === "*" ? "selected" : ""}>All languages</option>
         ${langs.map((l) => `<option value="${esc(l)}" ${S.srcLang === l ? "selected" : ""}>${esc(l.toUpperCase())}</option>`).join("")}
-      </select>
+      </select><span class="sel-chev">${icon("arrowDropDown")}</span></span>
       ${S.sourcesLoading ? `<span class="spinner"></span>` : ""}
     </div>
     ${S.sources.length <= 1 && !S.sourcesLoading && S.server?.state === "running"
@@ -943,7 +948,7 @@ function sourcesHtml(list, langs) {
       const pinned = S.pinnedSources.has(s.id);
       return `
       <div class="row">
-        <button class="icon-btn ${pinned ? "on" : ""}" data-pin-src="${esc(s.id)}" title="${pinned ? "Unpin source" : "Pin source (kept at the top; global search can be limited to pinned sources)"}" aria-label="${pinned ? "Unpin" : "Pin"} ${esc(s.name)}">${icon("pin", { outline: !pinned })}</button>
+        <button class="icon-btn pin-btn ${pinned ? "on" : ""}" data-pin-src="${esc(s.id)}" title="${pinned ? "Unpin source" : "Pin source (kept at the top; global search can be limited to pinned sources)"}" aria-label="${pinned ? "Unpin" : "Pin"} ${esc(s.name)}">${icon("pin", { outline: !pinned })}</button>
         <span class="tag lang">${esc(s.lang.toUpperCase())}</span>
         <div class="row-main"><span class="row-title" data-src="${esc(s.id)}">${esc(s.name)}</span>
         ${s.nsfw ? ` <span class="tag nsfw">18+</span>` : ""}${pinned ? ` <span class="tag" style="color:var(--gold-text);border:1px solid rgba(212,175,55,.5)">Pinned</span>` : ""}</div>
@@ -1084,16 +1089,8 @@ async function loadStores() {
   try { S.stores = (await invoke("list_stores")) || []; } catch { S.stores = []; }
   return S.stores;
 }
-function extensionsHtml() {
-  const f = S.extFilter.trim().toLowerCase();
-  const list = S.exts.filter((e) => !f || e.name.toLowerCase().includes(f) || e.lang.toLowerCase() === f);
-  return `<div class="toolbar">
-      <input type="search" id="ext-filter" placeholder="Filter extensions (name or language)…" value="${esc(S.extFilter)}" style="width:320px">
-      ${S.extsLoading ? `<span class="spinner"></span>` : ""}
-      <div class="spacer" style="flex:1"></div>
-      <button class="btn small" id="ext-refresh">Refresh extension list</button>
-    </div>
-    <div class="list" id="ext-list">${list.map((e) => `
+function extensionRowHtml(e) {
+  return `
       <div class="row">
         <span class="tag lang">${esc(e.lang.toUpperCase())}</span>
         <div class="row-main"><strong>${esc(e.name)}</strong> <span class="faint">${esc(e.version)}</span>
@@ -1104,7 +1101,32 @@ function extensionsHtml() {
             ? `${e.hasUpdate ? `<button class="btn small" data-ext="update" data-pkg="${esc(e.pkg)}">Update</button>` : ""}
               <button class="btn small danger" data-ext="uninstall" data-pkg="${esc(e.pkg)}">Uninstall</button>`
             : `<button class="btn small primary" data-ext="install" data-pkg="${esc(e.pkg)}">Install</button>`}
-      </div>`).join("") || (S.extsLoading ? "" : `<p class="faint" style="padding:14px">No extensions listed yet — press Refresh above.</p>`)}</div>
+      </div>`;
+}
+function extensionsHtml() {
+  const f = S.extFilter.trim().toLowerCase();
+  const list = S.exts.filter((e) => !f || e.name.toLowerCase().includes(f) || e.lang.toLowerCase() === f);
+  // Group by language: English first, then ALL (multi-language), then the rest.
+  const byLang = new Map();
+  for (const e of list) {
+    const k = (e.lang || "").toLowerCase();
+    if (!byLang.has(k)) byLang.set(k, []);
+    byLang.get(k).push(e);
+  }
+  const rank = (k) => (k === "en" ? 0 : k === "all" ? 1 : 2);
+  const groups = [...byLang.entries()]
+    .sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b))
+    .map(([k, items]) => ({ lang: k, items: [...items].sort((a, b) => a.name.localeCompare(b.name)) }));
+  const groupsHtml = groups.map((g) => `
+    <div class="section-title" style="margin-top:18px">${g.lang === "en" ? "English" : g.lang === "all" ? "All languages" : esc(g.lang.toUpperCase())} <span class="faint small">(${g.items.length})</span></div>
+    <div class="list">${g.items.map(extensionRowHtml).join("")}</div>`).join("");
+  return `<div class="toolbar">
+      <input type="search" id="ext-filter" placeholder="Filter extensions (name or language)…" value="${esc(S.extFilter)}" style="width:320px">
+      ${S.extsLoading ? `<span class="spinner"></span>` : ""}
+      <div class="spacer" style="flex:1"></div>
+      <button class="btn small" id="ext-refresh">Refresh extension list</button>
+    </div>
+    <div id="ext-list">${groupsHtml || (S.extsLoading ? "" : `<p class="faint" style="padding:14px">No extensions listed yet — press Refresh above.</p>`)}</div>
     <div class="section-title" style="margin-top:22px">Extension repositories</div>
     <div id="ext-repos">${reposHtml()}</div>`;
 }
