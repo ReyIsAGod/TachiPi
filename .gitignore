@@ -30,3 +30,7 @@ desktop.ini
 *.log
 *.tmp
 *.part
+
+# Local tasks (never upload)
+/todo.md
+/Todo.md
