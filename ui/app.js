@@ -181,9 +181,10 @@ const ICON_PATHS = {
   dragVertical: '<path d="M7 15.5c0 .28.22.5.5.5s.5-.22.5-.5-.22-.5-.5-.5-.5.22-.5.5zm0-9C7 6.78 7.22 7 7.5 7S8 6.78 8 6.5 7.78 6 7.5 6 7 6.22 7 6.5zm0 4.5c0 .28.22.5.5.5s.5-.22.5-.5S7.78 10 7.5 10 7 10.22 7 10.5zM7 19c-.28 0-.5.22-.5.5s.22.5.5.5.5-.22.5-.5S7.78 19 7.5 19zm9-12.5c0-.28-.22-.5-.5-.5s-.5.22-.5.5.22.5.5.5.5-.22.5-.5zm0 4.5c0-.28-.22-.5-.5-.5s-.5.22-.5.5.22.5.5.5.5-.22.5-.5zm0 4.5c0-.28-.22-.5-.5-.5s-.5.22-.5.5.22.5.5.5.5-.22.5-.5zm0 4.5c0-.28-.22-.5-.5-.5s-.5.22-.5.5.22.5.5.5.5-.22.5-.5z"/>',
   // ≡ two horizontal lines: the universal "drag me" handle hint.
   dragHandle: '<path d="M3 8h18v2H3V8zm0 6h18v2H3v-2z"/>',
-  // Material "push_pin" (Apache-2.0): symmetric thumbtack, spans the full
-  // 24x24 viewBox so it cannot render squashed. Filled = pinned.
-  pin: '<path d="M16 9V4h1c.55 0 1-.45 1-1V2c0-.55-.45-1-1-1H7c-.55 0-1 .45-1 1v1c0 .55.45 1 1 1h1v5c0 1.66-1.34 3-3 3H4c-.55 0-1 .45-1 1v1c0 .55.45 1 1 1h7v5c0 .55.45 1 1 1h2c.55 0 1-.45 1-1v-5h7c.55 0 1-.45 1-1v-1c0-.55-.45-1-1-1h-1c-1.66 0-3-1.34-3-3z"/>',
+  // Material "location_on" (Apache-2.0): symmetric map pin. The previous
+  // "push_pin" thumbtack read as distorted at button size, so the source-pin
+  // toggle now uses this clean teardrop. Filled = pinned.
+  pin: '<path d="M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7zm0 9.5c-1.38 0-2.5-1.12-2.5-2.5S10.62 6.5 12 6.5s2.5 1.12 2.5 2.5-1.12 2.5-2.5 2.5z"/>',
   play: '<path d="M8 5v14l11-7z"/>',
   radioButtonChecked: '<path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8zm0-13c-2.76 0-5 2.24-5 5s2.24 5 5 5 5-2.24 5-5-2.24-5-5-5z"/>',
   pause: '<path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/>',
@@ -193,8 +194,8 @@ const ICON_PATHS = {
   downloadDone: '<path d="M20.13 5.41 18.72 4l-9.19 9.19-4.25-4.24-1.41 1.41 5.66 5.66zM5 18h14v2H5z"/>',
 };
 const ICON_OUTLINES = {
-  // Outlined push_pin: same silhouette, knocked-out centre → reads as "not pinned".
-  pin: '<path d="M16 9V4h1c.55 0 1-.45 1-1V2c0-.55-.45-1-1-1H7c-.55 0-1 .45-1 1v1c0 .55.45 1 1 1h1v5c0 1.66-1.34 3-3 3H4c-.55 0-1 .45-1 1v1c0 .55.45 1 1 1h7v5c0 .55.45 1 1 1h2c.55 0 1-.45 1-1v-5h7c.55 0 1-.45 1-1v-1c0-.55-.45-1-1-1h-1c-1.66 0-3-1.34-3-3zM12 5.5c-1.93 0-3.5 1.57-3.5 3.5S10.07 12.5 12 12.5s3.5-1.57 3.5-3.5S13.93 5.5 12 5.5z"/>',
+  // Outlined location_on: same teardrop with the centre knocked out → "not pinned".
+  pin: '<path d="M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7zm0 17.27c-1.83-2.24-5-6.57-5-10.27 0-2.76 2.24-5 5-5s5 2.24 5 5c0 3.7-3.17 8.03-5 10.27zM12 6.5c-1.38 0-2.5 1.12-2.5 2.5s1.12 2.5 2.5 2.5 2.5-1.12 2.5-2.5-1.12-2.5-2.5-2.5z"/>',
   bookmark: '<path d="M17 3H7c-1.1 0-2 .9-2 2v16l7-3 7 3V5c0-1.1-.9-2-2-2z"/>',
   star: '<path d="m22 9.24-7.19-.62L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21 12 17.27 18.18 21l-1.63-7.03L22 9.24zM12 15.4l-3.76 2.27 1-4.28-3.32-2.88 4.38-.38L12 6.1l1.71 4.04 4.38.38-3.32 2.88 1 4.28L12 15.4z"/>',
   visibility: '<path d="M12 6a9.77 9.77 0 0 1 8.82 5.5C19.17 14.87 15.79 17 12 17s-7.17-2.13-8.82-5.5A9.77 9.77 0 0 1 12 6m0-2C7 4 2.73 7.11 1 11.5 2.73 15.89 7 19 12 19s9.27-3.11 11-7.5C21.27 7.11 17 4 12 4zm0 5a2.5 2.5 0 0 1 0 5 2.5 2.5 0 0 1 0-5m0-2c-2.48 0-4.5 2.02-4.5 4.5S9.52 16 12 16s4.5-2.02 4.5-4.5S14.48 7 12 7z"/>',
@@ -1156,6 +1157,11 @@ function reposHtml() {
 function bindExtensions(root) {
   $("#ext-filter", root).oninput = debounce((e) => { S.extFilter = e.target.value; renderBrowse(); }, 180);
   $("#ext-refresh", root)?.addEventListener("click", async () => { await loadExts(); await loadStores(); renderBrowse(); });
+  // root (#view-browse) persists across renders, so attaching the delegated
+  // click handler here on every bindStacks N handlers — each click then
+  // toggles a group N times and looks dead. Guard it like bindServerBanner.
+  if (root.dataset.extBound === "1") return;
+  root.dataset.extBound = "1";
   root.addEventListener("click", async (e) => {
     const tog = e.target.closest("[data-ext-toggle]");
     if (tog) {
