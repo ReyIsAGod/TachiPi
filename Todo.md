@@ -1,5 +1,0 @@
-- [x] ~~Left arrow to be used for navigation in right to left~~
-- [x] ~~prigress bar when reading manga should also be right to left when in right to left mode~~
-- [x] ~~unread count badge in library should be gold~~
-- [x] ~~auto download chapters should not be per series opt in, it should be opt out.~~
-- [x] ~~Light mode uses light icons, this affects visibility, make the light mode ui consistent and change icon colors so it is easy to see~~
