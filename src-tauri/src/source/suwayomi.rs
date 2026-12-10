@@ -136,6 +136,50 @@ pub fn remove_store(base: &str, url: &str) -> Result<()> {
     Ok(())
 }
 
+/// Canonical key for comparing store URLs: Suwayomi rewrites a legacy
+/// `…/index.min.json` index URL to its `…/repo.json` form, so the two spellings
+/// of the same repository must compare equal (case / trailing slash aside).
+pub fn canonical_store_url(url: &str) -> String {
+    let u = url.trim().trim_end_matches('/').to_lowercase();
+    let u = u.split('?').next().unwrap_or(&u).to_string();
+    match u.strip_suffix("/index.min.json") {
+        Some(base) => format!("{base}/repo.json"),
+        None => u,
+    }
+}
+
+/// Is this store the Keiyoushi repository (in any of its published forms:
+/// raw.githubusercontent.com/keiyoushi/…, keiyoushi.github.io…, …/repo.json)?
+/// TachiPi ships with no repository configured, so a Keiyoushi store found on
+/// the managed server was seeded by something else and is removed again —
+/// unless the user added it themselves (tracked in the `user_stores` table).
+pub fn is_keiyoushi_store(url: &str) -> bool {
+    let u = url.trim().to_lowercase();
+    u.split('/').any(|seg| seg == "keiyoushi" || seg.starts_with("keiyoushi."))
+}
+
+/// Stores present on the server that should be removed: Keiyoushi stores the
+/// user did not add themselves through TachiPi.
+pub fn stores_to_remove(stores: &[StoreInfo], user_added: &[String]) -> Vec<String> {
+    stores
+        .iter()
+        .filter(|s| is_keiyoushi_store(&s.url))
+        .filter(|s| !user_added.iter().any(|u| canonical_store_url(u) == canonical_store_url(&s.url)))
+        .map(|s| s.url.clone())
+        .collect()
+}
+
+/// User-added repositories missing from the server (e.g. after a server-data
+/// reset): these are re-added so a repository the user installed persists.
+pub fn stores_to_add(user_added: &[String], present: &[StoreInfo]) -> Vec<String> {
+    user_added
+        .iter()
+        .filter(|u| !u.trim().is_empty())
+        .filter(|u| !present.iter().any(|s| canonical_store_url(u) == canonical_store_url(&s.url)))
+        .cloned()
+        .collect()
+}
+
 impl Suwayomi {
     pub fn new(base: &str, sid: &str) -> Self {
         Self { base: norm(base), sid: sid.to_string() }
@@ -266,6 +310,43 @@ impl Source for Suwayomi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keiyoushi_detection_and_reconcile() {
+        // Every published Keiyoushi spelling is detected…
+        for u in [
+            "https://raw.githubusercontent.com/keiyoushi/extensions-source/repo/index.min.json",
+            "https://raw.githubusercontent.com/keiyoushi/extensions-source/repo/repo.json",
+            "https://keiyoushi.github.io/extensions-source/repo/index.min.json",
+            "HTTPS://RAW.GITHUBUSERCONTENT.COM/KEIYOUSHI/extensions-source/repo/repo.json",
+        ] {
+            assert!(is_keiyoushi_store(u), "should detect: {u}");
+        }
+        // …and unrelated repositories are left alone.
+        for u in [
+            "https://raw.githubusercontent.com/someone-else/repo/index.min.json",
+            "https://example.com/extensions/index.min.json",
+            "https://notkeiyoushi.example.com/index.min.json",
+        ] {
+            assert!(!is_keiyoushi_store(u), "should not detect: {u}");
+        }
+        assert_eq!(
+            canonical_store_url("https://raw.githubusercontent.com/keiyoushi/extensions-source/repo/index.min.json"),
+            canonical_store_url("https://RAW.githubusercontent.com/keiyoushi/extensions-source/repo/repo.json/")
+        );
+
+        let present = vec![
+            StoreInfo { name: "Keiyoushi".into(), url: "https://raw.githubusercontent.com/keiyoushi/extensions-source/repo/repo.json".into() },
+            StoreInfo { name: "Mine".into(), url: "https://example.com/mine/index.min.json".into() },
+        ];
+        // Stock-seeded Keiyoushi (user never added it) → scheduled for removal.
+        assert_eq!(stores_to_remove(&present, &[]), vec![present[0].url.clone()]);
+        // User-added Keiyoushi (either spelling) → kept.
+        assert!(stores_to_remove(&present, &["https://raw.githubusercontent.com/keiyoushi/extensions-source/repo/index.min.json".into()]).is_empty());
+        // Missing user repositories are scheduled to be re-added; present ones are not.
+        assert_eq!(stores_to_add(&["https://example.com/mine/index.min.json".into(), "https://example.com/gone/index.min.json".into()], &present), vec!["https://example.com/gone/index.min.json".to_string()]);
+        assert!(stores_to_add(&["https://raw.githubusercontent.com/keiyoushi/extensions-source/repo/index.min.json".into()], &present).is_empty());
+    }
 
     /// Needs a real Suwayomi-Server on 127.0.0.1:4567 with a series in its "Local source".
     /// See tools/live_test.sh.

@@ -1,9 +1,9 @@
 {
   "name": "tachipi",
   "private": true,
-  "version": "1.2.2",
+  "version": "1.2.3",
   "description": "TachiPi Tauri frontend (vanilla HTML/CSS/JS, no bundler)",
-  "license": "CC-BY-NC-SA-4.0",
+  "license": "MPL-2.0",
   "scripts": {
     "dev": "npx --yes serve ui -l 1420",
     "build": "node -e \"console.log('no frontend build step')\"",

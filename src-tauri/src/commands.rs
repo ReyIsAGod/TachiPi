@@ -1021,11 +1021,16 @@ pub async fn list_stores(state: State<'_, Arc<S>>) -> CmdResult<Vec<StoreDto>> {
 #[tauri::command]
 pub async fn add_store(state: State<'_, Arc<S>>, url: String) -> CmdResult<()> {
     let st = state.inner().clone();
+    let url = url.trim().to_string();
     run_blocking(move || {
         if !st.server_ready() {
             anyhow::bail!("extension server not running");
         }
-        suwayomi::add_store(&st.base(), &url)
+        suwayomi::add_store(&st.base(), &url)?;
+        // Remember it as the user's own choice: it must persist (and a
+        // Keiyoushi added this way must never be stripped as "stock").
+        st.db().add_user_store(&url);
+        Ok(())
     })
     .await
 }
@@ -1033,11 +1038,14 @@ pub async fn add_store(state: State<'_, Arc<S>>, url: String) -> CmdResult<()> {
 #[tauri::command]
 pub async fn remove_store(state: State<'_, Arc<S>>, url: String) -> CmdResult<()> {
     let st = state.inner().clone();
+    let url = url.trim().to_string();
     run_blocking(move || {
         if !st.server_ready() {
             anyhow::bail!("extension server not running");
         }
-        suwayomi::remove_store(&st.base(), &url)
+        suwayomi::remove_store(&st.base(), &url)?;
+        st.db().remove_user_store(&url);
+        Ok(())
     })
     .await
 }

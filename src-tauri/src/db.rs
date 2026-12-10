@@ -18,7 +18,8 @@ impl Db {
              CREATE TABLE settings(k TEXT PRIMARY KEY, v TEXT);
              CREATE TABLE manga_reader(manga_id INTEGER PRIMARY KEY REFERENCES manga(id) ON DELETE CASCADE, mode TEXT NOT NULL, rtl INTEGER NOT NULL, dual INTEGER NOT NULL);
              CREATE TABLE sources(id TEXT PRIMARY KEY, name TEXT NOT NULL, lang TEXT NOT NULL);
-             CREATE TABLE tracker_link(manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, service TEXT NOT NULL, remote_id TEXT NOT NULL, remote_title TEXT DEFAULT '', PRIMARY KEY(manga_id, service));",
+             CREATE TABLE tracker_link(manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, service TEXT NOT NULL, remote_id TEXT NOT NULL, remote_title TEXT DEFAULT '', PRIMARY KEY(manga_id, service));
+             CREATE TABLE IF NOT EXISTS user_stores(url TEXT PRIMARY KEY, added_at INTEGER DEFAULT 0);",
         )
         .unwrap();
         Self(c)
@@ -232,7 +233,8 @@ impl Db {
                service TEXT NOT NULL, remote_id TEXT NOT NULL, remote_title TEXT DEFAULT '',
                PRIMARY KEY(manga_id, service));
              CREATE TABLE IF NOT EXISTS category(
-               id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, sort_order INTEGER DEFAULT 0);",
+               id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, sort_order INTEGER DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS user_stores(url TEXT PRIMARY KEY, added_at INTEGER DEFAULT 0);",
         )?;
         // `CREATE TABLE IF NOT EXISTS` won't add columns to a chapter table created by an
         // older build, so bring existing databases up to date (bookmark is the first).
@@ -313,6 +315,35 @@ impl Db {
     }
     pub fn set_setting(&self, k: &str, v: &str) {
         let _ = self.0.execute("INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", [k, v]);
+    }
+
+    // ---------- user-added extension repositories ----------
+    // TachiPi ships with no repository configured. Repositories the user adds
+    // by hand are remembered here so they persist across server restarts and
+    // server-data resets (and so a stock-seeded Keiyoushi store is never
+    // mistaken for one the user chose).
+
+    pub fn user_stores(&self) -> Vec<String> {
+        let Ok(mut st) = self.0.prepare("SELECT url FROM user_stores ORDER BY added_at ASC, url ASC") else {
+            return vec![];
+        };
+        st.query_map([], |r| r.get::<_, String>(0))
+            .map(|it| it.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn add_user_store(&self, url: &str) {
+        let u = url.trim();
+        if !u.is_empty() {
+            let _ = self.0.execute(
+                "INSERT INTO user_stores(url,added_at) VALUES(?,?) ON CONFLICT(url) DO NOTHING",
+                params![u, now()],
+            );
+        }
+    }
+
+    pub fn remove_user_store(&self, url: &str) {
+        let _ = self.0.execute("DELETE FROM user_stores WHERE url=?", [url.trim()]);
     }
 
     /// Remember source names/languages: they decide the download folder name ("Name (LANG)").

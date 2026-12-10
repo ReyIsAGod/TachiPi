@@ -5,7 +5,7 @@
 # TachiPi
 
 [![Latest release](https://img.shields.io/github/v/release/ReyIsAGod/TachiPi)](https://github.com/ReyIsAGod/TachiPi/releases/latest)
-[![License: CC BY-NC-SA 4.0](https://img.shields.io/badge/License-CC%20BY--NC--SA%204.0-lightgrey.svg)](LICENSE)
+[![License: MPL 2.0](https://img.shields.io/badge/License-MPL%202.0-brightgreen.svg)](LICENSE)
 [![CI](https://github.com/ReyIsAGod/TachiPi/actions/workflows/ci.yml/badge.svg)](https://github.com/ReyIsAGod/TachiPi/actions/workflows/ci.yml)
 
 A native desktop (Windows / macOS / Linux) manga reader written in Rust, modelled on
@@ -16,12 +16,12 @@ The sidebar is **collapsible** (expanded ↔ icon rail; toggle button or `Ctrl+B
 ## Download
 
 Grab the latest installers from the
-[**v1.2.2 release**](https://github.com/ReyIsAGod/TachiPi/releases/tag/v1.2.2)
+[**v1.2.3 release**](https://github.com/ReyIsAGod/TachiPi/releases/tag/v1.2.3)
 (or the [releases page](https://github.com/ReyIsAGod/TachiPi/releases) for all versions):
 
-- **Windows:** `TachiPi-1.2.2-windows-x64-setup.exe` (installer, optional Suwayomi setup) or the portable `.zip`
-- **Linux:** `TachiPi-1.2.2-linux-x64.deb` or the portable `.tar.gz`
-- **macOS:** `TachiPi-1.2.2-macos-x64.pkg` / `TachiPi-1.2.2-macos-arm64.pkg`, or the portable `.tar.gz`
+- **Windows:** `TachiPi-1.2.3-windows-x64-setup.exe` (installer, optional Suwayomi setup) or the portable `.zip`
+- **Linux:** `TachiPi-1.2.3-linux-x64.deb` or the portable `.tar.gz`
+- **macOS:** `TachiPi-1.2.3-macos-x64.pkg` / `TachiPi-1.2.3-macos-arm64.pkg`, or the portable `.tar.gz`
 
 Builds are unsigned: Windows SmartScreen and macOS Gatekeeper will warn — use
 “More info → Run anyway” / right-click → Open.
@@ -74,7 +74,9 @@ This app mirrors Tachiyomi's `CatalogueSource` API as a Rust `Source` trait with
 
 **The app manages Suwayomi for you** (`src/server.rs`): Browse → "Download and set up extensions" downloads the
 pinned Suwayomi release (with its own Java runtime, ~330 MB, once), starts it hidden in the background bound to
-127.0.0.1, adds the Keiyoushi extension repository, and stops it when you close the app. Data lives in
+127.0.0.1, and stops it when you close the app. **No extension repository is configured by default** — add one
+yourself by its index URL under Browse → Extensions → Extension repositories (or Settings → Extension server);
+repositories you add are remembered and persist across restarts. Data lives in
 `<app data>/TachiPi/suwayomi-data`, the log in `<app data>/TachiPi/suwayomi.log`.
 The installers can also opt you in up front ("Set up Suwayomi-Server on first launch"); TachiPi consumes
 that marker once at startup and runs the same download. Prefer your own server? Settings → Extension server → "My own Suwayomi server" and enter its URL.
@@ -94,7 +96,7 @@ Data lives in the OS data dir under `TachiPi/library.db` (unchanged from the egu
 existing libraries, covers and downloads carry over).
 
 ## Releases
-The current release is **v1.2.2**. To cut a new one, either open **Actions → Release → Run
+The current release is **v1.2.3**. To cut a new one, either open **Actions → Release → Run
 workflow** and pick a bump (patch/minor) or type an explicit version — it bumps
 `Cargo.toml` + `Cargo.lock`, commits, tags `vX.Y.Z`, builds Windows, Linux, and macOS
 binaries, and publishes installers (plus portable archives) on the same GitHub Release.
@@ -126,13 +128,13 @@ first (which holds a single `version = "..."` line, bumped by the automation).
 
 ## License
 
-TachiPi is free for personal, non-commercial use under the
-[Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0)](LICENSE)
-license: you may copy, modify and redistribute it (including derivatives) with
-attribution, **for non-commercial purposes only**, under the same license.
-Commercial use — selling the app or bundles containing it, paid redistribution,
-or use in a commercial product/service — is not permitted. For commercial
-licensing, contact the maintainer via GitHub.
+TachiPi is open source under the
+[Mozilla Public License 2.0 (MPL-2.0)](LICENSE) — the same license used by
+[Suwayomi-Server](https://github.com/Suwayomi/Suwayomi-Server) and
+[Syncthing](https://github.com/syncthing/syncthing), so the two can be combined
+freely (including in a future Syncthing-based sync feature). Commercial use is
+allowed; modifications to MPL-covered files must stay under the MPL-2.0 and
+keep the license notice, while your own larger works may use other terms.
 
 This applies to TachiPi's own code and assets. Third-party components keep
 their own licenses (e.g. the Tachiyomi/Mihon extensions and Suwayomi-Server

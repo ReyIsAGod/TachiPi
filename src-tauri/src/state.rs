@@ -441,6 +441,30 @@ pub fn push_tracker_progress(state: &Arc<AppState>, manga_id: i64) {
     }
 }
 
+/// Reconciles the managed server's extension repositories with the user's own
+/// choices (`user_stores` table): removes a stock-seeded Keiyoushi store the
+/// user never added, and re-adds repositories the user installed by hand that
+/// are missing (server-data reset, fresh server install). Never suggests or
+/// auto-adds anything — Keiyoushi included — on its own initiative. Best
+/// effort: failures are logged by the caller via the next status poll.
+pub fn reconcile_user_stores(state: &AppState) {
+    if !state.manage_server.load(AO::SeqCst) {
+        return;
+    }
+    let base = state.base();
+    let user_added = state.db().user_stores();
+    let present = match suwayomi::list_stores(&base) {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    for url in suwayomi::stores_to_remove(&present, &user_added) {
+        let _ = suwayomi::remove_store(&base, &url);
+    }
+    for url in suwayomi::stores_to_add(&user_added, &present) {
+        let _ = suwayomi::add_store(&base, &url);
+    }
+}
+
 // ---------- server watcher ----------
 
 impl AppState {
@@ -464,6 +488,15 @@ impl AppState {
                 // downloaded). Throttle progress ticks to ~1s and emit
                 // immediately on real state changes.
                 let state_changed = cur != last;
+                // On a fresh transition to Running, reconcile extension
+                // repositories: TachiPi ships with none configured, so a
+                // stock Keiyoushi store seeded by the server package is
+                // removed (unless the user added it by hand), and any
+                // user-added repository missing from the server is re-added
+                // so an installed repository persists across restarts/resets.
+                if state_changed && cur == SrvStatus::Running {
+                    reconcile_user_stores(&st);
+                }
                 let progress_tick = matches!(cur, SrvStatus::Installing { .. } | SrvStatus::Starting)
                     && last_install_emit.elapsed() >= std::time::Duration::from_millis(1000);
                 if state_changed || progress_tick {
