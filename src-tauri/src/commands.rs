@@ -1102,6 +1102,8 @@ pub async fn get_settings(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Val
             "autoDownload": get("auto_download", "0") == "1",
             "autoDlUnreadOnly": get("auto_dl_unread_only", "0") == "1",
             "srcLang": get("src_lang", "en"),
+            "pinnedSources": get("pinned_sources", ""),
+            "onlyPinnedSearch": get("only_pinned_search", "0") == "1",
             "mode": get("mode", "paged"),
             "rtl": get("rtl", "0") == "1",
             "dual": get("dual", "1") == "1",
