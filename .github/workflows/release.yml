@@ -27,10 +27,14 @@ on:
 permissions:
   contents: write
 
-# Tags are unique, so group runs by ref and cancel superseded ones.
+# Tags are unique, so group runs by ref. NEVER cancel a tag build in
+# progress: macOS runners are scarce - the legs can still be queued when a
+# re-pushed tag would cancel them (this silently dropped both macOS legs of
+# the first two v1.2.5 attempts). Queue tag runs instead; still cancel
+# superseded branch/workflow_dispatch runs.
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
   tag:
