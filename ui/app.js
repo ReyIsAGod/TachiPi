@@ -32,7 +32,7 @@ const imgUrl = (url) => {
 const coverImg = (url, title) =>
   url
     ? `<img class="cover" loading="lazy" src="${esc(imgUrl(url))}" alt="${esc(title)}">`
-    : `<div class="cover-fallback">📖</div>`;
+    : `<div class="cover-fallback">${bookPlaceholder("ic ic-faint")}</div>`;
 
 /* ---- global state ---- */
 const S = {
@@ -90,16 +90,142 @@ const S = {
   filterOpen: false,
 };
 
-const TABS = {
-  library: { label: "Library", icon: "📚" },
-  recents: { label: "Recents", icon: "🕐" },
-  history: { label: "History", icon: "🕘" },
-  browse: { label: "Browse", icon: "🧭" },
-  downloads: { label: "Downloads", icon: "⬇" },
-  stats: { label: "Stats", icon: "📊" },
-  hidden: { label: "Hidden", icon: "🔒" },
-  settings: { label: "Settings", icon: "⚙" },
+/* Minimal monochrome nav icons (hand-drawn 24x24 SVGs, no icon library):
+   each glyph is drawn twice — a thin white outline for the unselected state
+   and a solid white fill for the selected state (.nav-item.active). */
+const NAV_ICON_PATHS = {
+  // Library: stacked books (Material "library_books").
+  library: {
+    outline: '<path d="M4 6H2v14c0 1.1.9 2 2 2h14v-2H4V6zm16-4H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm0 14H8V4h12v12zM10 9h8v2h-8zm0 3h4v2h-4zm0-6h8v2h-8z"/>',
+    fill: '<path d="M4 6H2v14c0 1.1.9 2 2 2h14v-2H4V6zm16-4H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm-1 9H9V9h10v2zm-4 4H9v-2h6v2zm4-8H9V5h10v2z"/>',
+  },
+  // Recents: clock (Material "schedule").
+  recents: {
+    outline: '<path d="M11.99 2C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zM12 20c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8zm.5-13H11v6l5.25 3.15.75-1.23-4.5-2.67z"/>',
+    fill: '<path d="M11.99 2C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zM12 20c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8z"/><path d="M12.5 7H11v6l5.25 3.15.75-1.23-4.5-2.67z"/>',
+  },
+  // History: counter-clockwise arrow around a clock (Material "history").
+  history: {
+    outline: '<path d="M13 3a9 9 0 0 0-9 9H1l3.89 3.89.07.14L9 12H6c0-3.87 3.13-7 7-7s7 3.13 7 7-3.13 7-7 7c-1.93 0-3.68-.79-4.94-2.06l-1.42 1.42A8.954 8.954 0 0 0 13 21a9 9 0 0 0 0-18zm-1 5v5l4.25 2.52.77-1.28-3.52-2.09V8z"/>',
+    fill: '<path d="M13 3a9 9 0 0 0-9 9H1l3.89 3.89.07.14L9 12H6c0-3.87 3.13-7 7-7s7 3.13 7 7-3.13 7-7 7c-1.93 0-3.68-.79-4.94-2.06l-1.42 1.42A8.954 8.954 0 0 0 13 21a9 9 0 0 0 0-18zm-1 5v5l4.28 2.54.72-1.21-3.5-2.08V8H12z"/>',
+  },
+  // Browse: compass (Material "explore").
+  browse: {
+    outline: '<path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8zm-5.5-2.5 7.51-3.49L17.5 6.5 9.99 9.99 6.5 17.5zm5.5-6.6c.61 0 1.1.49 1.1 1.1s.49 1.1 1.1 1.1c.61 0 1.1-.49 1.1-1.1s-.49-1.1-1.1-1.1z"/>',
+    fill: '<path d="M12 10.9c-.61 0-1.1.49-1.1 1.1s.49 1.1 1.1 1.1c.61 0 1.1-.49 1.1-1.1s-.49-1.1-1.1-1.1zM12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm2.19 12.19L6 18l3.81-8.19L18 6l-3.81 8.19z"/>',
+  },
+  // Downloads: down arrow over a base line (Material "download").
+  downloads: {
+    outline: '<path d="M19 9h-4V3H9v6H5l7 7 7-7zm-8 2V5h2v6h1.17L12 13.17 9.83 11H11zm-6 7h14v2H5z"/>',
+    fill: '<path d="M5 20h14v-2H5v2zM19 9h-4V3H9v6H5l7 7 7-7z"/>',
+  },
+  // Stats: bar chart (Material "bar_chart"; single-weight glyph, used for both states).
+  stats: {
+    outline: '<path d="M4 9h4v11H4zm12 4h4v7h-4zm-6-9h4v16h-4z"/>',
+    fill: '<path d="M4 9h4v11H4zm12 4h4v7h-4zm-6-9h4v16h-4z"/>',
+  },
+  // Hidden: padlock (Material "lock").
+  hidden: {
+    outline: '<path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zM9 6c0-1.66 1.34-3 3-3s3 1.34 3 3v2H9V6zm9 14H6V10h12v10zm-6-3c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2-2 2z"/>',
+    fill: '<path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z"/>',
+  },
+  // Settings: cog (Material "settings").
+  settings: {
+    outline: '<path d="M19.43 12.98c.04-.32.07-.64.07-.98 0-.34-.03-.66-.07-.98l2.11-1.65c.19-.15.24-.42.12-.64l-2-3.46a.5.5 0 0 0-.61-.22l-2.49 1c-.52-.4-1.08-.73-1.69-.98l-.38-2.65A.488.488 0 0 0 14 2h-4c-.25 0-.46.18-.49.42l-.38 2.65c-.61.25-1.17.59-1.69.98l-2.49-1a.566.566 0 0 0-.18-.03c-.17 0-.34.09-.43.25l-2 3.46c-.13.22-.07.49.12.64l2.11 1.65c-.04.32-.07.65-.07.98 0 .33.03.66.07.98l-2.11 1.65c-.19.15-.24.42-.12.64l2 3.46a.5.5 0 0 0 .61.22l2.49-1c.52.4 1.08.73 1.69.98l.38 2.65c.03.24.24.42.49.42h4c.25 0 .46-.18.49-.42l.38-2.65c.61-.25 1.17-.59 1.69-.98l2.49 1c.06.02.12.03.18.03.17 0 .34-.09.43-.25l2-3.46c.12-.22.07-.49-.12-.64l-2.11-1.65zm-1.98-1.71c.04.31.05.52.05.73 0 .21-.02.43-.05.73l-.14 1.13.89.7 1.08.84-.7 1.21-1.27-.51-1.04-.42-.9.68c-.43.32-.84.56-1.25.73l-1.06.43-.16 1.13-.2 1.35h-1.4l-.19-1.35-.16-1.13-1.06-.43c-.43-.18-.83-.41-1.23-.71l-.91-.7-1.06.43-1.27.51-.7-1.21 1.08-.84.89-.7-.14-1.13c-.03-.31-.05-.54-.05-.74s.02-.43.05-.73l.14-1.13-.89-.7-1.08-.84.7-1.21 1.27.51 1.04.42.9-.68c.43-.32.84-.56 1.25-.73l1.06-.43.16-1.13.2-1.35h1.39l.19 1.35.16 1.13 1.06.43c.43.18.83.41 1.23.71l.91.7 1.06-.43 1.27-.51.7 1.21-1.07.85-.89.7.14 1.13zM12 8c-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4-1.79-4-4-4zm0 6c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2z"/>',
+    fill: '<path d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.488.488 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.484.484 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z"/>',
+  },
 };
+function navIcon(key, filled, cls = "nav-svg") {
+  const p = NAV_ICON_PATHS[key];
+  if (!p) return "";
+  return `<svg class="${cls}" viewBox="0 0 24 24" aria-hidden="true">${filled ? p.fill : p.outline}</svg>`;
+}
+const TABS = {
+  library: { label: "Library" },
+  recents: { label: "Recents" },
+  history: { label: "History" },
+  browse: { label: "Browse" },
+  downloads: { label: "Downloads" },
+  stats: { label: "Stats" },
+  hidden: { label: "Hidden" },
+  settings: { label: "Settings" },
+};
+/* General UI icons: Material path data (Apache-2.0), embedded — no library
+   or network at runtime. Filled = the glyph's solid form; ICON_OUTLINES holds
+   the outlined variant for toggles (bookmark/star/visibility/check). Where a
+   name matches a sidebar tab (library/downloads/lock...), icon() delegates to
+   NAV_ICON_PATHS so the glyphs stay identical. */
+const ICON_PATHS = {
+  bookmark: '<path d="M17 3H7c-1.1 0-1.99.9-1.99 2L5 21l7-3 7 3V5c0-1.1-.9-2-2-2z"/>',
+  star: '<path d="M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/>',
+  visibility: '<path d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z"/>',
+  visibilityOff: '<path d="M12 7c2.76 0 5 2.24 5 5 0 .65-.13 1.26-.36 1.83l2.92 2.92c1.51-1.26 2.7-2.89 3.43-4.75-1.73-4.39-6-7.5-11-7.5-1.4 0-2.74.25-3.98.7l2.16 2.16C10.74 7.13 11.35 7 12 7zM2 4.27l2.28 2.28.46.46A11.804 11.804 0 0 0 1 12c1.73 4.39 6 7.5 11 7.5 1.55 0 3.03-.3 4.38-.84l.42.42L19.73 22 21 20.73 3.27 3 2 4.27zM7.53 9.8l1.55 1.55c-.05.21-.08.43-.08.65 0 1.66 1.34 3 3 3 .22 0 .44-.03.65-.08l1.55 1.55c-.67.33-1.41.53-2.2.53-2.76 0-5-2.24-5-5 0-.79.2-1.53.53-2.2zm4.31-.78 3.15 3.15.02-.16c0-1.66-1.34-3-3-3l-.17.01z"/>',
+  search: '<path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/>',
+  public: '<path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 17.93c-3.95-.49-7-3.85-7-7.93 0-.62.08-1.21.21-1.79L9 15v1c0 1.1.9 2 2 2v1.93zm6.9-2.54c-.26-.81-1-1.39-1.9-1.39h-1v-3c0-.55-.45-1-1-1H8v-2h2c.55 0 1-.45 1-1V7h2c1.1 0 2-.9 2-2v-.41c2.93 1.19 5 4.06 5 7.41 0 2.08-.8 3.97-2.1 5.39z"/>',
+  extension: '<path d="M20.5 11H19V7c0-1.1-.9-2-2-2h-4V3.5a2.5 2.5 0 0 0-5 0V5H4c-1.1 0-1.99.9-1.99 2v3.8H3.5c1.49 0 2.7 1.21 2.7 2.7s-1.21 2.7-2.7 2.7H2V20c0 1.1.9 2 2 2h3.8v-1.5c0-1.49 1.21-2.7 2.7-2.7 1.49 0 2.7 1.21 2.7 2.7V22H17c1.1 0 2-.9 2-2v-4h1.5a2.5 2.5 0 0 0 0-5z"/>',
+  close: '<path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/>',
+  undo: '<path d="M12.5 8c-2.65 0-5.05.99-6.9 2.6L2 7v9h9l-3.62-3.62c1.39-1.16 3.16-1.88 5.12-1.88 3.54 0 6.55 2.31 7.6 5.5l2.37-.78C21.08 11.03 17.15 8 12.5 8z"/>',
+  arrowBack: '<path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/>',
+  arrowUp: '<path d="m4 12 1.41 1.41L11 7.83V20h2V7.83l5.58 5.59L20 12l-8-8-8 8z"/>',
+  arrowDown: '<path d="m20 12-1.41-1.41L13 16.17V4h-2v12.17l-5.58-5.59L4 12l8 8 8-8z"/>',
+  arrowDropDown: '<path d="m7 10 5 5 5-5z"/>',
+  delete: '<path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/>',
+  check: '<path d="M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/>',
+  moreHoriz: '<path d="M6 10c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm12 0c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm-6 0c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z"/>',
+  play: '<path d="M8 5v14l11-7z"/>',
+  pause: '<path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/>',
+  skipNext: '<path d="m6 18 8.5-6L6 6v12zM16 6v12h2V6h-2z"/>',
+  skipPrevious: '<path d="M6 6h2v12H6zm3.5 6 8.5 6V6z"/>',
+  download: '<path d="M5 20h14v-2H5v2zM19 9h-4V3H9v6H5l7 7 7-7z"/>',
+  downloadDone: '<path d="M20.13 5.41 18.72 4l-9.19 9.19-4.25-4.24-1.41 1.41 5.66 5.66zM5 18h14v2H5z"/>',
+};
+const ICON_OUTLINES = {
+  bookmark: '<path d="M17 3H7c-1.1 0-2 .9-2 2v16l7-3 7 3V5c0-1.1-.9-2-2-2z"/>',
+  star: '<path d="m22 9.24-7.19-.62L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21 12 17.27 18.18 21l-1.63-7.03L22 9.24zM12 15.4l-3.76 2.27 1-4.28-3.32-2.88 4.38-.38L12 6.1l1.71 4.04 4.38.38-3.32 2.88 1 4.28L12 15.4z"/>',
+  visibility: '<path d="M12 6a9.77 9.77 0 0 1 8.82 5.5C19.17 14.87 15.79 17 12 17s-7.17-2.13-8.82-5.5A9.77 9.77 0 0 1 12 6m0-2C7 4 2.73 7.11 1 11.5 2.73 15.89 7 19 12 19s9.27-3.11 11-7.5C21.27 7.11 17 4 12 4zm0 5a2.5 2.5 0 0 1 0 5 2.5 2.5 0 0 1 0-5m0-2c-2.48 0-4.5 2.02-4.5 4.5S9.52 16 12 16s4.5-2.02 4.5-4.5S14.48 7 12 7z"/>',
+  visibilityOff: '<path d="M12 6a9.77 9.77 0 0 1 8.82 5.5 9.647 9.647 0 0 1-2.41 3.12l1.41 1.41c1.39-1.23 2.49-2.77 3.18-4.53C21.27 7.11 17 4 12 4c-1.27 0-2.49.2-3.64.57l1.65 1.65C10.66 6.09 11.32 6 12 6zm-1.07 1.14L13 9.21c.57.25 1.03.71 1.28 1.28l2.07 2.07c.08-.34.14-.7.14-1.07C16.5 9.01 14.48 7 12 7c-.37 0-.72.05-1.07.14zM2.01 3.87l2.68 2.68A11.738 11.738 0 0 0 1 11.5C2.73 15.89 7 19 12 19c1.52 0 2.98-.29 4.32-.82l3.42 3.42 1.41-1.41L3.42 2.45 2.01 3.87zm7.5 7.5 2.61 2.61c-.04.01-.08.02-.12.02a2.5 2.5 0 0 1-2.5-2.5c0-.05.01-.08.01-.13zm-3.4-3.4 1.75 1.75a4.6 4.6 0 0 0-.36 1.78 4.507 4.507 0 0 0 6.27 4.14l.98.98c-.88.24-1.8.38-2.75.38a9.77 9.77 0 0 1-8.82-5.5c.7-1.43 1.72-2.61 2.93-3.53z"/>',
+  checkCircle: '<path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8zm4.59-12.42L10 14.17l-2.59-2.58L6 13l4 4 8-8z"/>',
+  radioUnchecked: '<path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8z"/>',
+  downloadDone: '<path d="M5 18h14v2H5v-2zm4.6-2.7L5 10.7l2-1.9 2.6 2.6L17 4l2 2-9.4 9.3z"/>',
+};
+const ICON_PATHS2 = {
+  refresh: '<path d="M17.65 6.35A7.958 7.958 0 0 0 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0 1 12 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/>',
+  sync: '<path d="M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46A7.93 7.93 0 0 0 20 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74A7.93 7.93 0 0 0 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z"/>',
+  label: '<path d="M17.63 5.84C17.27 5.33 16.67 5 16 5L5 5.01C3.9 5.01 3 5.9 3 7v10c0 1.1.9 1.99 2 1.99L16 19c.67 0 1.27-.33 1.63-.84L22 12l-4.37-6.16z"/>',
+  menuBook: '<path d="M21 5c-1.11-.35-2.33-.5-3.5-.5-1.95 0-4.05.4-5.5 1.5-1.45-1.1-3.55-1.5-5.5-1.5S2.45 4.9 1 6v14.65c0 .25.25.5.5.5.1 0 .15-.05.25-.05C3.1 20.45 5.05 20 6.5 20c1.95 0 4.05.4 5.5 1.5 1.35-.85 3.8-1.5 5.5-1.5 1.65 0 3.35.3 4.75 1.05.1.05.15.05.25.05.25 0 .5-.25.5-.5V6c-.6-.45-1.25-.75-2-1zm0 13.5c-1.1-.35-2.3-.5-3.5-.5-1.7 0-4.15.65-5.5 1.5V8c1.35-.85 3.8-1.5 5.5-1.5 1.2 0 2.4.15 3.5.5v11.5z"/><path d="M17.5 10.5c.88 0 1.73.09 2.5.26V9.24c-.79-.15-1.64-.24-2.5-.24-1.7 0-3.24.29-4.5.83v1.66c1.13-.64 2.7-.99 4.5-.99zM13 12.49v1.66c1.13-.64 2.7-.99 4.5-.99.88 0 1.73.09 2.5.26V11.9c-.79-.15-1.64-.24-2.5-.24-1.7 0-3.24.3-4.5.83zm4.5 1.84c-1.7 0-3.24.29-4.5.83v1.66c1.13-.64 2.7-.99 4.5-.99.88 0 1.73.09 2.5.26v-1.52c-.79-.16-1.64-.24-2.5-.24z"/>',
+  book: '<path d="M18 2H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zM6 4h5v8l-2.5-1.5L6 12V4z"/>',
+  errorOutline: '<path d="M11 15h2v2h-2zm0-8h2v6h-2zm.99-5C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zM12 20c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8z"/>',
+  warning: '<path d="M1 21h22L12 2 1 21zm12-3h-2v-2h2v2zm0-4h-2v-4h2v4z"/>',
+  info: '<path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-6h2v6zm0-8h-2V7h2v2z"/>',
+  checkCircle: '<path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z"/>',
+  cancel: '<path d="M12 2C6.47 2 2 6.47 2 12s4.47 10 10 10 10-4.47 10-10S17.53 2 12 2zm5 13.59L15.59 17 12 13.41 8.41 17 7 15.59 10.59 12 7 8.41 8.41 7 12 10.59 15.59 7 17 8.41 13.41 12 17 15.59z"/>',
+  newReleases: '<path d="m23 12-2.44-2.78.34-3.68-3.61-.82-1.89-3.18L12 3 8.6 1.54 6.71 4.72l-3.61.81.34 3.68L1 12l2.44 2.78-.34 3.69 3.61.82 1.89 3.18L12 21l3.4 1.46 1.89-3.18 3.61-.82-.34-3.68L23 12zm-10 5h-2v-2h2v2zm0-4h-2V7h2v6z"/>',
+  palette: '<path d="M12 2C6.49 2 2 6.49 2 12s4.49 10 10 10a2.5 2.5 0 0 0 2.5-2.5c0-.61-.23-1.2-.64-1.67a.528.528 0 0 1-.13-.33c0-.28.22-.5.5-.5H16c3.31 0 6-2.69 6-6 0-4.96-4.49-9-10-9zm5.5 11c-.83 0-1.5-.67-1.5-1.5s.67-1.5 1.5-1.5 1.5.67 1.5 1.5-.67 1.5-1.5 1.5zm-3-4c-.83 0-1.5-.67-1.5-1.5S13.67 6 14.5 6s1.5.67 1.5 1.5S15.33 9 14.5 9zM5 11.5c0-.83.67-1.5 1.5-1.5s1.5.67 1.5 1.5S7.33 13 6.5 13 5 12.33 5 11.5zm6-4c0 .83-.67 1.5-1.5 1.5S8 8.33 8 7.5 8.67 6 9.5 6s1.5.67 1.5 1.5z"/>',
+  brightness6: '<path d="M20 15.31 23.31 12 20 8.69V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69zM12 18V6c3.31 0 6 2.69 6 6s-2.69 6-6 6z"/>',
+  photoLibrary: '<path d="M22 16V4c0-1.1-.9-2-2-2H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2zm-11-4 2.03 2.71L16 11l4 5H8l3-4zM2 6v14c0 1.1.9 2 2 2h14v-2H4V6H2z"/>',
+  storage: '<path d="M2 20h20v-4H2v4zm2-3h2v2H4v-2zM2 4v4h20V4H2zm4 3H4V5h2v2zm-4 7h20v-4H2v4zm2-3h2v2H4v-2z"/>',
+  folder: '<path d="M10 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z"/>',
+  folderOpen: '<path d="M20 6h-8l-2-2H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2zm0 12H4V8h16v10z"/>',
+  folderSpecial: '<path d="M20 6h-8l-2-2H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2zm-2.06 11L15 15.28 12.06 17l.78-3.33-2.59-2.24 3.41-.29L15 8l1.34 3.14 3.41.29-2.59 2.24.78 3.33z"/>',
+  update: '<path d="M21 10.12h-6.78l2.74-2.82c-2.73-2.7-7.15-2.8-9.88-.1-2.73 2.71-2.73 7.08 0 9.79s7.15 2.71 9.88 0C18.32 15.65 19 14.08 19 12.1h2c0 1.98-.88 4.55-2.64 6.29-3.51 3.48-9.21 3.48-12.72 0-3.5-3.47-3.53-9.11-.02-12.58s9.14-3.47 12.65 0L21 3v7.12zM12.5 8v4.25l3.5 2.08-.72 1.21L11 13V8h1.5z"/>',
+  highQuality: '<path d="M19 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h14c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm-8 11H9.5v-2h-2v2H6V9h1.5v2.5h2V9H11v6zm7-1c0 .55-.45 1-1 1h-.75v1.5h-1.5V15H14c-.55 0-1-.45-1-1v-4c0-.55.45-1 1-1h3c.55 0 1 .45 1 1v4zm-3.5-.5h2v-3h-2v3z"/>',
+  celebration: '<path d="m2 22 14-5-9-9zm12.53-9.47 5.59-5.59a1.25 1.25 0 0 1 1.77 0l.59.59 1.06-1.06-.59-.59a2.758 2.758 0 0 0-3.89 0l-5.59 5.59 1.06 1.06zm-4.47-5.65-.59.59 1.06 1.06.59-.59a2.758 2.758 0 0 0 0-3.89l-.59-.59-1.06 1.07.59.59c.48.48.48 1.28 0 1.76zm7 5-1.59 1.59 1.06 1.06 1.59-1.59a1.25 1.25 0 0 1 1.77 0l1.61 1.61 1.06-1.06-1.61-1.61a2.758 2.758 0 0 0-3.89 0zm-2-6-3.59 3.59 1.06 1.06 3.59-3.59a2.758 2.758 0 0 0 0-3.89l-1.59-1.59-1.06 1.06 1.59 1.59c.48.49.48 1.29 0 1.77z"/>',
+  link: '<path d="M3.9 12c0-1.71 1.39-3.1 3.1-3.1h4V7H7c-2.76 0-5 2.24-5 5s2.24 5 5 5h4v-1.9H7c-1.71 0-3.1-1.39-3.1-3.1zM8 13h8v-2H8v2zm9-6h-4v1.9h4c1.71 0 3.1 1.39 3.1 3.1s-1.39 3.1-3.1 3.1h-4V17h4c2.76 0 5-2.24 5-5s-2.24-5-5-5z"/>',
+};
+/* Single lookup: filled by default; {outline:true} selects the outlined twin
+   where one exists. Names matching a sidebar tab reuse the sidebar glyphs. */
+function icon(name, opts = {}) {
+  const NAV_ALIAS = { libraryBooks: "library", clock: "recents", compass: "browse", chart: "stats" };
+  const navKey = NAV_ICON_PATHS[name] ? name : NAV_ALIAS[name];
+  if (navKey && NAV_ICON_PATHS[navKey]) return navIcon(navKey, !opts.outline, opts.cls || "ic");
+  const paths = ICON_OUTLINES[name] && opts.outline ? ICON_OUTLINES[name] : (ICON_PATHS[name] || ICON_PATHS2[name]);
+  if (!paths) return "";
+  return `<svg class="${opts.cls || "ic"}" viewBox="0 0 24 24" aria-hidden="true">${paths}</svg>`;
+}
+const bookPlaceholder = (cls = "ic ic-faint") => icon("book", { cls });
+function thumbFallbackHtml() {
+  return `<div class="thumb thumb-fallback">${bookPlaceholder("ic")}</div>`;
+}
 const SORTS = [
   ["title", "Title"], ["last_read", "Last read"], ["latest_chapter", "Latest chapter"],
   ["unread", "Unread"], ["total_chapters", "Total chapters"], ["added", "Date added"],
@@ -114,12 +240,12 @@ function toast(msg, opts = {}) {
   el.innerHTML = `<span>${esc(msg)}</span>`;
   if (opts.undo) {
     const b = document.createElement("button");
-    b.className = "btn small primary"; b.textContent = "↩ Undo";
+    b.className = "btn small primary"; b.innerHTML = `${icon("undo")} Undo`;
     b.onclick = () => { opts.undo(); dismiss(); };
     el.appendChild(b);
   }
   const x = document.createElement("button");
-  x.className = "icon-btn"; x.textContent = "✕"; x.setAttribute("aria-label", "Dismiss");
+  x.className = "icon-btn"; x.innerHTML = icon("close"); x.setAttribute("aria-label", "Dismiss");
   const dismiss = () => { el.classList.add("out"); setTimeout(() => el.remove(), 320); };
   x.onclick = dismiss;
   el.appendChild(x);
@@ -152,10 +278,11 @@ function renderNav() {
     const t = TABS[key];
     if (!t) continue;
     const b = document.createElement("button");
-    b.className = "nav-item" + (S.tab === key && !S.manga && !S.reader ? " active" : "");
+    const isActive = S.tab === key && !S.manga && !S.reader;
+    b.className = "nav-item" + (isActive ? " active" : "");
     b.title = S.collapsed ? t.label : "";
     b.dataset.tab = key;
-    b.innerHTML = `<span class="nav-icon">${t.icon}</span><span class="nav-label">${esc(t.label)}${key === "downloads" && dlCount ? ` · ${dlCount}` : ""}</span>`;
+    b.innerHTML = `<span class="nav-icon">${navIcon(key, isActive)}</span><span class="nav-label">${esc(t.label)}${key === "downloads" && dlCount ? ` · ${dlCount}` : ""}</span>`;
     b.onclick = () => gotoTab(key);
     nav.appendChild(b);
   }
@@ -179,12 +306,12 @@ async function gotoTab(tab) {
 }
 
 /* ---- modal / menu helpers ---- */
-function openModal(title, bodyHtml, footButtons = []) {
+function openModal(title, bodyHtml, footButtons = [], titleIcon = "") {
   closeModal();
   const back = document.createElement("div");
   back.className = "modal-backdrop"; back.id = "modal-backdrop";
   back.innerHTML = `<div class="modal" role="dialog" aria-modal="true">
-    <div class="modal-head"><h2>${esc(title)}</h2><button class="icon-btn" data-close aria-label="Close">✕</button></div>
+    <div class="modal-head"><h2>${titleIcon ? `${titleIcon} ` : ""}${esc(title)}</h2><button class="icon-btn" data-close aria-label="Close">${icon("close")}</button></div>
     <div class="modal-body">${bodyHtml}</div>
     ${footButtons.length ? `<div class="modal-foot"></div>` : ""}
   </div>`;
@@ -209,7 +336,7 @@ function openMenu(anchor, items) {
     if (it.sep) { m.innerHTML += `<div class="sep"></div>`; continue; }
     const b = document.createElement("button");
     b.className = "item" + (it.danger ? " danger" : "");
-    b.innerHTML = `${it.icon ? `<span>${it.icon}</span>` : ""}<span>${esc(it.label)}</span>`;
+    b.innerHTML = `${it.icon ? `<span class="menu-ic">${typeof it.icon === "string" && it.icon.startsWith("<svg") ? it.icon : icon(it.icon, it.outline ? { outline: true } : {})}</span>` : ""}<span>${esc(it.label)}</span>`;
     b.onclick = () => { closeMenu(); it.onClick?.(); };
     m.appendChild(b);
   }
@@ -278,7 +405,7 @@ function cardHtml(m, opts = {}) {
   return `<div class="card" data-id="${id}" draggable="${opts.draggable ? "true" : "false"}" title="${esc(m.title)}">
     <div class="cover-wrap">${coverImg(m.cover, m.title)}
       ${m.unread > 0 ? `<span class="badge">${m.unread}</span>` : ""}
-      ${opts.inLibrary ? `<span class="badge lib">✓ In library</span>` : ""}
+      ${opts.inLibrary ? `<span class="badge lib">${icon("checkCircle")} In library</span>` : ""}
     </div>
     <div class="card-title">${esc(m.title)}</div>
     ${opts.sub ? `<div class="card-sub">${esc(opts.sub)}</div>` : ""}
@@ -352,12 +479,12 @@ async function renderLibrary() {
     <div class="toolbar">
       <div class="search-box"><input type="search" id="lib-q" placeholder="Search title, author, tag…" value="${esc(S.libQuery)}"></div>
       <select id="lib-sort" title="Sort library">${SORTS.map(([k, l]) => `<option value="${k}" ${S.sort === k ? "selected" : ""}>${l}</option>`).join("")}</select>
-      ${manual ? `<span class="subtitle">drag cards to reorder</span>` : `<button class="btn small" id="lib-dir" title="Toggle ascending/descending">${S.sortAsc ? "↑ Asc" : "↓ Desc"}</button>`}
+      ${manual ? `<span class="subtitle">drag cards to reorder</span>` : `<button class="btn small" id="lib-dir" title="Toggle ascending/descending">${icon(S.sortAsc ? "arrowUp" : "arrowDown")} ${S.sortAsc ? "Asc" : "Desc"}</button>`}
       <label class="chk"><input type="checkbox" id="lib-unread" ${S.onlyUnread ? "checked" : ""}> Unread only</label>
-      <button class="btn" id="lib-update" ${S.updating ? "disabled" : ""}>⟳ Update library</button>
+      <button class="btn" id="lib-update" ${S.updating ? "disabled" : ""}>${icon("refresh")} Update library</button>
       <button class="btn" id="lib-meta" ${S.refreshingMeta ? "disabled" : ""}>${S.refreshingMeta ? "Refreshing…" : "Refresh metadata & covers"}</button>
-      <button class="btn" id="lib-import" ${S.importing ? "disabled" : ""}>Import downloaded</button>
-      <button class="btn ghost" id="lib-cats">🏷 Manage shelves…</button>
+      <button class="btn" id="lib-import" ${S.importing ? "disabled" : ""}>${icon("download")} Import downloaded</button>
+      <button class="btn ghost" id="lib-cats">${icon("label")} Manage shelves…</button>
     </div>
     <div class="chips" id="lib-chips">
       <button class="chip ${S.libCat === -1 ? "active" : ""}" data-cat="-1">All shelves<span class="n">${S.library.length}</span></button>
@@ -406,9 +533,9 @@ async function renderLibrary() {
 }
 function libraryBodyHtml(items, manual, catLabel) {
   if (S.library.length === 0)
-    return `<div class="empty"><div class="big">📚</div><h3>Your library is empty</h3><p>Use Browse to find a series and add it.</p></div>`;
+    return `<div class="empty"><div class="big">${navIcon("library", false, "ic ic-hero")}</div><h3>Your library is empty</h3><p>Use Browse to find a series and add it.</p></div>`;
   if (items.length === 0)
-    return `<div class="empty"><div class="big">🔍</div><h3>Nothing here</h3><p>No series on this shelf${S.libQuery ? ` matching “${esc(S.libQuery)}”` : ""} (yet).</p></div>`;
+    return `<div class="empty"><div class="big">${icon("search", { cls: "ic ic-hero" })}</div><h3>Nothing here</h3><p>No series on this shelf${S.libQuery ? ` matching “${esc(S.libQuery)}”` : ""} (yet).</p></div>`;
   return `<div class="grid">${items.map((m) => cardHtml(m, { draggable: manual })).join("")}</div>`;
 }
 function renderLibraryBodyOnly() {
@@ -436,7 +563,7 @@ function serverBannerHtml() {
   const s = S.server;
   if (!s || !s.manageServer || s.state === "running") return "";
   if (s.state === "notInstalled")
-    return `<div class="banner"><div style="font-size:22px">🧩</div><div class="grow"><strong>Set up extensions.</strong><div class="subtitle">Tachiyomi extensions run through Suwayomi-Server. The app can download it once (~330 MB) and run it silently in the background.</div></div><button class="btn primary" id="banner-setup">Download & set up</button></div>`;
+    return `<div class="banner"><div class="banner-ic">${icon("extension")}</div><div class="grow"><strong>Set up extensions.</strong><div class="subtitle">Tachiyomi extensions run through Suwayomi-Server. The app can download it once (~330 MB) and run it silently in the background.</div></div><button class="btn primary" id="banner-setup">${icon("download")} Download & set up</button></div>`;
   if (s.state === "installing")
     return `<div class="banner"><span class="spinner"></span><div class="grow">${esc(s.message || "Setting up…")}<div class="progress" style="margin-top:8px"><div style="width:${Math.round((s.frac || 0) * 100)}%"></div></div></div></div>`;
   if (s.state === "starting")
@@ -461,8 +588,8 @@ async function openCategoriesModal() {
   for (const m of S.library) counts.set(m.categoryId, (counts.get(m.categoryId) || 0) + 1);
   const rows = S.categories.map((c, i) => `
     <div class="row" data-cat-row="${c.id}">
-      <button class="icon-btn" data-move="-1" ${i === 0 ? "disabled" : ""} title="Move up">↑</button>
-      <button class="icon-btn" data-move="1" ${i === S.categories.length - 1 ? "disabled" : ""} title="Move down">↓</button>
+      <button class="icon-btn" data-move="-1" ${i === 0 ? "disabled" : ""} title="Move up">${icon("arrowUp")}</button>
+      <button class="icon-btn" data-move="1" ${i === S.categories.length - 1 ? "disabled" : ""} title="Move down">${icon("arrowDown")}</button>
       <div class="row-main"><span class="row-title" style="cursor:default">${esc(c.name)}</span> <span class="faint">(${counts.get(c.id) || 0})</span></div>
       <button class="btn small" data-rename="${c.id}">Rename</button>
       <button class="btn small danger" data-del="${c.id}">Delete</button>
@@ -523,10 +650,10 @@ async function renderRecents() {
   const root = $("#view-recents");
   root.innerHTML = `<div class="view-head"><h1>Recents</h1><div class="spacer"></div><span class="spin-row"><span class="spinner"></span> Loading…</span></div>`;
   S.recents = (await invoke("get_recents")) || [];
-  const sections = [["new", "✨ New chapters"], ["continue", "▶ Continue reading"], ["added", "🆕 Recently added"]];
+  const sections = [["new", `${icon("newReleases")} New chapters`], ["continue", `${icon("play")} Continue reading`], ["added", `${icon("libraryBooks")} Recently added`]];
   root.innerHTML = `<div class="view-head"><h1>Recents</h1></div>
     ${S.recents.length === 0
-      ? `<div class="empty"><div class="big">🕐</div><h3>Nothing recent yet</h3><p>Update your library or start reading something.</p></div>`
+      ? `<div class="empty"><div class="big">${navIcon("recents", false, "ic ic-hero")}</div><h3>Nothing recent yet</h3><p>Update your library or start reading something.</p></div>`
       : sections.map(([kind, label]) => {
           const items = S.recents.filter((r) => r.kind === kind);
           if (!items.length) return "";
@@ -541,10 +668,10 @@ async function renderHistory() {
   S.history = (await invoke("get_history")) || [];
   root.innerHTML = `<div class="view-head"><h1>History</h1><span class="subtitle">recently read</span></div>
     ${S.history.length === 0
-      ? `<div class="empty"><div class="big">🕘</div><h3>Nothing read yet</h3><p>Open a series from your library and start reading.</p></div>`
+      ? `<div class="empty"><div class="big">${navIcon("history", false, "ic ic-hero")}</div><h3>Nothing read yet</h3><p>Open a series from your library and start reading.</p></div>`
       : `<div class="list">${S.history.map((h) => `
         <div class="row" data-hid="${h.mangaId}">
-          ${h.cover ? `<img class="thumb" loading="lazy" src="${esc(imgUrl(h.cover))}" alt="">` : `<div class="thumb" style="display:flex;align-items:center;justify-content:center">📖</div>`}
+          ${h.cover ? `<img class="thumb" loading="lazy" src="${esc(imgUrl(h.cover))}" alt="">` : thumbFallbackHtml()}
           <div class="row-main"><div class="row-title" data-open="${h.mangaId}">${esc(h.title)}</div>
           <div class="row-sub">${esc(h.chapter)} — ${fmtDate(h.readAt)}</div></div>
         </div>`).join("")}</div>`}`;
@@ -607,8 +734,8 @@ async function renderBrowse() {
         <button class="${S.browseTab === "extensions" ? "active" : ""}" data-btab="extensions">Extensions</button>
       </div>
       <div class="spacer"></div>
-      <button class="btn small" id="browse-reload" title="Reload from server">⟳</button>
-      <button class="btn small" id="browse-global">🌐 Global search</button>
+      <button class="btn small" id="browse-reload" title="Reload from server">${icon("refresh")}</button>
+      <button class="btn small" id="browse-global">${icon("public")} Global search</button>
     </div>
     ${serverBannerHtml()}
     <div id="browse-body">${S.browseTab === "sources" ? sourcesHtml(list, langs) : extensionsHtml()}</div>`;
@@ -686,7 +813,7 @@ function renderListing() {
   const info = S.curSource;
   root.innerHTML = `
     <div class="view-head">
-      <button class="btn small ghost" id="listing-back">← Sources</button>
+      <button class="btn small ghost" id="listing-back">${icon("arrowBack")} Sources</button>
       <h1>${esc(info.name)}</h1>
       <span class="tag lang">${esc(info.lang.toUpperCase())}</span>
       ${info.nsfw ? `<span class="tag nsfw">18+</span>` : ""}
@@ -695,7 +822,7 @@ function renderListing() {
         ${info.latest ? `<button class="${S.browseMode === "latest" ? "active" : ""}" data-mode="latest">Latest</button>` : ""}
       </div>
       <input type="search" id="listing-q" placeholder="Search…" value="${esc(S.browseQuery)}" style="width:220px">
-      <button class="btn small" id="listing-go">🔍</button>
+      <button class="btn small" id="listing-go" aria-label="Search">${icon("search")}</button>
       ${S.browseLoading ? `<span class="spinner"></span>` : ""}
     </div>
     <div id="listing-body"></div>`;
@@ -724,12 +851,12 @@ function renderListingBody() {
   else if (!S.browseResults.length && S.browseLoading)
     host.innerHTML = `<div class="empty"><span class="spinner"></span><p style="margin-top:14px">Loading…</p></div>`;
   else if (!S.browseResults.length)
-    host.innerHTML = `<div class="empty"><div class="big">🧭</div><h3>No results</h3><p>Try a different search or mode.</p></div>`;
+    host.innerHTML = `<div class="empty"><div class="big">${navIcon("browse", false, "ic ic-hero")}</div><h3>No results</h3><p>Try a different search or mode.</p></div>`;
   else
     host.innerHTML = `<div class="grid">${S.browseResults.map((e) => `
       <div class="card" data-key="${esc(e.key)}" data-title="${esc(e.title)}" title="${esc(e.title)}">
         <div class="cover-wrap">${coverImg(e.cover, e.title)}
-          ${e.inLibrary ? `<span class="badge lib">✓ In library</span>` : ""}
+          ${e.inLibrary ? `<span class="badge lib">${icon("checkCircle")} In library</span>` : ""}
         </div><div class="card-title">${esc(e.title)}</div>
         ${e.status ? `<div class="card-sub">${esc(e.status)}</div>` : ""}
       </div>`).join("")}</div>
@@ -789,7 +916,7 @@ function extensionsHtml() {
             ? `${e.hasUpdate ? `<button class="btn small" data-ext="update" data-pkg="${esc(e.pkg)}">Update</button>` : ""}
               <button class="btn small danger" data-ext="uninstall" data-pkg="${esc(e.pkg)}">Uninstall</button>`
             : `<button class="btn small primary" data-ext="install" data-pkg="${esc(e.pkg)}">Install</button>`}
-      </div>`).join("") || (S.extsLoading ? "" : `<p class="faint" style="padding:14px">No extensions listed yet — press ⟳ above.</p>`)}</div>
+      </div>`).join("") || (S.extsLoading ? "" : `<p class="faint" style="padding:14px">No extensions listed yet — press Refresh above.</p>`)}</div>
     <div class="section-title" style="margin-top:22px">Extension repositories</div>
     <div id="ext-repos">${reposHtml()}</div>`;
 }
@@ -841,13 +968,13 @@ function bindExtensions(root) {
 
 /* ---- global search ---- */
 function openGlobalSearch(prefill = "") {
-  const back = openModal("🌐 Global search", `
+  const back = openModal("Global search", `
     <p>Search the same term in every installed source at once (plus MangaDex). Results are grouped by source.</p>
     <div class="field" style="margin-top:14px"><label style="min-width:auto">Term</label>
       <input type="text" id="global-q" placeholder="Title, author or tag…" value="${esc(prefill)}" style="flex:1">
-      <button class="btn primary small" id="global-go">Search all sources</button>
+      <button class="btn primary small" id="global-go">${icon("search")} Search all sources</button>
       <span id="global-spin"></span></div>
-    <div id="global-results" style="margin-top:10px"><p class="faint">No results yet.</p></div>`);
+    <div id="global-results" style="margin-top:10px"><p class="faint">No results yet.</p></div>`, [], icon("public"));
   const run = async () => {
     const q = $("#global-q", back).value.trim();
     if (!q) return;
@@ -872,7 +999,7 @@ function renderGlobalHits(back, hits) {
   host.innerHTML = `<div class="list">${hits.map((h, i) => `
     ${h.sourceName !== last ? ((last = h.sourceName), `<div class="section-title" style="margin-top:14px">${esc(h.sourceName)}</div>`) : ""}
     <div class="row">
-      ${h.entry.cover ? `<img class="thumb" loading="lazy" src="${esc(imgUrl(h.entry.cover))}" alt="">` : `<div class="thumb" style="display:flex;align-items:center;justify-content:center">📖</div>`}
+      ${h.entry.cover ? `<img class="thumb" loading="lazy" src="${esc(imgUrl(h.entry.cover))}" alt="">` : thumbFallbackHtml()}
       <div class="row-main"><strong>${esc(h.entry.title)}</strong>
         <div class="row-sub">${esc((h.entry.genres || []).join(", "))}</div></div>
       <button class="btn small" data-ghit="${i}">Open</button>
@@ -902,7 +1029,7 @@ function renderDownloads() {
   const d = S.downloads;
   root.innerHTML = `
     <div class="view-head"><h1>Downloads</h1>
-      <button class="btn" id="dl-pause">${d.paused ? "▶ Resume" : "⏸ Pause"}</button>
+      <button class="btn" id="dl-pause">${icon(d.paused ? "play" : "pause")} ${d.paused ? "Resume" : "Pause"}</button>
       <button class="btn danger" id="dl-cancel-all">Cancel all</button>
       <div class="spacer"></div>
       <span class="subtitle">Saving to <span class="code">${esc(d.dlDir || "")}</span></span>
@@ -961,7 +1088,7 @@ async function openManga(id) {
     S.manga = page.manga; S.chapters = page.chapters; S.defaults = page.defaults;
   } catch (e) {
     toast(String(e), { err: true });
-    root.innerHTML = `<div class="empty"><div class="big">⚠</div><h3>Couldn't load this series</h3><p>${esc(e)}</p><button class="btn" id="m-err-back">← Back</button></div>`;
+    root.innerHTML = `<div class="empty"><div class="big">${icon("errorOutline", { outline: true, cls: "ic ic-hero" })}</div><h3>Couldn't load this series</h3><p>${esc(e)}</p><button class="btn" id="m-err-back">${icon("arrowBack")} Back</button></div>`;
     $("#m-err-back", root).onclick = () => gotoTab(S.tab);
     S.mangaLoading = false;
     return;
@@ -1024,13 +1151,13 @@ function renderManga() {
   const catName = (id) => (id === 0 ? "Uncategorised" : (S.categories.find((c) => c.id === id)?.name ?? "Uncategorised"));
   root.innerHTML = `
     <div class="view-head">
-      <button class="btn small ghost" id="m-back">← Back</button>
+      <button class="btn small ghost" id="m-back">${icon("arrowBack")} Back</button>
       ${S.mangaLoading ? `<span class="spinner"></span>` : ""}
       <div class="spacer"></div>
-      <button class="btn small" id="m-refresh" title="Re-fetch details, cover and chapters">⟳ Refresh</button>
+      <button class="btn small" id="m-refresh" title="Re-fetch details, cover and chapters">${icon("refresh")} Refresh</button>
     </div>
     <div class="manga-hero">
-      ${m.cover ? `<img class="manga-cover" src="${esc(imgUrl(m.cover))}" alt="${esc(m.title)}">` : `<div class="manga-cover" style="display:flex;align-items:center;justify-content:center;font-size:44px">📖</div>`}
+      ${m.cover ? `<img class="manga-cover" src="${esc(imgUrl(m.cover))}" alt="${esc(m.title)}">` : `<div class="manga-cover manga-cover-fallback">${bookPlaceholder("ic ic-hero ic-faint")}</div>`}
       <div class="manga-info">
         <h1>${esc(m.title)}</h1>
         ${people.length ? `<div class="meta-line">Author: ${people.map((p) => `<button class="linkish" data-meta="${esc(p)}" title="Search for this author…">${esc(p)}</button>`).join(", ")}</div>` : ""}
@@ -1040,14 +1167,14 @@ function renderManga() {
         ${(m.related || []).length ? `<div class="meta-line" style="margin-top:2px"><span class="faint">Related series:</span> ${m.related.map((r) => `<button class="linkish" data-related="${esc(r)}" title="Search for this related series…">${esc(r)}</button>`).join(", ")}</div>` : ""}
         <div class="action-row">
           ${m.hidden
-            ? `<button class="btn" id="m-fav" disabled>🙈 Hidden</button><button class="btn" id="m-unhide">🙈 Unhide</button>`
+            ? `<button class="btn" id="m-fav" disabled>${icon("visibilityOff")} Hidden</button><button class="btn" id="m-unhide">${icon("visibility")} Unhide</button>`
             : m.favorite
-              ? `<button class="btn primary" id="m-fav">★ In library</button><button class="btn danger" id="m-remove-toggle">Remove…</button>`
-              : `<button class="btn primary" id="m-fav">☆ Add to library</button>`}
-          ${unreadIdx !== undefined && unreadIdx >= 0 ? `<button class="btn" id="m-resume">▶ ${anyRead ? "Resume" : "Start reading"}</button>` : ""}
-          <button class="btn" id="m-download-menu">⬇ Download ▾</button>
+              ? `<button class="btn primary" id="m-fav">${icon("star")} In library</button><button class="btn danger" id="m-remove-toggle">Remove…</button>`
+              : `<button class="btn primary" id="m-fav">${icon("star", { outline: true })} Add to library</button>`}
+          ${unreadIdx !== undefined && unreadIdx >= 0 ? `<button class="btn" id="m-resume">${icon("play")} ${anyRead ? "Resume" : "Start reading"}</button>` : ""}
+          <button class="btn" id="m-download-menu">${icon("download")} Download ${icon("arrowDropDown", { cls: "ic ic-sm" })}</button>
           <button class="btn" id="m-markall">${S.chapters.length && S.chapters.every((c) => c.read) ? "Mark all unread" : "Mark all read"}</button>
-          ${!m.hidden ? `<button class="btn" id="m-hide" ${S.hiddenHasPin ? "" : "disabled"} title="${S.hiddenHasPin ? "Hide in the locked Hidden section (downloads untouched)" : "Set a PIN in the Hidden tab first"}">🙈 Hide</button>` : ""}
+          ${!m.hidden ? `<button class="btn" id="m-hide" ${S.hiddenHasPin ? "" : "disabled"} title="${S.hiddenHasPin ? "Hide in the locked Hidden section (downloads untouched)" : "Set a PIN in the Hidden tab first"}">${icon("visibilityOff", { outline: true })} Hide</button>` : ""}
         </div>
         <div id="m-remove-box"></div>
       </div>
@@ -1071,7 +1198,7 @@ function renderManga() {
         </div>
     <div class="section-title">${S.chapters.length} chapters
       <div class="search-box" style="margin-left:auto"><input type="search" id="m-ch-q" placeholder="Search chapters by number or name…" value="${esc(S.chapterQuery || "")}" style="width:260px"></div>
-      <label class="chk" style="font-weight:500"><input type="checkbox" id="m-bm-only" ${S.bookmarkedOnly ? "checked" : ""}> 🔖 Bookmarked only (${bookmarkedCount})</label>
+      <label class="chk" style="font-weight:500"><input type="checkbox" id="m-bm-only" ${S.bookmarkedOnly ? "checked" : ""}> ${icon("bookmark", { outline: !S.bookmarkedOnly })} Bookmarked only (${bookmarkedCount})</label>
     </div>
     <div id="m-chapters"></div>`;
   renderChapterList();
@@ -1134,12 +1261,12 @@ function bindMangaActions(unreadIdx) {
     $("#m-resume", root).onclick = () => openReader(unreadIdx);
   $("#m-download-menu", root).onclick = (e) => {
     openMenu(e.currentTarget, [
-      { label: "Next unread chapter", icon: "⬇", onClick: () => bulkDl("next1") },
-      { label: "Next 5 unread", icon: "⬇", onClick: () => bulkDl("next5") },
-      { label: "Next 10 unread", icon: "⬇", onClick: () => bulkDl("next10") },
-      { label: "All unread", icon: "⬇", onClick: () => bulkDl("unread") },
+      { label: "Next unread chapter", icon: "download", onClick: () => bulkDl("next1") },
+      { label: "Next 5 unread", icon: "download", onClick: () => bulkDl("next5") },
+      { label: "Next 10 unread", icon: "download", onClick: () => bulkDl("next10") },
+      { label: "All unread", icon: "download", onClick: () => bulkDl("unread") },
       { sep: true },
-      { label: "All chapters", icon: "⬇", onClick: () => bulkDl("all") },
+      { label: "All chapters", icon: "download", onClick: () => bulkDl("all") },
     ]);
     async function bulkDl(mode) {
       try { const n = await invoke("bulk_download", { mangaId: m.id, mode }); if (n > 0) toast(`Queued ${n} chapter(s)`); }
@@ -1203,19 +1330,19 @@ function renderChapterList() {
     const msg = q
       ? `No chapters match “${esc(q)}”${S.bookmarkedOnly ? " among bookmarked chapters" : ""}.`
       : S.bookmarkedOnly
-        ? "No bookmarked chapters yet — click 🔖 next to one."
+        ? "No bookmarked chapters yet — click the bookmark icon next to one."
         : S.chapters.length ? "No chapters match." : "No chapters.";
     host.innerHTML = `<p class="faint" style="padding:12px">${msg}</p>`;
     return;
   }
   host.innerHTML = `<div class="list">${shown.map(([i, c]) => `
     <div class="row chapter-row ${c.read ? "read" : ""}" data-idx="${i}">
-      <button class="icon-btn ${c.bookmark ? "on" : ""}" data-bm="${c.id}" title="${c.bookmark ? "Bookmarked — click to remove" : "Bookmark this chapter"}">${c.bookmark ? "🔖" : "🏷"}</button>
+      <button class="icon-btn ${c.bookmark ? "on" : ""}" data-bm="${c.id}" title="${c.bookmark ? "Bookmarked — click to remove" : "Bookmark this chapter"}">${icon("bookmark", { outline: !c.bookmark })}</button>
       <div class="row-main">
         <span class="row-title" data-read="${i}">${esc(c.name)}</span>
         ${c.scanlator ? `<span class="faint"> · ${esc(c.scanlator)}</span>` : ""}
         ${c.lastPage > 0 && !c.read ? `<span class="faint"> · page ${c.lastPage + 1}</span>` : ""}
-        ${c.bookmark ? `<span style="color:var(--warn)"> 🔖</span>` : ""}
+        ${c.bookmark ? `<span class="bm-mark" title="Bookmarked">${icon("bookmark")}</span>` : ""}
       </div>
       ${c.downloaded
         ? `<span class="tag ok">Downloaded</span>`
@@ -1225,9 +1352,9 @@ function renderChapterList() {
             ? `<span class="tag" style="color:var(--bad);border:1px solid var(--bad)">Failed</span>`
             : c.queued
               ? `<span class="faint small">Queued</span>`
-              : `<button class="btn small" data-dl="${c.id}">⬇</button>`}
+              : `<button class="btn small" data-dl="${c.id}" aria-label="Download">${icon("download")}</button>`}
       <span class="faint small">${fmtDate(c.date)}</span>
-      <button class="icon-btn" data-more="${i}" title="More">⋯</button>
+      <button class="icon-btn" data-more="${i}" title="More">${icon("moreHoriz")}</button>
     </div>`).join("")}</div>`;
   host.querySelectorAll("[data-read]").forEach((el) => el.addEventListener("click", () => openReader(+el.dataset.read)));
   host.querySelectorAll("[data-bm]").forEach((b) => b.addEventListener("click", async () => {
@@ -1244,14 +1371,14 @@ function renderChapterList() {
   host.querySelectorAll("[data-more]").forEach((b) => b.addEventListener("click", (e) => {
     const i = +b.dataset.more; const c = S.chapters[i];
     const items = [
-      { label: c.read ? "Mark as unread" : "Mark as read", icon: c.read ? "○" : "✓", onClick: async () => { await invoke("mark_chapter_read", { chapterId: c.id, read: !c.read }); refreshChapters(true); } },
-      { label: c.bookmark ? "Remove bookmark" : "Bookmark", icon: "🔖", onClick: async () => { await invoke("set_chapter_bookmark", { chapterId: c.id, bookmark: !c.bookmark }); refreshChapters(true); } },
-      { label: "Mark previous as read", icon: "✓", onClick: () => markPrevious(i, true) },
-      { label: "Mark previous as unread", icon: "○", onClick: () => markPrevious(i, false) },
+      { label: c.read ? "Mark as unread" : "Mark as read", icon: "checkCircle", outline: c.read, onClick: async () => { await invoke("mark_chapter_read", { chapterId: c.id, read: !c.read }); refreshChapters(true); } },
+      { label: c.bookmark ? "Remove bookmark" : "Bookmark", icon: "bookmark", outline: !c.bookmark, onClick: async () => { await invoke("set_chapter_bookmark", { chapterId: c.id, bookmark: !c.bookmark }); refreshChapters(true); } },
+      { label: "Mark previous as read", icon: "checkCircle", onClick: () => markPrevious(i, true) },
+      { label: "Mark previous as unread", icon: "radioUnchecked", onClick: () => markPrevious(i, false) },
     ];
     if (c.downloaded) {
       items.push({ sep: true });
-      items.push({ label: "Delete download", icon: "🗑", danger: true, onClick: async () => { await invoke("delete_chapter_download", { mangaId: S.manga.id, chapterId: c.id }); toast("Download deleted"); refreshChapters(); } });
+      items.push({ label: "Delete download", icon: "delete", danger: true, onClick: async () => { await invoke("delete_chapter_download", { mangaId: S.manga.id, chapterId: c.id }); toast("Download deleted"); refreshChapters(); } });
     }
     openMenu(b, items);
     async function markPrevious(idx, read) {
@@ -1378,9 +1505,9 @@ function renderReader() {
   const canNext = rd.idx > 0;
   root.innerHTML = `
     <div class="reader-bar">
-      <button class="btn small" id="rd-back">← Back</button>
-      <button class="btn small" id="rd-prevch" ${canPrev ? "" : "disabled"} title="Previous chapter (older)">⏮</button>
-      <button class="btn small" id="rd-nextch" ${canNext ? "" : "disabled"} title="Next chapter (newer)">⏭</button>
+      <button class="btn small" id="rd-back">${icon("arrowBack")} Back</button>
+      <button class="btn small" id="rd-prevch" ${canPrev ? "" : "disabled"} title="Previous chapter (older)">${icon("skipPrevious")}</button>
+      <button class="btn small" id="rd-nextch" ${canNext ? "" : "disabled"} title="Next chapter (newer)">${icon("skipNext")}</button>
       <span class="reader-title">${esc(m.title || "")} — ${esc(ch.name || "")}</span>
       <span class="reader-page-ind">${shown}</span>
       <div style="flex:1"></div>
@@ -1392,17 +1519,17 @@ function renderReader() {
         <label class="chk" style="color:#c6cdde"><input type="checkbox" id="rd-rtl" ${rd.rtl ? "checked" : ""}> Right-to-left</label>
         <label class="chk" style="color:#c6cdde"><input type="checkbox" id="rd-dual" ${rd.dual ? "checked" : ""}> Two pages</label>` : ""}
       ${rd.custom ? `<button class="btn small ghost" id="rd-reset" title="Back to defaults for this series">Reset</button>` : ""}
-      <button class="btn small ${ch.bookmark ? "on" : ""}" id="rd-bookmark" title="Bookmark this chapter (B)">${ch.bookmark ? "🔖 Bookmarked" : "🏷 Bookmark"}</button>
+      <button class="btn small ${ch.bookmark ? "on" : ""}" id="rd-bookmark" title="Bookmark this chapter (B)">${icon("bookmark", { outline: !ch.bookmark })} ${ch.bookmark ? "Bookmarked" : "Bookmark"}</button>
     </div>
     <div class="reader-progressbar"><div style="width:${pct}%"></div></div>
     <div class="reader-stage ${rd.mode === "webtoon" ? "webtoon" : ""}" id="rd-stage">
       ${rd.loading && !rd.pages.length
         ? `<div class="reader-loading"><span class="spinner"></span><span>Loading chapter…</span></div>`
         : rd.error
-          ? `<div class="reader-error"><div style="font-size:34px">⚠</div><span>${esc(rd.error)}</span><button class="btn" id="rd-retry">Retry</button></div>`
+          ? `<div class="reader-error"><div class="reader-error-ic">${icon("errorOutline", { outline: true, cls: "ic ic-hero" })}</div><span>${esc(rd.error)}</span><button class="btn" id="rd-retry">${icon("refresh")} Retry</button></div>`
           : rd.mode === "webtoon"
             ? `<div class="webtoon-col" id="rd-webtoon">${rd.pages.map((p, i) => `<img loading="lazy" data-idx="${i}" src="${esc(imgUrl(p))}" alt="page ${i + 1}">`).join("")}
-               <div style="margin-top:24px"><button class="btn" id="rd-next-btn" ${canNext ? "" : "disabled"}>Next chapter ▶</button></div></div>`
+               <div style="margin-top:24px"><button class="btn" id="rd-next-btn" ${canNext ? "" : "disabled"}>Next chapter ${icon("play")}</button></div></div>`
             : `<div class="paged-wrap" id="rd-paged">
                  ${second
                    ? (rd.rtl
@@ -1539,7 +1666,7 @@ async function toggleReaderBookmark() {
   ch.bookmark = now;
   const mine = S.chapters.find((c) => c.id === ch.id);
   if (mine) mine.bookmark = now;
-  toast(now ? "Chapter bookmarked 🔖" : "Bookmark removed");
+  toast(now ? "Chapter bookmarked" : "Bookmark removed");
   renderReader();
 }
 
@@ -1558,7 +1685,7 @@ async function loadTrackerStatus(mangaId) {
     const link = links[svc];
     const has = !!(tokens[svc] && String(tokens[svc]).trim());
     const tip = link ? `${label}: ${link.title} (#${link.id})` : has ? `${label}: token set, not linked` : `${label}: no token (Settings → Trackers)`;
-    return `<span class="tag ${link ? "ok" : "lang"}" title="${esc(tip)}">${esc(label)}: ${link ? "✓" : "—"}</span>`;
+    return `<span class="tag ${link ? "ok" : "lang"}" title="${esc(tip)}">${esc(label)}: ${link ? icon("checkCircle", { cls: "ic ic-xs" }) : "—"}</span>`;
   }).join(" ");
   host.innerHTML = html;
 }
@@ -1572,8 +1699,8 @@ function openTrackerModal() {
         <div class="row" data-svc="${svc}">
           <strong style="min-width:110px">${esc(label)}</strong>
           <span class="row-main faint" data-tr-state="${svc}">not linked</span>
-          ${tokens[svc] ? `<button class="btn small" data-tr-search="${svc}">Search</button>` : `<span class="faint small">add a token in Settings → Trackers</span>`}
-          <button class="btn small danger" data-tr-unlink="${svc}" style="display:none">Unlink</button>
+          ${tokens[svc] ? `<button class="btn small" data-tr-search="${svc}">${icon("search")} Search</button>` : `<span class="faint small">add a token in Settings → Trackers</span>`}
+          <button class="btn small danger" data-tr-unlink="${svc}" style="display:none">${icon("link")} Unlink</button>
         </div>`).join("")}
     </div>
     <div class="field" style="margin-top:14px"><label style="min-width:auto">Query</label>
@@ -1613,7 +1740,7 @@ async function refreshTrackerLinks(back, mangaId) {
     const st = back.querySelector(`[data-tr-state="${svc}"]`);
     const un = back.querySelector(`[data-tr-unlink="${svc}"]`);
     const link = links[svc];
-    if (st) st.textContent = link ? `→ ${link.title} (#${link.id})` : "not linked";
+    if (st) st.innerHTML = link ? `${icon("checkCircle", { cls: "ic ic-xs" })} ${esc(link.title)} (#${esc(link.id)})` : "not linked";
     if (un) un.style.display = link ? "" : "none";
   }
 }
@@ -1630,10 +1757,10 @@ async function runTrackerSearch(back, svc) {
     if (!hits.length) { hitsHost.innerHTML = `<p class="faint" style="padding:10px">No hits.</p>`; return; }
     hitsHost.innerHTML = `<div class="list">${hits.map((h) => `
       <div class="row">
-        ${h.cover ? `<img class="thumb" loading="lazy" src="${esc(imgUrl(h.cover))}" alt="">` : `<div class="thumb" style="display:flex;align-items:center;justify-content:center">📖</div>`}
+        ${h.cover ? `<img class="thumb" loading="lazy" src="${esc(imgUrl(h.cover))}" alt="">` : thumbFallbackHtml()}
         <div class="row-main"><strong>${esc(h.title)}</strong>
           <div class="row-sub">${h.chapters ? h.chapters + " ch · " : ""}#${esc(h.id)}</div></div>
-        <button class="btn small primary" data-tr-link="${esc(svc)}|${esc(h.id)}|${esc(h.title)}">Link</button>
+        <button class="btn small primary" data-tr-link="${esc(svc)}|${esc(h.id)}|${esc(h.title)}">${icon("link")} Link</button>
       </div>`).join("")}</div>`;
   } catch (e) {
     spin.innerHTML = "";
@@ -1651,7 +1778,7 @@ function openMigrateModal() {
       <select id="mg-src" style="flex:1;max-width:320px">${S.sources.map((s) => `<option value="${esc(s.id)}" ${s.id === "mangadex" ? "selected" : ""}>${esc(s.name)} (${esc(s.lang.toUpperCase())})</option>`).join("")}</select></div>
     <div class="field"><label style="min-width:auto">Query</label>
       <input type="text" id="mg-q" placeholder="${esc(m.title)}" style="flex:1">
-      <button class="btn small primary" id="mg-go">Search</button>
+      <button class="btn small primary" id="mg-go">${icon("search")} Search</button>
       <span id="mg-spin"></span></div>
     <div id="mg-hits"></div>`);
   $("#mg-go", back).onclick = async () => {
@@ -1664,7 +1791,7 @@ function openMigrateModal() {
       $("#mg-hits", back).innerHTML = hits.length
         ? `<div class="list">${hits.map((h) => `
           <div class="row">
-            ${h.cover ? `<img class="thumb" loading="lazy" src="${esc(imgUrl(h.cover))}" alt="">` : `<div class="thumb" style="display:flex;align-items:center;justify-content:center">📖</div>`}
+            ${h.cover ? `<img class="thumb" loading="lazy" src="${esc(imgUrl(h.cover))}" alt="">` : thumbFallbackHtml()}
             <div class="row-main"><strong>${esc(h.title)}</strong><div class="row-sub">${esc(h.status)} ${esc((h.genres || []).join(", "))}</div></div>
             <button class="btn small primary" data-mg-go="${esc(h.key)}">Migrate here</button>
           </div>`).join("")}</div>`
@@ -1690,9 +1817,9 @@ function openMetaSearch(term, sourceId) {
   const back = openModal("Search", `
     <p>Search for “<strong style="color:var(--text)">${esc(term)}</strong>”</p>
     <div style="display:flex;flex-direction:column;gap:8px;margin-top:14px">
-      <button class="btn" id="ms-lib">🔍 Search in library</button>
-      <button class="btn" id="ms-src">🌐 Search on this source (${esc(sourceId === "mangadex" ? "MangaDex" : sourceId)})</button>
-      <button class="btn" id="ms-global">🌐 Global search (all sources)</button>
+      <button class="btn" id="ms-lib">${icon("search")} Search in library</button>
+      <button class="btn" id="ms-src">${icon("public")} Search on this source (${esc(sourceId === "mangadex" ? "MangaDex" : sourceId)})</button>
+      <button class="btn" id="ms-global">${icon("public")} Global search (all sources)</button>
     </div>`);
   $("#ms-lib", back).onclick = () => {
     closeModal();
@@ -1724,7 +1851,7 @@ async function renderHidden() {
   if (!S.hiddenHasPin) {
     root.innerHTML = `
       <div class="view-head"><h1>Hidden</h1></div>
-      <div class="banner"><div style="font-size:26px">🙈</div><div class="grow">
+      <div class="banner"><div class="banner-ic">${icon("visibilityOff")}</div><div class="grow">
         <strong>Hidden series live here, locked.</strong>
         <div class="subtitle">Hidden series disappear from Library, History and Browse — nothing on disk changes. Set a PIN to lock this section; you'll enter it every time you open Hidden, and closing the app locks it again. There is no PIN recovery.</div>
       </div></div>
@@ -1750,7 +1877,7 @@ async function renderHidden() {
   if (!S.hiddenUnlocked) {
     root.innerHTML = `
       <div class="empty">
-        <div class="lock-icon">🔒</div>
+        <div class="lock-icon">${navIcon("hidden", false, "ic ic-hero")}</div>
         <h3>Hidden is locked</h3>
         <p>Enter your PIN to view hidden series.</p>
         <div style="display:flex;gap:8px;justify-content:center;margin-top:18px">
@@ -1774,9 +1901,9 @@ async function renderHidden() {
   S.hiddenItems = (await invoke("get_hidden").catch(() => [])) || [];
   root.innerHTML = `
     <div class="view-head"><h1>Hidden</h1><span class="subtitle">${S.hiddenItems.length} hidden series</span>
-      <div class="spacer"></div><button class="btn" id="hd-lock">🔒 Lock</button></div>
+      <div class="spacer"></div><button class="btn" id="hd-lock">${icon("lock", { outline: true })} Lock</button></div>
     ${S.hiddenItems.length === 0
-      ? `<div class="empty"><div class="big">🙈</div><h3>Nothing hidden yet</h3><p>Open a series and press 🙈 Hide to put it here.</p></div>`
+      ? `<div class="empty"><div class="big">${icon("visibilityOff", { outline: true, cls: "ic ic-hero" })}</div><h3>Nothing hidden yet</h3><p>Open a series and press Hide to put it here.</p></div>`
       : `<div class="grid">${S.hiddenItems.map((m) => cardHtml(m)).join("")}</div>`}`;
   $("#hd-lock", root).onclick = async () => {
     await invoke("lock_hidden").catch(() => {});
@@ -1800,9 +1927,9 @@ async function renderSettings() {
     const t = TABS[key]; if (!t) return "";
     const hideable = key !== "settings" && key !== "hidden";
     return `<div class="nav-row" data-navrow="${key}">
-      <button class="icon-btn" data-navmove="-1" ${i === 0 ? "disabled" : ""} title="Move up">↑</button>
-      <button class="icon-btn" data-navmove="1" ${i === S.navOrder.length - 1 ? "disabled" : ""} title="Move down">↓</button>
-      <div class="grow"><span>${t.icon}</span><span>${esc(t.label)}</span></div>
+      <button class="icon-btn" data-navmove="-1" ${i === 0 ? "disabled" : ""} title="Move up">${icon("arrowUp")}</button>
+      <button class="icon-btn" data-navmove="1" ${i === S.navOrder.length - 1 ? "disabled" : ""} title="Move down">${icon("arrowDown")}</button>
+      <div class="grow"><span class="nav-icon">${navIcon(key, S.tab === key)}</span><span>${esc(t.label)}</span></div>
       ${hideable
         ? `<label class="chk"><input type="checkbox" data-navshow="${key}" ${S.navHidden.has(key) ? "" : "checked"}> Show</label>`
         : `<span class="faint small" title="${key === "settings" ? "Settings cannot be hidden" : "Hidden can never be sidebar-hidden"}">always shown</span>`}
@@ -1811,14 +1938,14 @@ async function renderSettings() {
   const srv = S.server || {};
   root.innerHTML = `
     <div class="view-head"><h1>Settings</h1></div>
-    <div class="set-section"><h2>🧭 Sidebar</h2>
+    <div class="set-section"><h2>${icon("browse", { cls: "ic" })} Sidebar</h2>
       <p class="hint">Choose which entries the sidebar shows and in which order. Settings always stays (so this page can always be reached again).</p>
       <div id="nav-rows">${navRows}</div>
       <button class="btn small ghost" id="nav-reset">Reset sidebar</button>
       <div class="field" style="margin-top:10px"><label>Collapsed by default</label>
         <label class="chk"><input type="checkbox" id="set-collapsed" ${S.collapsed ? "checked" : ""}> Start with the icon rail</label></div>
     </div>
-    <div class="set-section"><h2>🧩 Extension server</h2>
+    <div class="set-section"><h2>${icon("extension")} Extension server</h2>
       <p class="hint">Tachiyomi extensions are Android apps. This app runs them through Suwayomi-Server, which it can download and run for you in the background (hidden, reachable only from this computer).</p>
       <div class="field"><label>Mode</label>
         <div class="seg" id="set-manage">
@@ -1838,11 +1965,11 @@ async function renderSettings() {
 
 function settingsTailHtml(s) {
   return `
-    <div class="set-section"><h2>🙈 Hidden section</h2>
-      <p class="hint">Series hidden with 🙈 Hide move to the locked Hidden tab and vanish from Library, History and Browse — nothing on disk changes. It locks again whenever the app closes.</p>
+    <div class="set-section"><h2>${icon("visibilityOff", { outline: true })} Hidden section</h2>
+      <p class="hint">Series hidden with Hide move to the locked Hidden tab and vanish from Library, History and Browse — nothing on disk changes. It locks again whenever the app closes.</p>
       <div id="set-hidden-pin">${hiddenPinSettingsHtml(s)}</div>
     </div>
-    <div class="set-section"><h2>🎨 Appearance & updates</h2>
+    <div class="set-section"><h2>${icon("palette")} Appearance & updates</h2>
       <div class="field"><label>Theme</label>
         <div class="seg" id="set-theme">
           ${["system", "dark", "light"].map((t) => `<button class="${(s.theme || "system") === t ? "active" : ""}" data-theme="${t}">${t[0].toUpperCase() + t.slice(1)}</button>`).join("")}
@@ -1854,7 +1981,7 @@ function settingsTailHtml(s) {
       <p class="hint">Runs “Update library” automatically while the app is open. The first run is one interval after enabling.</p>
       <div class="field"><label class="chk"><input type="checkbox" id="set-check-updates" ${s.checkUpdatesOnStart ? "checked" : ""}> Check for app updates on startup (daily, GitHub)</label></div>
     </div>
-    <div class="set-section"><h2>📖 Reader defaults</h2>
+    <div class="set-section"><h2>${icon("menuBook")} Reader defaults</h2>
       <p class="hint">Changing the reader inside a series is remembered for that series only.</p>
       <div class="field"><label>Default mode</label>
         <div class="seg" id="set-rmode">
@@ -1866,12 +1993,12 @@ function settingsTailHtml(s) {
         <label class="chk"><input type="checkbox" id="set-dual" ${s.dual ? "checked" : ""}> Two pages at a time (paged)</label>
       </div>
     </div>
-    <div class="set-section"><h2>🗂 Cover cache</h2>
+    <div class="set-section"><h2>${icon("photoLibrary")} Cover cache</h2>
       <p class="hint">Covers are saved locally so they show offline. Size: ${((s.coversSize || 0) / 1048576).toFixed(1)} MB</p>
       <button class="btn" id="set-clear-covers">Clear cover cache</button>
       <span class="code" style="margin-left:10px">${esc(s.coversDir || "")}</span>
     </div>
-    <div class="set-section"><h2>ℹ About</h2>
+    <div class="set-section"><h2>${icon("info")} About</h2>
       <div class="field"><label>TachiPi</label><span>${esc(S.meta?.version || "")}</span>
         <button class="btn small" id="set-about-check">Check for updates</button>
         <button class="btn small ghost" id="set-about-releases">Releases page</button></div>
@@ -2101,7 +2228,7 @@ function bindSettingsTail(root, set) {
     try {
       const rel = await invoke("check_for_updates");
       if (rel) {
-        host.innerHTML = `<div class="banner" style="margin-top:12px"><div style="font-size:22px">🎉</div>
+        host.innerHTML = `<div class="banner" style="margin-top:12px"><div class="banner-ic">${icon("celebration")}</div>
           <div class="grow"><strong style="color:var(--good)">TachiPi ${esc(rel.version)} is available!</strong>
           <div class="subtitle">Released ${esc((rel.publishedAt || "").slice(0, 10))}</div>
           ${rel.body ? `<div class="desc" style="max-height:120px">${esc(rel.body)}</div>` : ""}</div>
@@ -2162,9 +2289,9 @@ async function boot() {
   $("#win-min")?.addEventListener("click", () => win()?.minimize());
   $("#win-max")?.addEventListener("click", async () => {
     const w = win(); if (!w) return;
-    // The window opens fullscreen (tauri.conf.json); this button toggles
-    // fullscreen off/on. Exiting is temporary — the next launch is fullscreen again.
-    if (await w.isFullscreen()) w.setFullscreen(false); else w.setFullscreen(true);
+    // The window opens maximized (windowed-full, taskbar stays visible);
+    // this button toggles maximize/restore for the current session.
+    if (await w.isMaximized()) w.unmaximize(); else w.maximize();
   });
   $("#win-close")?.addEventListener("click", () => win()?.close());
   document.addEventListener("keydown", (e) => {
@@ -2256,7 +2383,7 @@ document.addEventListener("error", (e) => {
     if (wrap && !wrap.querySelector(".cover-fallback")) {
       const fb = document.createElement("div");
       fb.className = "cover-fallback";
-      fb.textContent = "📖";
+      fb.innerHTML = bookPlaceholder("ic ic-faint");
       wrap.appendChild(fb);
     }
   }
@@ -2266,7 +2393,7 @@ document.addEventListener("DOMContentLoaded", () => {
   boot().catch((e) => {
     console.error(e);
     const host = $("#view-library");
-    if (host) host.innerHTML = `<div class="empty"><div class="big">⚠</div><h3>Startup error</h3><p>${esc(e)}</p></div>`;
+    if (host) host.innerHTML = `<div class="empty"><div class="big">${icon("errorOutline", { outline: true, cls: "ic ic-hero" })}</div><h3>Startup error</h3><p>${esc(e)}</p></div>`;
     const pill = $("#server-pill");
     if (pill) pill.innerHTML = `<span class="server-dot failed"></span><span class="side-foot-text">Startup error</span>`;
     showView("library");
