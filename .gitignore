@@ -31,6 +31,6 @@ desktop.ini
 *.tmp
 *.part
 
-# Local tasks (never upload)
-/todo.md
-/Todo.md
+# Local tasks (never upload — Todo.md is tracked on purpose, see below)
+!/Todo.md
+!/todo.md

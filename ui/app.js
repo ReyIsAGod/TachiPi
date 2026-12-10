@@ -2597,10 +2597,15 @@ async function boot() {
     if (rd.mode !== "paged") return;
     const fwd = rd.rtl ? "ArrowLeft" : "ArrowRight";
     const back = rd.rtl ? "ArrowRight" : "ArrowLeft";
+    // RTL: Left arrow goes forward, Right arrow goes back. Click the zone
+    // whose handler steps in that direction (left zone = forward in RTL,
+    // right zone = forward in LTR) — not simply the same-side zone.
+    const fwdZone = rd.rtl ? "#rd-zone-l" : "#rd-zone-r";
+    const backZone = rd.rtl ? "#rd-zone-r" : "#rd-zone-l";
     if (e.key === fwd || e.key === " " || e.key === "PageDown" || e.key === "ArrowDown") {
-      e.preventDefault(); $("#rd-zone-r")?.click();
+      e.preventDefault(); $(fwdZone)?.click();
     } else if (e.key === back || e.key === "PageUp" || e.key === "ArrowUp") {
-      e.preventDefault(); $("#rd-zone-l")?.click();
+      e.preventDefault(); $(backZone)?.click();
     }
   });
   await listen("server-changed", (v) => {
