@@ -2162,7 +2162,9 @@ async function boot() {
   $("#win-min")?.addEventListener("click", () => win()?.minimize());
   $("#win-max")?.addEventListener("click", async () => {
     const w = win(); if (!w) return;
-    if (await w.isMaximized()) w.unmaximize(); else w.maximize();
+    // The window opens fullscreen (tauri.conf.json); this button toggles
+    // fullscreen off/on. Exiting is temporary — the next launch is fullscreen again.
+    if (await w.isFullscreen()) w.setFullscreen(false); else w.setFullscreen(true);
   });
   $("#win-close")?.addEventListener("click", () => win()?.close());
   document.addEventListener("keydown", (e) => {
