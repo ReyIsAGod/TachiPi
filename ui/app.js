@@ -75,6 +75,7 @@ const S = {
   exts: [],
   extsLoading: false,
   extFilter: "",
+  extCollapsed: new Set(),
   extBusy: new Set(),
   stores: [],
   server: null,
@@ -179,9 +180,8 @@ const ICON_PATHS = {
   dragVertical: '<path d="M7 15.5c0 .28.22.5.5.5s.5-.22.5-.5-.22-.5-.5-.5-.5.22-.5.5zm0-9C7 6.78 7.22 7 7.5 7S8 6.78 8 6.5 7.78 6 7.5 6 7 6.22 7 6.5zm0 4.5c0 .28.22.5.5.5s.5-.22.5-.5S7.78 10 7.5 10 7 10.22 7 10.5zM7 19c-.28 0-.5.22-.5.5s.22.5.5.5.5-.22.5-.5S7.78 19 7.5 19zm9-12.5c0-.28-.22-.5-.5-.5s-.5.22-.5.5.22.5.5.5.5-.22.5-.5zm0 4.5c0-.28-.22-.5-.5-.5s-.5.22-.5.5.22.5.5.5.5-.22.5-.5zm0 4.5c0-.28-.22-.5-.5-.5s-.5.22-.5.5.22.5.5.5.5-.22.5-.5zm0 4.5c0-.28-.22-.5-.5-.5s-.5.22-.5.5.22.5.5.5.5-.22.5-.5z"/>',
   // ≡ two horizontal lines: the universal "drag me" handle hint.
   dragHandle: '<path d="M3 8h18v2H3V8zm0 6h18v2H3v-2z"/>',
-  // Push-pin glyph; filled = pinned, outline twin below = unpinned. The
-  // distortion came from the square pin button flex-stretching the svg —
-  // fixed via .pin-btn (fixed square box) + preserveAspectRatio="meet".
+  // Material "push_pin" (Apache-2.0): symmetric thumbtack, spans the full
+  // 24x24 viewBox so it cannot render squashed. Filled = pinned.
   pin: '<path d="M16 9V4h1c.55 0 1-.45 1-1V2c0-.55-.45-1-1-1H7c-.55 0-1 .45-1 1v1c0 .55.45 1 1 1h1v5c0 1.66-1.34 3-3 3H4c-.55 0-1 .45-1 1v1c0 .55.45 1 1 1h7v5c0 .55.45 1 1 1h2c.55 0 1-.45 1-1v-5h7c.55 0 1-.45 1-1v-1c0-.55-.45-1-1-1h-1c-1.66 0-3-1.34-3-3z"/>',
   play: '<path d="M8 5v14l11-7z"/>',
   radioButtonChecked: '<path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8zm0-13c-2.76 0-5 2.24-5 5s2.24 5 5 5 5-2.24 5-5-2.24-5-5-5z"/>',
@@ -192,7 +192,8 @@ const ICON_PATHS = {
   downloadDone: '<path d="M20.13 5.41 18.72 4l-9.19 9.19-4.25-4.24-1.41 1.41 5.66 5.66zM5 18h14v2H5z"/>',
 };
 const ICON_OUTLINES = {
-  pin: '<path d="M16 9V4h1c.55 0 1-.45 1-1V2c0-.55-.45-1-1-1H7c-.55 0-1 .45-1 1v1c0 .55.45 1 1 1h1v5c0 1.66-1.34 3-3 3H4c-.55 0-1 .45-1 1v1c0 .55.45 1 1 1h7v5c0 .55.45 1 1 1h2c.55 0 1-.45 1-1v-5h7c.55 0 1-.45 1-1v-1c0-.55-.45-1-1-1h-1c-1.66 0-3-1.34-3-3z"/>',
+  // Outlined push_pin: same silhouette, knocked-out centre → reads as "not pinned".
+  pin: '<path d="M16 9V4h1c.55 0 1-.45 1-1V2c0-.55-.45-1-1-1H7c-.55 0-1 .45-1 1v1c0 .55.45 1 1 1h1v5c0 1.66-1.34 3-3 3H4c-.55 0-1 .45-1 1v1c0 .55.45 1 1 1h7v5c0 .55.45 1 1 1h2c.55 0 1-.45 1-1v-5h7c.55 0 1-.45 1-1v-1c0-.55-.45-1-1-1h-1c-1.66 0-3-1.34-3-3zM12 5.5c-1.93 0-3.5 1.57-3.5 3.5S10.07 12.5 12 12.5s3.5-1.57 3.5-3.5S13.93 5.5 12 5.5z"/>',
   bookmark: '<path d="M17 3H7c-1.1 0-2 .9-2 2v16l7-3 7 3V5c0-1.1-.9-2-2-2z"/>',
   star: '<path d="m22 9.24-7.19-.62L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21 12 17.27 18.18 21l-1.63-7.03L22 9.24zM12 15.4l-3.76 2.27 1-4.28-3.32-2.88 4.38-.38L12 6.1l1.71 4.04 4.38.38-3.32 2.88 1 4.28L12 15.4z"/>',
   visibility: '<path d="M12 6a9.77 9.77 0 0 1 8.82 5.5C19.17 14.87 15.79 17 12 17s-7.17-2.13-8.82-5.5A9.77 9.77 0 0 1 12 6m0-2C7 4 2.73 7.11 1 11.5 2.73 15.89 7 19 12 19s9.27-3.11 11-7.5C21.27 7.11 17 4 12 4zm0 5a2.5 2.5 0 0 1 0 5 2.5 2.5 0 0 1 0-5m0-2c-2.48 0-4.5 2.02-4.5 4.5S9.52 16 12 16s4.5-2.02 4.5-4.5S14.48 7 12 7z"/>',
@@ -887,13 +888,18 @@ async function renderBrowse() {
   $("#browse-reload", root).onclick = async () => { await loadSources(true); if (S.browseTab === "extensions") await loadExts(); renderBrowse(); };
   const gq = $("#browse-global-q", root);
   if (gq) {
-    gq.oninput = debounce((e) => { S.browseSearchQuery = e.target.value; }, 180);
+    // No clear button: typing a term + Enter/Search shows results, and
+    // fully clearing the box returns straight to the source list.
+    gq.oninput = debounce((e) => {
+      S.browseSearchQuery = e.target.value;
+      if (!e.target.value.trim() && S.browseSearchHits) {
+        S.browseSearchHits = null;
+        renderBrowse();
+      }
+    }, 180);
     gq.addEventListener("keydown", (e) => { if (e.key === "Enter") runBrowseGlobalSearch(); });
   }
   $("#browse-global-go", root)?.addEventListener("click", () => runBrowseGlobalSearch());
-  $("#browse-search-clear", root)?.addEventListener("click", () => {
-    S.browseSearchHits = null; S.browseSearchQuery = ""; renderBrowse();
-  });
   root.querySelectorAll("[data-ghit-open]").forEach((b) => b.addEventListener("click", async () => {
     const h = S.browseSearchHits[+b.dataset.ghitOpen];
     if (!h) return;
@@ -916,14 +922,14 @@ async function renderBrowse() {
   else bindExtensions(root);
 }
 function browseSearchHtml() {
+  // No clear/back button any more: emptying the search box is what takes
+  // the user back to the source list (see renderBrowse's input handler).
   const hits = S.browseSearchHits || [];
   if (!hits.length) {
-    return `<div class="empty"><div class="big">${icon("search", { cls: "ic ic-hero" })}</div><h3>No results</h3><p>${S.onlyPinnedSearch ? "No pinned source matched — pin more sources or turn off “only pinned” in Settings." : "Try a different term."}</p>
-    <button class="btn" id="browse-search-clear">${icon("arrowBack")} Back to sources</button></div>`;
+    return `<div class="empty"><div class="big">${icon("search", { cls: "ic ic-hero" })}</div><h3>No results</h3><p>${S.onlyPinnedSearch ? "No pinned source matched — pin more sources or turn off “only pinned” in Settings." : "Try a different term."} Clear the search box above to go back to sources.</p></div>`;
   }
   let last = "";
-  return `<div class="toolbar"><button class="btn small" id="browse-search-clear">${icon("arrowBack")} Clear search &amp; back to sources</button>
-    <span class="subtitle">${hits.length} result(s)${S.onlyPinnedSearch ? " · pinned sources only" : ""}</span></div>
+  return `<div class="toolbar"><span class="subtitle">${hits.length} result(s)${S.onlyPinnedSearch ? " · pinned sources only" : ""} — clear the search box to go back to sources</span></div>
   <div class="list">${hits.map((h, i) => `
     ${h.sourceName !== last ? ((last = h.sourceName), `<div class="section-title" style="margin-top:14px">${esc(h.sourceName)}</div>`) : ""}
     <div class="row">
@@ -1117,9 +1123,15 @@ function extensionsHtml() {
   const groups = [...byLang.entries()]
     .sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b))
     .map(([k, items]) => ({ lang: k, items: [...items].sort((a, b) => a.name.localeCompare(b.name)) }));
-  const groupsHtml = groups.map((g) => `
-    <div class="section-title" style="margin-top:18px">${g.lang === "en" ? "English" : g.lang === "all" ? "All languages" : esc(g.lang.toUpperCase())} <span class="faint small">(${g.items.length})</span></div>
-    <div class="list">${g.items.map(extensionRowHtml).join("")}</div>`).join("");
+  const groupsHtml = groups.map((g) => {
+    const collapsed = S.extCollapsed.has(g.lang);
+    const label = g.lang === "en" ? "English" : g.lang === "all" ? "All languages" : esc(g.lang.toUpperCase());
+    return `<div class="ext-group" data-ext-group="${esc(g.lang)}">
+    <button class="ext-group-head section-title ${collapsed ? "collapsed" : ""}" data-ext-toggle="${esc(g.lang)}" aria-expanded="${collapsed ? "false" : "true"}" style="margin-top:18px;width:100%">
+      <span class="chev">${icon("arrowDropDown")}</span><span>${label}</span> <span class="faint small">(${g.items.length})</span>
+    </button>
+    ${collapsed ? "" : `<div class="list">${g.items.map(extensionRowHtml).join("")}</div>`}</div>`;
+  }).join("");
   return `<div class="toolbar">
       <input type="search" id="ext-filter" placeholder="Filter extensions (name or language)…" value="${esc(S.extFilter)}" style="width:320px">
       ${S.extsLoading ? `<span class="spinner"></span>` : ""}
@@ -1144,6 +1156,13 @@ function bindExtensions(root) {
   $("#ext-filter", root).oninput = debounce((e) => { S.extFilter = e.target.value; renderBrowse(); }, 180);
   $("#ext-refresh", root)?.addEventListener("click", async () => { await loadExts(); await loadStores(); renderBrowse(); });
   root.addEventListener("click", async (e) => {
+    const tog = e.target.closest("[data-ext-toggle]");
+    if (tog) {
+      const lang = tog.dataset.extToggle;
+      if (S.extCollapsed.has(lang)) S.extCollapsed.delete(lang); else S.extCollapsed.add(lang);
+      renderBrowse();
+      return;
+    }
     const extBtn = e.target.closest("[data-ext]");
     if (extBtn) {
       const action = extBtn.dataset.ext, pkg = extBtn.dataset.pkg;

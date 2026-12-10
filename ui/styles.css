@@ -247,9 +247,17 @@ img.cover-broken { display: none !important; }
   width: 32px; height: 32px; display: inline-flex; align-items: center; justify-content: center; font-size: 15px; flex: 0 0 auto; }
 .icon-btn:hover { background: var(--panel-2); color: var(--text); }
 .icon-btn.on { color: var(--gold-text); }
-/* Pin button on source rows: fixed square box so the glyph never stretches. */
-.pin-btn { width: 34px; height: 34px; overflow: hidden; }
-.pin-btn .ic { width: 19px; height: 19px; flex: 0 0 auto; }
+/* Pin button on source rows: fixed square box so the glyph never stretches.
+   (.row is flex; without flex:0 0 auto the button could be squeezed.) */
+.pin-btn { width: 34px; height: 34px; flex: 0 0 34px; overflow: hidden; padding: 0; }
+.pin-btn .ic { width: 20px; height: 20px; flex: 0 0 auto; display: block; }
+/* Collapsible extension language groups. */
+.ext-group-head { display: flex; align-items: center; gap: 8px; width: 100%; background: none; border: none;
+  color: var(--text); font-size: 15px; font-weight: 700; text-align: left; padding: 6px 2px; cursor: pointer; }
+.ext-group-head:hover { color: var(--accent-2); }
+.ext-group-head .chev { display: inline-flex; color: var(--muted); transition: transform .15s; }
+.ext-group-head .chev .ic { width: 20px; height: 20px; }
+.ext-group-head.collapsed .chev { transform: rotate(-90deg); }
 /* Language dropdown next to the source filter: padded custom select with
    the chevron inset from the edge (native arrow sits too close to the text). */
 .select-wrap { position: relative; display: inline-flex; }
