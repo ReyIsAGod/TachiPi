@@ -79,7 +79,14 @@ impl From<&Manga> for MangaDto {
             key: m.key.clone(),
             title: m.title.clone(),
             cover: m.cover.clone().unwrap_or_default(),
-            description: m.description.clone(),
+            // The series page renders related titles as clickable links, so
+            // drop the raw "Related Series:" text section from the displayed
+            // description (the stored copy is untouched) to avoid showing it twice.
+            description: if m.related.trim().is_empty() {
+                m.description.clone()
+            } else {
+                crate::logic::description_without_related(&m.description)
+            },
             author: m.author.clone(),
             artist: m.artist.clone(),
             genres: crate::logic::genre_tags(&m.genres),

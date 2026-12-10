@@ -274,7 +274,11 @@ pub fn genre_tags(genres: &str) -> Vec<String> {
 /// sometimes with URLs or trailing author credits the parser must drop).
 /// Returns title-only entries, de-duplicated case-insensitively, capped.
 pub fn related_from_description(description: &str) -> Vec<String> {
-    const MARKERS: [&str; 6] = [
+    const MARKERS: [&str; 14] = [
+        // Plural "(s)" headings first, so the longest marker wins and the
+        // "(s)" never leaks into the first extracted title.
+        "related series(s):", "related series (s):", "related series(s)", "related series (s)",
+        "related manga(s):", "related manga (s):", "related manga(s)", "related manga (s)",
         "related series:",
         "related series",
         "related manga:",
@@ -302,10 +306,22 @@ pub fn related_from_description(description: &str) -> Vec<String> {
     }
     let Some(start) = content_start else { return vec![] };
     let rest = &description[start..];
+    // Belt and braces: a "(s)" glued to the marker without a colon before it.
+    let rest = match rest.strip_prefix("(s)").or_else(|| rest.strip_prefix("(S)")) {
+        Some(r) => r,
+        None => rest,
+    };
 
     let clean = |seg: &str| -> Option<String> {
         // Markdown link [Title](url) -> Title
         let mut s = seg.trim().to_string();
+        // A leftover "(s)"/"s):" plural marker glued to the first title must
+        // never become a (searchable) entry of its own.
+        if let Some(r) = s.strip_prefix("(s)").or_else(|| s.strip_prefix("(S)")) {
+            s = r.trim_start_matches(|c| matches!(c, ':' | ' ')).trim().to_string();
+        } else if let Some(r) = s.strip_prefix("s):") {
+            s = r.trim().to_string();
+        }
         if s.starts_with('[') {
             if let Some(close) = s.find("](") {
                 s = s[1..close].trim().to_string();
@@ -401,6 +417,94 @@ pub fn related_from_description(description: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// The description as shown on the series page: the "Related Series:" section
+/// is removed (when related titles exist), because the page renders those
+/// titles as the clickable Related line — showing the raw text section too
+/// would duplicate it. Text before the marker line, any prose before the
+/// marker on its own line, and everything from the next section heading
+/// onward is preserved. No marker -> the description is returned unchanged.
+pub fn description_without_related(description: &str) -> String {
+    const MARKERS: [&str; 14] = [
+        "related series(s):", "related series (s):", "related series(s)", "related series (s)",
+        "related manga(s):", "related manga (s):", "related manga(s)", "related manga (s)",
+        "related series:",
+        "related series",
+        "related manga:",
+        "related manga",
+        "related titles:",
+        "related titles",
+    ];
+    const STOP_HEADS: [&str; 8] = [
+        "author", "artist", "story", "art", "original", "source", "synopsis", "description",
+    ];
+    let lower = description.to_lowercase();
+    let mut found: Option<(usize, usize)> = None;
+    for m in MARKERS {
+        if let Some(pos) = lower.find(m) {
+            let mut end = pos + m.len();
+            while end < description.len() && !description.is_char_boundary(end) {
+                end += 1;
+            }
+            found = Some((pos, end));
+            break;
+        }
+    }
+    let Some((marker_pos, marker_end)) = found else { return description.to_string() };
+    let line_start = description[..marker_pos].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let same_line_before = &description[line_start..marker_pos];
+    let mut scan_start = marker_end;
+    if let Some(r) = description[scan_start..]
+        .strip_prefix("(s)")
+        .or_else(|| description[scan_start..].strip_prefix("(S)"))
+    {
+        scan_start = description.len() - r.len();
+    }
+    // Find the first line that ends the list (blank line, a credit/synopsis
+    // heading, or a short "Heading:" line); the section runs until there.
+    let mut list_end = description.len();
+    let mut offset = scan_start;
+    let mut saw_content = false;
+    let mut first_segment = true;
+    for seg in description[scan_start..].split_inclusive('\n') {
+        let line = seg.trim();
+        if line.is_empty() {
+            if saw_content || !first_segment {
+                // Stop at the *end* of this blank line: its newline(s) stay
+                // part of the kept text, so a paragraph break still renders
+                // as a paragraph break. (A single blank line is "\n".)
+                list_end = offset + seg.len();
+                break;
+            }
+        } else {
+            let low = line.to_lowercase();
+            let is_stop = STOP_HEADS.iter().any(|h| low.starts_with(h))
+                && (low.contains(':') || line.ends_with(':'));
+            let is_heading = !first_segment
+                && saw_content
+                && line.ends_with(':')
+                && line.split_whitespace().count() <= 4;
+            if is_stop || is_heading {
+                list_end = offset;
+                break;
+            }
+            saw_content = true;
+        }
+        first_segment = false;
+        offset += seg.len();
+    }
+    let mut out = String::with_capacity(description.len());
+    out.push_str(&description[..line_start]);
+    if !same_line_before.trim().is_empty() {
+        out.push_str(same_line_before);
+        let after = &description[list_end..];
+        if !after.is_empty() && !after.starts_with('\n') && !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out.push_str(&description[list_end..]);
+    out.trim().to_string()
 }
 
 /// People credited on a series page: author first, then artist when different.
@@ -504,6 +608,28 @@ mod tests {
         // No section at all -> nothing, and never the prose itself.
         assert!(related_from_description("A story about related matters of state.").is_empty());
         assert!(related_from_description("").is_empty());
+        // "(s)" plural headings: the "(s)" must never become a title.
+        assert_eq!(
+            related_from_description("Related Series(s): Foo, (s) Bar"),
+            vec!["Foo", "Bar"]
+        );
+        assert_eq!(
+            related_from_description("Related series (s):\nSolo Leveling"),
+            vec!["Solo Leveling"]
+        );
+    }
+
+    #[test]
+    fn description_related_section_can_be_removed() {
+        // Marker on its own line: everything before and from the next heading
+        // onward survives, the section in between is gone.
+        let d = "Intro prose.\nRelated Series(s): Foo, Bar\nAuthor: Someone";
+        assert_eq!(description_without_related(d), "Intro prose.\nAuthor: Someone");
+        // Marker mid-prose: prose before it and the rest of the paragraph stay.
+        let d2 = "A boy travels. Related series: Foo, Bar\n\nNext paragraph.";
+        assert_eq!(description_without_related(d2), "A boy travels. \nNext paragraph.");
+        // No section -> untouched.
+        assert_eq!(description_without_related("Just prose."), "Just prose.");
     }
 
     #[test]

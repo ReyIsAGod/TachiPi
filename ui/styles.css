@@ -174,11 +174,11 @@ img.cover-broken { display: none !important; }
 .icon-btn.on { color: var(--warn); }
 
 /* ---------- manga page ---------- */
-.manga-hero { display: flex; gap: 26px; margin-bottom: 22px; }
-.manga-cover { width: 140px; aspect-ratio: 2/3; border-radius: 16px; object-fit: cover; border: 1px solid var(--border);
+.manga-hero { display: flex; gap: 18px; margin-bottom: 16px; }
+.manga-cover { width: 104px; aspect-ratio: 2/3; border-radius: 12px; object-fit: cover; border: 1px solid var(--border);
   box-shadow: var(--shadow); flex: 0 0 auto; background: var(--panel-2); }
 .manga-info { flex: 1; min-width: 0; }
-.manga-info h1 { font-size: 27px; font-weight: 780; letter-spacing: -.4px; margin-bottom: 8px; }
+.manga-info h1 { font-size: 22px; font-weight: 780; letter-spacing: -.4px; margin-bottom: 6px; }
 .meta-line { color: var(--muted); font-size: 13.5px; margin-bottom: 5px; }
 .meta-line button.linkish { background: none; border: none; color: var(--text); font-weight: 600; font-size: 13.5px; padding: 0; }
 .meta-line button.linkish:hover { color: var(--accent-2); text-decoration: underline; }
@@ -187,10 +187,10 @@ img.cover-broken { display: none !important; }
 .genre-chips button { padding: 5px 11px; border-radius: 999px; border: 1px solid var(--border); background: var(--panel); color: var(--muted); font-size: 12px; font-weight: 600; }
 .genre-chips button:hover { color: var(--text); border-color: var(--accent); }
 .action-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 12px 0 6px; }
-.detail-grid { display: grid; grid-template-columns: repeat(auto-fill,minmax(240px,1fr)); gap: 10px; margin-top: 16px; }
-.detail-cell { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
-.detail-cell .k { font-size: 11px; text-transform: uppercase; letter-spacing: .8px; color: var(--faint); margin-bottom: 4px; }
-.detail-cell .v { font-size: 13.5px; font-weight: 600; }
+.detail-grid { display: grid; grid-template-columns: repeat(auto-fill,minmax(180px,1fr)); gap: 8px; margin-top: 12px; }
+.detail-cell { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; }
+.detail-cell .k { font-size: 10px; text-transform: uppercase; letter-spacing: .8px; color: var(--faint); margin-bottom: 2px; }
+.detail-cell .v { font-size: 12.5px; font-weight: 600; }
 .chapter-row.read .row-title { color: var(--faint); font-weight: 500; }
 .chapter-row .row-title { cursor: pointer; }
 .section-title { font-size: 16px; font-weight: 700; margin: 20px 0 10px; display: flex; align-items: center; gap: 10px; }
