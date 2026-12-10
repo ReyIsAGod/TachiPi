@@ -1428,7 +1428,7 @@ function renderManga() {
               ${S.categories.map((c) => `<option value="${c.id}" ${m.categoryId === c.id ? "selected" : ""}>${esc(c.name)}</option>`).join("")}
             </select> <button class="btn small ghost" id="m-cat-manage">Manage…</button></div>
           <div class="detail-cell"><span class="k">Auto-download</span>
-            <label class="chk"><input type="checkbox" id="m-autodl" ${m.autoDownload ? "checked" : ""}> New chapters</label></div>
+            <label class="chk"><input type="checkbox" id="m-autodl" ${m.autoDownload ? "checked" : ""}> New chapters (uncheck to exclude this series)</label></div>
           <div class="detail-cell"><span class="k">Migration</span>
             <button class="btn small" id="m-migrate">Migrate…</button></div>
         </div>
@@ -1566,7 +1566,7 @@ function bindMangaActions(unreadIdx) {
   $("#m-cat-manage", root).onclick = () => openCategoriesModal();
   $("#m-autodl", root).onchange = async (e) => {
     await invoke("set_manga_auto_download", { id: m.id, on: e.target.checked });
-    toast(e.target.checked ? "Auto-download on for this series" : "Auto-download off for this series");
+    toast(e.target.checked ? "Auto-download included for this series" : "Auto-download excluded for this series");
   };
   $("#m-migrate", root).onclick = () => openMigrateModal();
   $("#m-bm-only", root).onchange = (e) => { S.bookmarkedOnly = e.target.checked; renderChapterList(); };
@@ -2154,7 +2154,7 @@ function settingsTailHtml(s) {
         <input type="text" id="set-dldir" value="${esc(s.dlDir || "")}" style="flex:1;max-width:380px">
         <button class="btn small" id="set-dldir-choose">${icon("folderOpen")} Choose…</button></div>
       <div class="field"><label class="chk"><input type="checkbox" id="set-cbz" ${s.dlCbz ? "checked" : ""}> Save chapters as .cbz</label></div>
-      <div class="field"><label class="chk"><input type="checkbox" id="set-autodl" ${s.autoDownload ? "checked" : ""}> Auto-download new chapters (per-series opt-in also required)</label></div>
+      <div class="field"><label class="chk"><input type="checkbox" id="set-autodl" ${s.autoDownload ? "checked" : ""}> Auto-download new chapters (all library series, except any excluded on its series page)</label></div>
       <div class="field"><label class="chk"><input type="checkbox" id="set-autodl-unread" ${s.autoDlUnreadOnly ? "checked" : ""} ${s.autoDownload ? "" : "disabled"}> …unread chapters only</label></div>
       <div class="field"><label>Import</label>
         <button class="btn" id="set-import">${icon("download")} Import downloaded</button>
