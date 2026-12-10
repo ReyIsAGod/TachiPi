@@ -265,14 +265,16 @@ jobs:
           printf 'macos:%s:%s\n' "$version" "$(date +%s)" > "$suwayroot/setup-suwayomi.flag"
           chmod 0644 "$suwayroot/setup-suwayomi.flag"
           app_kb=$(du -sk "$pkgroot/Applications/TachiPi.app" | cut -f1)
-          # Component pkgs go next to the distribution file in dist/ and are
-          # found via --package-path dist. (With the pkgs at the repo root and
-          # --package-path ., productbuild silently omitted them: the shipped
-          # .pkg contained only the Distribution file, ~850 bytes.)
+          # Build the component packages next to the distribution file and run
+          # productbuild from that directory with a bare --package-path .
+          # (Splitting pkgs and distribution.xml across directories made
+          # productbuild silently omit them: the product contained only the
+          # Distribution file, ~850 bytes - seen in v0.4.3/v1.1.1/v1.1.2.)
+          # The tar check below fails the job if embedding ever breaks again.
           pkgbuild --root "$pkgroot" --identifier io.github.reyisagod.tachipi.app --version "$version" --install-location / dist/app.pkg
           pkgbuild --root "dist/suwayroot" --identifier io.github.reyisagod.tachipi.suwayomi --version "$version" --install-location / dist/suwayomi.pkg
           sed -e "s/__VERSION__/${version}/g" -e "s/__APP_KBYTES__/${app_kb}/g" packaging/macos/distribution.xml.tmpl > dist/distribution.xml
-          productbuild --distribution dist/distribution.xml --package-path dist "TachiPi-${version}-${archive_base}.pkg"
+          (cd dist && productbuild --distribution distribution.xml --package-path . "../TachiPi-${version}-${archive_base}.pkg")
           # Fail loudly if the component packages did not get embedded (the
           # product pkg is a xar/bsdtar archive: Distribution + *.pkg members).
           for member in Distribution app.pkg suwayomi.pkg; do
@@ -281,7 +283,6 @@ jobs:
               exit 1
             fi
           done
-          rm -f dist/app.pkg dist/suwayomi.pkg
           shasum -a 256 "TachiPi-${version}-${ARCHIVE_NAME}" "TachiPi-${version}-${archive_base}.pkg"
 
       - name: Upload platform archive
