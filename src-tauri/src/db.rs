@@ -341,10 +341,10 @@ impl Db {
     }
 
     // ---------- user-added extension repositories ----------
-    // TachiPi ships with no repository configured. Repositories the user adds
-    // by hand are remembered here so they persist across server restarts and
-    // server-data resets (and so a stock-seeded Keiyoushi store is never
-    // mistaken for one the user chose).
+    // TachiPi ships with the Keiyoushi repository as its default (ensured by
+    // the startup reconcile, not stored here). Repositories the user adds by
+    // hand are remembered here so they persist across server restarts and
+    // server-data resets.
 
     pub fn user_stores(&self) -> Vec<String> {
         let Ok(mut st) = self.0.prepare("SELECT url FROM user_stores ORDER BY added_at ASC, url ASC") else {

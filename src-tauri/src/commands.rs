@@ -1054,8 +1054,7 @@ pub async fn add_store(state: State<'_, Arc<S>>, url: String) -> CmdResult<()> {
             anyhow::bail!("extension server not running");
         }
         suwayomi::add_store(&st.base(), &url)?;
-        // Remember it as the user's own choice: it must persist (and a
-        // Keiyoushi added this way must never be stripped as "stock").
+        // Remember it as the user's own choice so it persists across restarts.
         st.db().add_user_store(&url);
         Ok(())
     })

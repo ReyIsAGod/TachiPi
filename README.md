@@ -98,9 +98,11 @@ This app mirrors Tachiyomi's `CatalogueSource` API as a Rust `Source` trait with
 
 **The app manages Suwayomi for you** (`src/server.rs`): Browse → "Download and set up extensions" downloads the
 pinned Suwayomi release (with its own Java runtime, ~330 MB, once), starts it hidden in the background bound to
-127.0.0.1, and stops it when you close the app. **No extension repository is configured by default** — add one
-yourself by its index URL under Browse → Extensions → Extension repositories (or Settings → Extension server);
-repositories you add are remembered and persist across restarts. Data lives in
+127.0.0.1, and stops it when you close the app. The **Keiyoushi** extension repository is configured by
+default (added automatically on first start; remove it under Browse → Extensions → Extension repositories if
+you don't want it — it returns on the next launch). Add more by index URL under Browse → Extensions →
+Extension repositories (or Settings → Extension server); repositories you add are remembered and persist
+across restarts. Data lives in
 `<app data>/TachiPi/suwayomi-data`, the log in `<app data>/TachiPi/suwayomi.log`.
 The installers can also opt you in up front ("Set up Suwayomi-Server on first launch"); TachiPi consumes
 that marker once at startup and runs the same download. Prefer your own server? Settings → Extension server → "My own Suwayomi server" and enter its URL.

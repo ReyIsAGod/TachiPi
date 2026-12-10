@@ -557,12 +557,13 @@ pub fn push_tracker_progress(state: &Arc<AppState>, manga_id: i64) {
     }
 }
 
-/// Reconciles the managed server's extension repositories with the user's own
-/// choices (`user_stores` table): removes a stock-seeded Keiyoushi store the
-/// user never added, and re-adds repositories the user installed by hand that
-/// are missing (server-data reset, fresh server install). Never suggests or
-/// auto-adds anything — Keiyoushi included — on its own initiative. Best
-/// effort: failures are logged by the caller via the next status poll.
+/// Reconciles the managed server's extension repositories on startup:
+/// re-adds repositories the user installed by hand that are missing
+/// (server-data reset, fresh server install), and ensures the default
+/// Keiyoushi repository is present. Best effort: failures surface via the
+/// next status poll. (Keiyoushi is never removed here — users who want it
+/// gone can remove it in Browse → Extensions; it returns next launch,
+/// which is what "default" means.)
 pub fn reconcile_user_stores(state: &AppState) {
     if !state.manage_server.load(AO::SeqCst) {
         return;
@@ -573,10 +574,7 @@ pub fn reconcile_user_stores(state: &AppState) {
         Ok(v) => v,
         Err(_) => return,
     };
-    for url in suwayomi::stores_to_remove(&present, &user_added) {
-        let _ = suwayomi::remove_store(&base, &url);
-    }
-    for url in suwayomi::stores_to_add(&user_added, &present) {
+    for url in suwayomi::default_stores_to_add(&user_added, &present) {
         let _ = suwayomi::add_store(&base, &url);
     }
 }
@@ -605,11 +603,9 @@ impl AppState {
                 // immediately on real state changes.
                 let state_changed = cur != last;
                 // On a fresh transition to Running, reconcile extension
-                // repositories: TachiPi ships with none configured, so a
-                // stock Keiyoushi store seeded by the server package is
-                // removed (unless the user added it by hand), and any
-                // user-added repository missing from the server is re-added
-                // so an installed repository persists across restarts/resets.
+                // repositories: ensure the default Keiyoushi store is present,
+                // and re-add any user-added repository missing from the server
+                // so installed repositories persist across restarts/resets.
                 if state_changed && cur == SrvStatus::Running {
                     reconcile_user_stores(&st);
                 }

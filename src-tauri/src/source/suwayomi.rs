@@ -148,25 +148,34 @@ pub fn canonical_store_url(url: &str) -> String {
     }
 }
 
+/// The Keiyoushi extension repository — TachiPi's default store (restored
+/// in 1.2.5+; it was briefly un-defaulted in 1.2.3). Canonical `repo.json`
+/// spelling; Suwayomi accepts the legacy `index.min.json` form too.
+pub const KEIYOUSHI_STORE_URL: &str = "https://raw.githubusercontent.com/keiyoushi/extensions-source/repo/repo.json";
+
 /// Is this store the Keiyoushi repository (in any of its published forms:
 /// raw.githubusercontent.com/keiyoushi/…, keiyoushi.github.io…, …/repo.json)?
-/// TachiPi ships with no repository configured, so a Keiyoushi store found on
-/// the managed server was seeded by something else and is removed again —
-/// unless the user added it themselves (tracked in the `user_stores` table).
 pub fn is_keiyoushi_store(url: &str) -> bool {
     let u = url.trim().to_lowercase();
     u.split('/').any(|seg| seg == "keiyoushi" || seg.starts_with("keiyoushi."))
 }
 
-/// Stores present on the server that should be removed: Keiyoushi stores the
-/// user did not add themselves through TachiPi.
-pub fn stores_to_remove(stores: &[StoreInfo], user_added: &[String]) -> Vec<String> {
-    stores
-        .iter()
-        .filter(|s| is_keiyoushi_store(&s.url))
-        .filter(|s| !user_added.iter().any(|u| canonical_store_url(u) == canonical_store_url(&s.url)))
-        .map(|s| s.url.clone())
-        .collect()
+/// Stores present on the server that should be removed. As of 1.2.5 the
+/// reconcile never removes anything: Keiyoushi is the default store and is
+/// kept in whatever spelling the server already has.
+pub fn stores_to_remove(_stores: &[StoreInfo], _user_added: &[String]) -> Vec<String> {
+    vec![]
+}
+
+/// Repositories that should be (re-)added to the server: the user's own
+/// missing stores, plus the default Keiyoushi store whenever it is absent
+/// (fresh install, server-data reset, or a spelling Suwayomi rewrote).
+pub fn default_stores_to_add(user_added: &[String], present: &[StoreInfo]) -> Vec<String> {
+    let mut out = stores_to_add(user_added, present);
+    if !present.iter().any(|s| is_keiyoushi_store(&s.url)) && !out.iter().any(|u| is_keiyoushi_store(u)) {
+        out.push(KEIYOUSHI_STORE_URL.to_string());
+    }
+    out
 }
 
 /// User-added repositories missing from the server (e.g. after a server-data
@@ -339,13 +348,17 @@ mod tests {
             StoreInfo { name: "Keiyoushi".into(), url: "https://raw.githubusercontent.com/keiyoushi/extensions-source/repo/repo.json".into() },
             StoreInfo { name: "Mine".into(), url: "https://example.com/mine/index.min.json".into() },
         ];
-        // Stock-seeded Keiyoushi (user never added it) → scheduled for removal.
-        assert_eq!(stores_to_remove(&present, &[]), vec![present[0].url.clone()]);
-        // User-added Keiyoushi (either spelling) → kept.
+        // Keiyoushi is the default again: never removed, whatever spelling.
+        assert!(stores_to_remove(&present, &[]).is_empty());
         assert!(stores_to_remove(&present, &["https://raw.githubusercontent.com/keiyoushi/extensions-source/repo/index.min.json".into()]).is_empty());
         // Missing user repositories are scheduled to be re-added; present ones are not.
         assert_eq!(stores_to_add(&["https://example.com/mine/index.min.json".into(), "https://example.com/gone/index.min.json".into()], &present), vec!["https://example.com/gone/index.min.json".to_string()]);
         assert!(stores_to_add(&["https://raw.githubusercontent.com/keiyoushi/extensions-source/repo/index.min.json".into()], &present).is_empty());
+        // Default-store reconcile: Keiyoushi present (any spelling) → no add;
+        // absent → the canonical default URL is scheduled, after user stores.
+        assert!(default_stores_to_add(&[], &present).is_empty());
+        let no_keiyoushi = vec![present[1].clone()];
+        assert_eq!(default_stores_to_add(&["https://example.com/gone/index.min.json".into()], &no_keiyoushi), vec!["https://example.com/gone/index.min.json".to_string(), KEIYOUSHI_STORE_URL.to_string()]);
     }
 
     /// Needs a real Suwayomi-Server on 127.0.0.1:4567 with a series in its "Local source".
