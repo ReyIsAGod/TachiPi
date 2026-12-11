@@ -1,0 +1,242 @@
+/* Headless smoke test for the TachiPi UI (preview mode, file://).
+   Uses system Edge via CDP - no puppeteer/playwright needed.
+   Run: node tools/smoke-ui.cjs [edgeExe]   Exits non-zero on failure. */
+if (typeof WebSocket === "undefined") { try { global.WebSocket = require("ws"); } catch {} }
+const { spawn } = require("child_process");
+const fs = require("fs");
+const path = require("path");
+const http = require("http");
+const EDGE = process.argv[2] || "C:\\Program Files (x86)\\Microsoft\\EdgeCore\\159.0.4402.55\\msedge.exe";
+const PORT = 9337;
+const ROOT = path.resolve(__dirname, "..", "ui");
+const URL = "file:///" + ROOT.split(path.sep).join("/") + "/index.html";
+let failures = 0;
+const check = (name, ok, extra) => {
+  console.log(`${ok ? "PASS" : "FAIL"}  ${name}${extra ? " - " + extra : ""}`);
+  if (!ok) failures++;
+};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function getJson(p) {
+  return new Promise((res, rej) => {
+    http.get(`http://127.0.0.1:${PORT}${p}`, (r) => {
+      let d = ""; r.on("data", (c) => (d += c)); r.on("end", () => res(JSON.parse(d)));
+    }).on("error", rej);
+  });
+}
+async function connect(wsUrl) {
+  const sock = new WebSocket(wsUrl);
+  await new Promise((res, rej) => { sock.onopen = res; sock.onerror = rej; });
+  let id = 0; const pending = new Map();
+  sock.onmessage = (e) => {
+    const m = JSON.parse(e.data);
+    if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); }
+  };
+  const send = (method, params = {}) => new Promise((res) => {
+    const mid = ++id; pending.set(mid, res);
+    sock.send(JSON.stringify({ id: mid, method, params }));
+  });
+  return { send, sock };
+}
+async function evaluate(cdp, expr) {
+  const r = await cdp.send("Runtime.evaluate", { expression: expr, returnByValue: true, awaitPromise: true });
+  if (r.result && r.result.exceptionDetails) throw new Error(JSON.stringify(r.result.exceptionDetails).slice(0, 500));
+  return r.result && r.result.result ? r.result.result.value : undefined;
+}
+let proc = null;
+(async () => {
+  proc = spawn(EDGE, [
+    "--headless=new", "--disable-gpu", "--no-sandbox", `--remote-debugging-port=${PORT}`,
+    "--user-data-dir=" + path.join(__dirname, ".edge-smoke-profile"), URL,
+  ], { stdio: "ignore" });
+  let targets = null;
+  for (let i = 0; i < 40; i++) {
+    try { targets = await getJson("/json/list"); if (targets && targets.length) break; } catch {}
+    await sleep(300);
+  }
+  if (!targets) throw new Error("devtools endpoint did not come up");
+  const page = targets.find((t) => t.type === "page") || targets[0];
+  const cdp = await connect(page.webSocketDebuggerUrl);
+  await cdp.send("Runtime.enable");
+  await sleep(2500);
+  const boot = await evaluate(cdp, `(() => ({
+    libActive: document.querySelector('#view-library.active') !== null,
+    navItems: document.querySelectorAll('#nav .nav-item').length,
+    hasTitlebar: !!document.querySelector('#titlebar'),
+  }))()`);
+  check("boot: library active + nav rendered", boot.libActive && boot.navItems >= 7 && boot.hasTitlebar, JSON.stringify(boot));
+  await evaluate(cdp, `document.querySelector('[data-tab="settings"]')?.click()`);
+  await sleep(1200);
+  const set1 = await evaluate(cdp, `(() => {
+    const nav = document.querySelector('#settings-nav');
+    const items = [...document.querySelectorAll('.settings-nav-item')].map(b => b.textContent.trim());
+    return {
+      settingsActive: document.querySelector('#view-settings.active') !== null,
+      navPresent: !!nav,
+      searchPresent: !!document.querySelector('#set-search'),
+      navCount: items.length,
+      layout: !!document.querySelector('.settings-layout'),
+      sections: document.querySelectorAll('.set-section[data-set-section]').length,
+    };
+  })()`);
+  check("settings: context menu + search + sections", set1.settingsActive && set1.navPresent && set1.searchPresent && set1.layout && set1.navCount >= 10 && set1.sections >= 10, JSON.stringify(set1));
+  const scrollRes = await evaluate(cdp, `(async () => {
+    const btn = document.querySelector('[data-set-nav="keybinds"]');
+    if (!btn) return { ok: false, why: 'no keybinds nav item' };
+    btn.click();
+    await new Promise(r => setTimeout(r, 900));
+    const el = document.querySelector('#set-sec-keybinds');
+    const view = document.querySelector('#view-settings');
+    const er = el.getBoundingClientRect(), vr = view.getBoundingClientRect();
+    return { ok: er.top >= vr.top - 60 && er.top < vr.bottom, top: Math.round(er.top - vr.top) };
+  })()`);
+  check("settings: nav click scrolls to section", scrollRes.ok === true, JSON.stringify(scrollRes));
+  const searchRes = await evaluate(cdp, `(async () => {
+    const inp = document.querySelector('#set-search');
+    inp.value = 'cover cache';
+    inp.dispatchEvent(new Event('input', { bubbles: true }));
+    await new Promise(r => setTimeout(r, 700));
+    const visible = [...document.querySelectorAll('.set-section[data-set-section]')]
+      .filter(el => !el.classList.contains('set-hidden')).map(el => el.dataset.setSection);
+    const navVisible = [...document.querySelectorAll('.settings-nav-item')]
+      .filter(b => b.style.display !== 'none').map(b => b.dataset.setNav);
+    return { visible, navVisible };
+  })()`);
+  check("settings: search filters to Cover cache", searchRes.visible.includes('covers') && !searchRes.visible.includes('keybinds') && searchRes.navVisible.includes('covers'), JSON.stringify(searchRes));
+  await evaluate(cdp, `(() => { const i = document.querySelector('#set-search'); if (i) { i.value=''; i.dispatchEvent(new Event('input',{bubbles:true})); } })()`);
+  await sleep(600);
+  const cleared = await evaluate(cdp, `document.querySelectorAll('.set-section.set-hidden').length`);
+  check("settings: clearing search restores all sections", cleared === 0, "hidden=" + cleared);
+  const custom1 = await evaluate(cdp, `(async () => {
+    document.querySelector('[data-set-nav="appearance"]')?.click();
+    await new Promise(r => setTimeout(r, 500));
+    const segBtns = [...document.querySelectorAll('#set-theme button')].map(b => b.textContent.trim());
+    document.querySelector('#set-theme button[data-theme="custom"]')?.click();
+    await new Promise(r => setTimeout(r, 700));
+    const panel = document.querySelector('#custom-scheme');
+    return {
+      segBtns,
+      panelVisible: !!panel && panel.style.display !== 'none',
+      wheels: document.querySelectorAll('.color-wheel').length,
+      hexes: document.querySelectorAll('.color-hex').length,
+      rgbInputs: document.querySelectorAll('.color-rgb input').length,
+      hslInputs: document.querySelectorAll('.color-hsl input').length,
+      iconToggle: !!document.querySelector('#set-icon-variant'),
+      theme: document.documentElement.dataset.theme,
+      goldFlat: getComputedStyle(document.documentElement).getPropertyValue('--gold').trim().startsWith('#'),
+      goodVar: getComputedStyle(document.documentElement).getPropertyValue('--good').trim(),
+    };
+  })()`);
+  check("custom scheme: New after defaults + pickers + icon toggle + flat gold", custom1.segBtns.join('|') === 'Default dark|Default light|System|New (custom)'
+    && custom1.panelVisible && custom1.wheels === 3 && custom1.hexes === 3 && custom1.rgbInputs === 9 && custom1.hslInputs === 9
+    && custom1.iconToggle && custom1.theme === 'dark' && custom1.goldFlat, JSON.stringify(custom1));
+  check("custom scheme: status colours unchanged", custom1.goodVar.trim() === '#4ade80', "good=" + custom1.goodVar);
+  const custom2 = await evaluate(cdp, `(async () => {
+    const hex = document.querySelector('[data-color-hex="tertiary"]');
+    hex.value = '#3366cc'; hex.dispatchEvent(new Event('change', { bubbles: true }));
+    await new Promise(r => setTimeout(r, 600));
+    const wheel = document.querySelector('[data-color-wheel="tertiary"]');
+    return { gold: document.documentElement.style.getPropertyValue('--gold'), wheelVal: wheel && wheel.value };
+  })()`);
+  check("custom scheme: tertiary hex change applies + syncs wheel", custom2.gold.toLowerCase() === '#3366cc' && custom2.wheelVal === '#3366cc', JSON.stringify(custom2));
+  const custom3 = await evaluate(cdp, `(async () => {
+    document.querySelector('#set-icon-variant button[data-icon-variant="dark"]')?.click();
+    await new Promise(r => setTimeout(r, 500));
+    return { variant: document.documentElement.dataset.iconVariant };
+  })()`);
+  check("custom scheme: dark icons toggle", custom3.variant === 'dark', JSON.stringify(custom3));
+  const back = await evaluate(cdp, `(async () => {
+    document.querySelector('#set-theme button[data-theme="dark"]')?.click();
+    await new Promise(r => setTimeout(r, 500));
+    return {
+      theme: document.documentElement.dataset.theme,
+      goldInline: document.documentElement.style.getPropertyValue('--gold'),
+      variant: document.documentElement.dataset.iconVariant,
+      goldComputed: getComputedStyle(document.documentElement).getPropertyValue('--gold').trim().slice(0, 30),
+    };
+  })()`);
+  check("default dark: custom tokens cleared, gradient restored", back.theme === 'dark' && back.goldInline === '' && back.goldComputed.includes('gradient'), JSON.stringify(back));
+
+  const rtl = await evaluate(cdp, `(async () => {
+    // Preview-mode stub: get_reader_pages returns undefined outside Tauri,
+    // so intercept invoke to feed the reader a few (broken) page URLs.
+    const origInvoke = invoke;
+    const patched = async (cmd, args) => {
+      if (cmd === "get_reader_pages") return ["p1.jpg", "p2.jpg", "p3.jpg"];
+      if (cmd === "get_library") return [
+        { id: 7, title: "Unread Series", unread: 3, categoryId: 0 },
+        { id: 8, title: "Finished Series", unread: 0, categoryId: 0 },
+      ];
+      if (cmd === "get_categories") return [];
+      return origInvoke(cmd, args);
+    };
+    if (typeof window.invoke === "undefined") { /* app.js declares invoke as a function in page scope */ }
+    // app.js functions call the page-global invoke binding; reassign via eval:
+    try { eval('invoke = patched'); } catch (e) { /* fall through */ }
+    S.manga = { id: 1, title: "Smoke" };
+    S.chapters = [42, 41, 40].map(id => ({ id, name: "Ch " + id, read: false, lastPage: 0 }));
+    S.defaults = { mode: "paged", rtl: true, dual: false };
+    S.reader = null;
+    openReader(0);
+    for (let w = 0; w < 30; w++) {
+      await new Promise(r => setTimeout(r, 200));
+      if (document.querySelector("#rd-zone-l") && document.querySelector("#rd-zone-r")) break;
+    }
+    const zL = document.querySelector("#rd-zone-l"), zR = document.querySelector("#rd-zone-r");
+    if (!zL || !zR) return { ok: false, why: "no paged zones", mode: S.reader && S.reader.mode, rtl: S.reader && S.reader.rtl, readerHtml: (document.querySelector("#view-reader")||{}).innerHTML ? document.querySelector("#view-reader").innerHTML.slice(0,200) : "" };
+    let lClicks = 0, rClicks = 0;
+    // Delegate on the reader root: stepping re-renders (replaces) the zone
+    // elements, so listeners on the zones themselves would be lost.
+    const rootEl = document.querySelector("#view-reader");
+    rootEl.addEventListener("click", (ev) => {
+      if (ev.target.id === "rd-zone-l") lClicks++;
+      if (ev.target.id === "rd-zone-r") rClicks++;
+    });
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    return { ok: true, rtl: S.reader.rtl, lClicks, rClicks };
+  })()`);
+  check("RTL: ArrowLeft = next page (left zone), ArrowRight = back", rtl.ok && rtl.rtl === true && rtl.lClicks === 1 && rtl.rClicks === 1, JSON.stringify(rtl));
+  const ltr = await evaluate(cdp, `(async () => {
+    if (!S.reader) return { ok: false, why: 'reader gone' };
+    S.reader.rtl = false;
+    const zL = document.querySelector('#rd-zone-l'), zR = document.querySelector('#rd-zone-r');
+    if (!zL || !zR) return { ok: false, why: 'zones missing after rtl toggle' };
+    let lClicks = 0, rClicks = 0;
+    const rootEl = document.querySelector('#view-reader');
+    rootEl.addEventListener('click', (ev) => {
+      if (ev.target.id === 'rd-zone-l') lClicks++;
+      if (ev.target.id === 'rd-zone-r') rClicks++;
+    });
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+    return { ok: true, lClicks, rClicks };
+  })()`);
+  check("LTR: ArrowRight = next (right zone), ArrowLeft = back", ltr.ok && ltr.rClicks === 1 && ltr.lClicks === 1, JSON.stringify(ltr));
+  const cont = await evaluate(cdp, `(async () => {
+    S.library = [
+      { id: 7, title: 'Unread Series', unread: 3, categoryId: 0 },
+      { id: 8, title: 'Finished Series', unread: 0, categoryId: 0 },
+    ];
+    S.categories = [];
+    S.libQuery = ''; S.libCat = -1; S.onlyUnread = false;
+    await renderLibrary();
+    const btns = document.querySelectorAll('.continue-btn');
+    const finished = document.querySelector('.card[data-id="8"] .continue-btn');
+    const btn = document.querySelector('.continue-btn[data-continue="7"]');
+    return {
+      count: btns.length,
+      finishedHasBtn: !!finished,
+      iconOk: btn ? !!btn.querySelector('svg') : false,
+      round: btn ? getComputedStyle(btn).borderRadius : '',
+    };
+  })()`);
+  check("library: open-book continue button only on unread covers", cont.count === 1 && !cont.finishedHasBtn && cont.iconOk, JSON.stringify(cont));
+  console.log(failures === 0 ? "\nSMOKE TEST ALL PASSED" : `\nSMOKE TEST ${failures} FAILURE(S)`);
+  process.exitCode = failures === 0 ? 0 : 1;
+})().catch((e) => {
+  console.error("SMOKE TEST ERROR:", e.message);
+  process.exitCode = 2;
+}).finally(() => {
+  try { if (proc) proc.kill(); } catch {}
+  try { fs.rmSync(path.join(__dirname, ".edge-smoke-profile"), { recursive: true, force: true }); } catch {}
+});

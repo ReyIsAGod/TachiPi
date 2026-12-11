@@ -34,3 +34,6 @@ desktop.ini
 # Local tasks (never upload)
 /todo.md
 /Todo.md
+
+# Local color-scheme reference (documentation only, not used by the app)
+/colors.md

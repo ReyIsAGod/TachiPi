@@ -132,7 +132,7 @@ function isTypingTarget(e) {
   return !!t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable);
 }
 function focusSearch() {
-  const fields = ["#lib-q", "#browse-global-q", "#src-filter", "#ext-filter", "#listing-q", "#m-ch-q", "#global-q"];
+  const fields = ["#lib-q", "#browse-global-q", "#src-filter", "#ext-filter", "#listing-q", "#m-ch-q", "#global-q", "#set-search"];
   const active = fields.map((sel) => $(sel)).find((el) => el && document.activeElement === el);
   if (active) {
     if (active.value) {
@@ -231,6 +231,10 @@ const S = {
   reader: null,
   undoRemove: null,
   filterOpen: false,
+  customColors: { primary: "#141414", secondary: "#a3a3a3", tertiary: "#d4af37", iconVariant: "light" },
+  settingsQuery: "",
+  settingsSection: "",
+  _settingsScrollBound: false,
 };
 
 /* Minimal monochrome nav icons (hand-drawn 24x24 SVGs, no icon library):
@@ -410,14 +414,263 @@ function toast(msg, opts = {}) {
 }
 
 /* ---- theme ---- */
+const DEFAULT_CUSTOM_COLORS = { primary: "#141414", secondary: "#a3a3a3", tertiary: "#d4af37", iconVariant: "light" };
+const CUSTOM_TOKEN_KEYS = ["--bg", "--bg-2", "--panel", "--panel-2", "--border", "--text", "--accent", "--muted", "--faint", "--accent-2", "--gold-1", "--gold-2", "--gold-3", "--gold-deep", "--gold", "--gold-text", "--gold-soft", "--gold-nav-border", "--gold-nav-bar", "--gold-border", "--on-tertiary"];
+const DEFAULT_GOLD_STOPS = ["#f9e79f", "#f1d27a", "#d4af37", "#b8860b", "#f3d67b"];
+function customColors() {
+  const c = S.customColors || {};
+  return {
+    primary: validHex(c.primary) || DEFAULT_CUSTOM_COLORS.primary,
+    secondary: validHex(c.secondary) || DEFAULT_CUSTOM_COLORS.secondary,
+    tertiary: validHex(c.tertiary) || DEFAULT_CUSTOM_COLORS.tertiary,
+    iconVariant: c.iconVariant === "dark" ? "dark" : "light",
+  };
+}
+function validHex(v) {
+  if (typeof v !== "string") return null;
+  const m = v.trim().match(/^#?([0-9a-f]{6}|[0-9a-f]{3})$/i);
+  if (!m) return null;
+  return rgbToHex(...hexToRgb(m[0].startsWith("#") ? m[0] : "#" + m[0]));
+}
+function hexToRgb(hex) {
+  let h = String(hex).replace(/^#/, "");
+  if (h.length === 3) h = h.split("").map((c) => c + c).join("");
+  const n = parseInt(h, 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+function rgbToHex(r, g, b) {
+  const p = (x) => Math.max(0, Math.min(255, Math.round(x))).toString(16).padStart(2, "0");
+  return `#${p(r)}${p(g)}${p(b)}`;
+}
+function rgbToHsl(r, g, b) {
+  r /= 255; g /= 255; b /= 255;
+  const max = Math.max(r, g, b), min = Math.min(r, g, b);
+  const l = (max + min) / 2;
+  if (max === min) return [0, 0, Math.round(l * 100)];
+  const d = max - min;
+  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+  let h;
+  if (max === r) h = (g - b) / d + (g < b ? 6 : 0);
+  else if (max === g) h = (b - r) / d + 2;
+  else h = (r - g) / d + 4;
+  return [Math.round(h * 60), Math.round(s * 100), Math.round(l * 100)];
+}
+function hslToRgb(h, s, l) {
+  h = ((h % 360) + 360) % 360; s /= 100; l /= 100;
+  const c = (1 - Math.abs(2 * l - 1)) * s, x = c * (1 - Math.abs((h / 60) % 2 - 1)), m = l - c / 2;
+  let rgb = [0, 0, 0];
+  if (h < 60) rgb = [c, x, 0]; else if (h < 120) rgb = [x, c, 0];
+  else if (h < 180) rgb = [0, c, x]; else if (h < 240) rgb = [0, x, c];
+  else if (h < 300) rgb = [x, 0, c]; else rgb = [c, 0, x];
+  return rgb.map((v) => Math.round((v + m) * 255));
+}
+const hslOf = (hex) => rgbToHsl(...hexToRgb(hex));
+const clampLent = (n) => Math.max(0, Math.min(100, Math.round(n)));
+function shiftColor(hex, { dl = 0, setL = null, setS = null, maxS = null } = {}) {
+  let [h, s, l] = hslOf(hex);
+  if (setS !== null) s = setS;
+  if (maxS !== null) s = Math.min(s, maxS);
+  l = setL !== null ? clampLent(setL) : clampLent(l + dl);
+  return rgbToHex(...hslToRgb(h, s, l));
+}
+function rgbaOf(hex, a) { const [r, g, b] = hexToRgb(hex); return `rgba(${r},${g},${b},${a})`; }
+function parseColorValue(str) {
+  if (!str || typeof str !== "string") return null;
+  const v = str.trim();
+  const hex = validHex(v);
+  if (hex) return hex;
+  let m = v.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i) || v.match(/^(\d+)\s*,\s*(\d+)\s*,\s*(\d+)$/);
+  if (m) return rgbToHex(+m[1], +m[2], +m[3]);
+  m = v.match(/hsla?\(\s*([\d.]+)\s*,?\s*([\d.]+)%\s*,?\s*([\d.]+)%/i) || v.match(/^([\d.]+)\s*,\s*([\d.]+)%?\s*,\s*([\d.]+)%?$/);
+  if (m) return rgbToHex(...hslToRgb(+m[1], +m[2], +m[3]));
+  return null;
+}
+function luminanceOf(hex) {
+  const [r, g, b] = hexToRgb(hex).map((x) => { x /= 255; return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4); });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+function bestTextOn(hex) {
+  const L = luminanceOf(hex);
+  const onLight = (L + 0.05) / 0.05, onDark = 1.05 / (L + 0.05);
+  return onLight >= onDark ? "#000000" : "#ffffff";
+}
+/* Derive the full semantic token set from the three custom colours, following
+   colors.md: Primary = monochrome base (bg/panel/border/text/accent),
+   Secondary = supporting neutrals (+ tertiary washes), Tertiary = highlight
+   family. Tokens are HSL-lightness steps of the picked colours (hue kept,
+   saturation capped so a loud pick stays a tinted neutral). Status colours
+   (--good/--warn/--bad) are NOT touched. No gradients: every token is a flat
+   colour — `--gold` and friends simply resolve to the tertiary flat colour.
+   Dark custom schemes step up from the primary; light ones step down. */
+function buildCustomTokens(c) {
+  const P = c.primary, S2 = c.secondary, T = c.tertiary;
+  const [, , pl] = hslOf(P);
+  const light = pl > 50;
+  const at = (base, l) => shiftColor(base, { setL: l, maxS: 45 });
+  const pri = (dl) => shiftColor(P, { dl, maxS: 45 });
+  const sec = (dl) => shiftColor(S2, { dl, maxS: 60 });
+  // Monochrome ramp mirroring the default dark scheme's lightness steps
+  // (0/4/8/12/15) — or the light scheme's (97/95/88/91/87) when the picked
+  // primary is itself light.
+  let ramp;
+  if (light) {
+    ramp = {
+      "--bg": at(P, 97), "--bg-2": at(P, 99), "--panel": at(P, 92),
+      "--panel-2": at(P, 87), "--border": at(P, 80),
+    };
+  } else {
+    ramp = {
+      "--bg": at(P, 0), "--bg-2": pri(4), "--panel": P,
+      "--panel-2": pri(10), "--border": pri(18),
+    };
+  }
+  const [, , tl] = hslOf(T);
+  const t1 = shiftColor(T, { dl: 22 }), t2 = shiftColor(T, { dl: 10 });
+  const t3 = shiftColor(T, { dl: -6 }), tDeep = shiftColor(T, { dl: -16 });
+  const lightT = tl > 60;
+  const textOnT = lightT ? "#1a1a1a" : bestTextOn(T);
+  return {
+    ...ramp,
+    "--text": light ? shiftColor(P, { setL: 12, maxS: 45 }) : shiftColor(P, { setL: 96, maxS: 45 }),
+    "--accent": light ? shiftColor(P, { setL: 18, maxS: 45 }) : shiftColor(P, { setL: 100, maxS: 45 }),
+    "--muted": sec(light ? -38 : 22),
+    "--faint": sec(light ? -55 : -6),
+    "--accent-2": sec(light ? -32 : 42),
+    "--gold-1": t1, "--gold-2": t2, "--gold-3": t3, "--gold-deep": tDeep,
+    "--gold": T,
+    "--gold-text": lightT ? shiftColor(T, { dl: -18 }) : shiftColor(T, { dl: 6 }),
+    "--gold-soft": rgbaOf(T, light ? 0.28 : 0.1),
+    "--gold-nav-border": rgbaOf(T, 0.35),
+    "--gold-nav-bar": rgbaOf(T, 0.55),
+    "--gold-border": t2,
+    "--on-tertiary": textOnT,
+  };
+}
+function clearCustomTokens() {
+  const st = document.documentElement.style;
+  for (const k of CUSTOM_TOKEN_KEYS) st.removeProperty(k);
+  document.documentElement.dataset.iconVariant = "";
+}
+function applyCustomScheme() {
+  const tokens = buildCustomTokens(customColors());
+  const st = document.documentElement.style;
+  for (const [k, v] of Object.entries(tokens)) st.setProperty(k, v);
+  document.documentElement.dataset.iconVariant = customColors().iconVariant;
+}
 function applyTheme(pref) {
+  const el = document.documentElement;
+  if (pref === "custom") {
+    // Custom scheme: keep the dark token base underneath the inline custom
+    // tokens (so the reader's hard-coded dark chrome still matches), and
+    // flag the icon variant for the CSS rules below.
+    el.dataset.theme = "dark";
+    applyCustomScheme();
+    return;
+  }
+  clearCustomTokens();
   const sys = window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
   const t = pref === "light" || pref === "dark" ? pref : sys;
-  document.documentElement.dataset.theme = t;
+  el.dataset.theme = t;
 }
 window.matchMedia("(prefers-color-scheme: light)").addEventListener?.("change", () => {
   if ((S.settings?.theme || "system") === "system") applyTheme("system");
 });
+async function persistCustomColors() {
+  const c = customColors();
+  S.customColors = c;
+  if (S.settings) S.settings.customColors = c;
+  await invoke("set_setting", { key: "custom_colors", value: JSON.stringify(c) }).catch(() => {});
+  if ((S.settings?.theme || "system") === "custom") applyCustomScheme();
+  if ((S.settings?.theme || "system") === "custom") updateCustomSchemePreview();
+}
+function parseCustomColorsSetting(raw) {
+  if (!raw) return { ...DEFAULT_CUSTOM_COLORS };
+  try {
+    const o = typeof raw === "string" ? JSON.parse(raw) : raw;
+    if (!o || typeof o !== "object") return { ...DEFAULT_CUSTOM_COLORS };
+    return {
+      primary: validHex(o.primary) || DEFAULT_CUSTOM_COLORS.primary,
+      secondary: validHex(o.secondary) || DEFAULT_CUSTOM_COLORS.secondary,
+      tertiary: validHex(o.tertiary) || DEFAULT_CUSTOM_COLORS.tertiary,
+      iconVariant: o.iconVariant === "dark" ? "dark" : "light",
+    };
+  } catch { return { ...DEFAULT_CUSTOM_COLORS }; }
+}
+/* One colour-picker row for the custom scheme: a native colour wheel
+   (input[type=color]) plus editable hex / RGB / HSL fields, all kept in
+   sync. Commits through `commit(role, hex)` — the appearance section. */
+function colorPickerHtml(role, label, hex) {
+  const [r, g, b] = hexToRgb(hex);
+  const [h, s, l] = hslOf(hex);
+  return `<div class="field color-field" data-color-role="${role}">
+    <label>${esc(label)}</label>
+    <input type="color" class="color-wheel" data-color-wheel="${role}" value="${hex}" aria-label="${esc(label)} colour wheel">
+    <input type="text" class="color-hex" data-color-hex="${role}" value="${hex}" spellcheck="false" aria-label="${esc(label)} hex">
+    <span class="color-rgb" title="RGB">
+      <input type="number" min="0" max="255" class="color-r" data-color-r="${role}" value="${r}" aria-label="${esc(label)} red">
+      <input type="number" min="0" max="255" class="color-g" data-color-g="${role}" value="${g}" aria-label="${esc(label)} green">
+      <input type="number" min="0" max="255" class="color-b" data-color-b="${role}" value="${b}" aria-label="${esc(label)} blue">
+    </span>
+    <span class="color-hsl" title="HSL">
+      <input type="number" min="0" max="360" class="color-h" data-color-h="${role}" value="${h}" aria-label="${esc(label)} hue">
+      <input type="number" min="0" max="100" class="color-s" data-color-s="${role}" value="${s}" aria-label="${esc(label)} saturation">
+      <input type="number" min="0" max="100" class="color-l" data-color-l="${role}" value="${l}" aria-label="${esc(label)} lightness">
+    </span>
+  </div>`;
+}
+function syncColorPicker(role, hex) {
+  const host = $(`[data-color-role="${role}"]`);
+  if (!host) return;
+  const wheel = host.querySelector("[data-color-wheel]"); if (wheel) wheel.value = hex;
+  const hx = host.querySelector("[data-color-hex]"); if (hx && document.activeElement !== hx) hx.value = hex;
+  const [r, g, b] = hexToRgb(hex), [h, s, l] = hslOf(hex);
+  const set = (sel, v) => { const el = host.querySelector(sel); if (el && document.activeElement !== el) el.value = v; };
+  set("[data-color-r]", r); set("[data-color-g]", g); set("[data-color-b]", b);
+  set("[data-color-h]", h); set("[data-color-s]", s); set("[data-color-l]", l);
+}
+function bindColorPickers(root, commit) {
+  root.querySelectorAll("[data-color-wheel]").forEach((wheel) => {
+    wheel.addEventListener("input", () => { const role = wheel.dataset.colorWheel; commit(role, wheel.value); syncColorPicker(role, wheel.value); });
+  });
+  root.querySelectorAll("[data-color-hex]").forEach((inp) => {
+    inp.addEventListener("change", () => {
+      const role = inp.dataset.colorHex;
+      const hex = parseColorValue(inp.value);
+      if (!hex) { inp.value = customColors()[role]; return; }
+      commit(role, hex); syncColorPicker(role, hex);
+    });
+  });
+  const group = (kind) => {
+    root.querySelectorAll(`[data-color-${kind}]`).forEach((el) => {
+      el.addEventListener("change", () => {
+        const role = el.dataset[`color${kind.toUpperCase()}`];
+        const host = el.closest(`[data-color-role="${role}"]`);
+        if (!host) return;
+        const get = (k) => parseInt(host.querySelector(`[data-color-${k}]`)?.value || "", 10);
+        let hex = null;
+        if (kind === "r" || kind === "g" || kind === "b") {
+          const [r, g, b] = [get("r"), get("g"), get("b")].map((v) => Number.isFinite(v) ? Math.max(0, Math.min(255, v)) : 0);
+          hex = rgbToHex(r, g, b);
+        } else {
+          const h = get("h"), s = get("s"), l = get("l");
+          if (![h, s, l].every(Number.isFinite)) { syncColorPicker(role, customColors()[role]); return; }
+          hex = rgbToHex(...hslToRgb(h, Math.max(0, Math.min(100, s)), Math.max(0, Math.min(100, l))));
+        }
+        commit(role, hex); syncColorPicker(role, hex);
+      });
+    });
+  };
+  group("r"); group("g"); group("b"); group("h"); group("s"); group("l");
+}
+function customSchemeSwatchesHtml(c) {
+  const t = buildCustomTokens(c);
+  const sw = (label, val) => `<span class="scheme-swatch" title="${esc(label)}: ${esc(val)}"><span class="scheme-swatch-chip" style="background:${esc(val)}"></span>${esc(label)}</span>`;
+  return `<div class="scheme-preview">${sw("Background", t["--bg"])}${sw("Panel", t["--panel"])}${sw("Border", t["--border"])}${sw("Text", t["--text"])}${sw("Primary action", t["--accent"])}${sw("Secondary text", t["--muted"])}${sw("Highlight", t["--gold"])}${sw("Highlight text", t["--gold-text"])}</div>`;
+}
+function updateCustomSchemePreview() {
+  const host = $("#custom-scheme-preview");
+  if (host) host.innerHTML = customSchemeSwatchesHtml(customColors());
+}
 
 /* ---- sidebar ---- */
 function setCollapsed(c, persist = true) {
@@ -564,6 +817,7 @@ function cardHtml(m, opts = {}) {
     <div class="cover-wrap">${coverImg(m.cover, m.title)}
       ${m.unread > 0 ? `<span class="badge">${m.unread}</span>` : ""}
       ${opts.inLibrary ? `<span class="badge lib">${icon("checkCircle")} In library</span>` : ""}
+      ${opts.continueReading && m.unread > 0 ? `<button class="continue-btn" type="button" data-continue="${id}" title="Continue reading — opens the oldest unread chapter" aria-label="Continue reading ${esc(m.title)}">${icon("menuBook")}</button>` : ""}
     </div>
     <div class="card-title">${esc(m.title)}</div>
     ${opts.sub ? `<div class="card-sub">${esc(opts.sub)}</div>` : ""}
@@ -573,15 +827,35 @@ function bindCards(root, items, onOpen, opts = {}) {
   root.querySelectorAll(".card").forEach((el) => {
     const id = +el.dataset.id;
     const item = items.find((x) => (x.id ?? x.mangaId) === id);
+    // Continue-reading button: its own action, never the card's. Stop the
+    // press from arming a card open/drag (mouse handlers below + HTML5 drag
+    // in manual-sort mode) and handle the click (incl. keyboard Enter) here.
+    const contBtn = el.querySelector("[data-continue]");
+    if (contBtn) {
+      contBtn.addEventListener("mousedown", (e) => { e.stopPropagation(); e.preventDefault(); });
+      contBtn.addEventListener("dragstart", (e) => { e.preventDefault(); e.stopPropagation(); });
+      contBtn.addEventListener("mouseup", (e) => { e.stopPropagation(); });
+      contBtn.addEventListener("click", (e) => {
+        e.stopPropagation(); e.preventDefault();
+        if (el.classList.contains("dragging") || !item) return;
+        const mid = item.id ?? item.mangaId;
+        if (opts.onContinue) opts.onContinue(item, el);
+        else continueReadingManga(mid);
+      });
+    }
     let downAt = null;
     el.addEventListener("mousedown", (e) => { downAt = { x: e.clientX, y: e.clientY }; });
     el.addEventListener("mouseup", (e) => {
+      if (e.target.closest?.("[data-continue]")) { downAt = null; return; }
       if (!downAt || el.classList.contains("dragging")) return;
       const moved = Math.hypot(e.clientX - downAt.x, e.clientY - downAt.y);
       downAt = null;
       if (moved < 8 && item) onOpen(item, el);
     });
-    el.addEventListener("click", () => { if (!el.classList.contains("dragging")) onOpen(item, el); });
+    el.addEventListener("click", (e) => {
+      if (e.target.closest?.("[data-continue]")) return;
+      if (!el.classList.contains("dragging")) onOpen(item, el);
+    });
     if (opts.draggable) {
       el.addEventListener("dragstart", (e) => {
         el.classList.add("dragging");
@@ -720,7 +994,7 @@ function libraryBodyHtml(items, manual, catLabel) {
     return `<div class="empty"><div class="big">${navIcon("library", false, "ic ic-hero")}</div><h3>Your library is empty</h3><p>Use Browse to find a series and add it.</p></div>`;
   if (items.length === 0)
     return `<div class="empty"><div class="big">${icon("search", { cls: "ic ic-hero" })}</div><h3>Nothing here</h3><p>No series on this shelf${S.libQuery ? ` matching “${esc(S.libQuery)}”` : ""} (yet).</p></div>`;
-  return `<div class="grid">${items.map((m) => cardHtml(m, { draggable: manual })).join("")}</div>`;
+  return `<div class="grid">${items.map((m) => cardHtml(m, { draggable: manual, continueReading: true })).join("")}</div>`;
 }
 function renderLibraryBodyOnly() {
   const host = $("#lib-body"); if (!host) return;
@@ -1479,11 +1753,14 @@ async function openManga(id) {
   S.mangaLoading = false;
   renderManga();
   // background refresh (details + chapters), like the egui app
+  // (background completion re-renders only the manga view, never the reader)
   Promise.allSettled([
     invoke("refresh_manga", { id, withCover: false }).catch(() => {}),
     invoke("fetch_chapters", { mangaId: id }).catch(() => []),
   ]).then(async ([det, chs]) => {
-    if (!S.manga || S.manga.id !== id) return;
+    // Never clobber state while the reader is open (e.g. jumped straight in
+    // from a Library cover's continue-reading button).
+    if (!S.manga || S.manga.id !== id || S.reader) return;
     try {
       const page = await invoke("get_manga", { id });
       S.manga = page.manga;
@@ -1492,6 +1769,44 @@ async function openManga(id) {
       renderManga();
     } catch {}
   });
+}
+/* Continue-reading from a Library cover: load the series, then open the
+   reader at the oldest unread chapter. Chapters are stored newest-first
+   (the reader's idx-1 = next/newer, and bulk "next unread" walks the list
+   reversed), so the oldest unread is the LAST unread entry — the same
+   index the series page's Resume button uses. When the series is already
+   loaded (S.manga/S.chapters), that cache is reused directly. */
+async function continueReadingManga(id) {
+  try {
+    let chapters = null;
+    let manga = null;
+    if (S.manga && S.manga.id === id && Array.isArray(S.chapters) && S.chapters.length) {
+      manga = S.manga;
+      chapters = S.chapters;
+    } else {
+      const page = await invoke("get_manga", { id });
+      if (!page || !page.manga) return;
+      manga = page.manga;
+      chapters = page.chapters || [];
+      S.manga = manga;
+      S.chapters = chapters;
+      S.defaults = page.defaults;
+      S.genresExpanded = false;
+      S.bookmarkedOnly = false;
+      S.chapterQuery = "";
+    }
+    const unreadIdx = chapters.map((c, i) => (!c.read ? i : -1)).filter((i) => i >= 0).pop();
+    if (unreadIdx === undefined || unreadIdx < 0) {
+      // Nothing unread any more (just finished elsewhere): fall back to the
+      // series page instead of opening the reader on a read chapter.
+      showView("manga");
+      renderManga();
+      return;
+    }
+    openReader(unreadIdx);
+  } catch (e) {
+    toast(String(e), { err: true });
+  }
 }
 function readerSummary(m, defaults) {
   if (m.reader) {
@@ -2242,6 +2557,116 @@ async function renderHidden() {
 
 
 /* ---- settings ---- */
+const SETTINGS_SECTIONS = [
+  { id: "sidebar", label: "Sidebar" },
+  { id: "server", label: "Extension server" },
+  { id: "browse", label: "Browse & search" },
+  { id: "sync", label: "Sync" },
+  { id: "downloads", label: "Downloads" },
+  { id: "hidden", label: "Hidden section" },
+  { id: "appearance", label: "Appearance & updates" },
+  { id: "reader", label: "Reader defaults" },
+  { id: "keybinds", label: "Keybinds" },
+  { id: "covers", label: "Cover cache" },
+  { id: "about", label: "About" },
+];
+function settingsSectionsInDom(root) {
+  return $$(".set-section[data-set-section]", root).map((el) => {
+    const def = SETTINGS_SECTIONS.find((x) => x.id === el.dataset.setSection);
+    const title = el.querySelector("h2")?.textContent.replace(/\s+/g, " ").trim() || def?.label || el.dataset.setSection;
+    return { id: el.dataset.setSection, label: title, el };
+  }).filter((x) => x.el);
+}
+function settingsSectionMatches(el, q) {
+  if (!q) return true;
+  const title = (el.querySelector("h2")?.textContent || "").toLowerCase();
+  if (title.includes(q)) return true;
+  // Whole-section text, including labels, hints and button captions.
+  const text = (el.textContent || "").replace(/\s+/g, " ").toLowerCase();
+  return text.split(q).length > 1 || text.includes(q);
+}
+function buildSettingsNav(root) {
+  const nav = $("#settings-nav", root);
+  if (!nav) return;
+  const q = (S.settingsQuery || "").trim().toLowerCase();
+  const sections = settingsSectionsInDom(root);
+  const items = sections.map((sec) => {
+    const match = settingsSectionMatches(sec.el, q);
+    const n = q && match ? sec.el.querySelectorAll(".field").length : 0;
+    return `<button class="settings-nav-item ${S.settingsSection === sec.id ? "active" : ""}" data-set-nav="${esc(sec.id)}" style="${match ? "" : "display:none"}">${iconForSection(sec.id) ? iconForSection(sec.id) : ""}${esc(sec.label)}${q && match ? `<span class="n">${n}</span>` : ""}</button>`;
+  }).join("");
+  const empty = q && !sections.some((sec) => settingsSectionMatches(sec.el, q))
+    ? `<div class="settings-nav-empty">No settings match “${esc(S.settingsQuery)}”.</div>` : "";
+  // Rebuilding the nav replaces the search input — preserve focus/caret so
+  // typing a multi-word query (debounced rebuilds) doesn't drop focus.
+  const prevSearch = $("#set-search", nav);
+  const hadFocus = !!prevSearch && document.activeElement === prevSearch;
+  const caret = hadFocus ? prevSearch.selectionStart : null;
+  nav.innerHTML = `<div class="settings-nav-search"><input type="search" id="set-search" placeholder="Search settings…" value="${esc(S.settingsQuery || "")}" aria-label="Search settings"></div>${items}${empty}`;
+  const search = $("#set-search", nav);
+  if (search && hadFocus) {
+    search.focus();
+    try { search.setSelectionRange(caret, caret); } catch {}
+  }
+  if (search) {
+    search.oninput = debounce(() => { S.settingsQuery = search.value; applySettingsQuery(root, false); }, 120);
+  }
+  nav.querySelectorAll("[data-set-nav]").forEach((b) => {
+    b.addEventListener("click", () => scrollToSettingsSection(root, b.dataset.setNav));
+  });
+  if (!S._settingsScrollBound) {
+    S._settingsScrollBound = true;
+    const view = $("#view-settings");
+    view.addEventListener("scroll", () => {
+      if (S.tab !== "settings" || S.manga || S.reader) return;
+      const sectionsNow = settingsSectionsInDom(document);
+      const top = view.getBoundingClientRect().top;
+      let current = "";
+      for (const sec of sectionsNow) {
+        if (sec.el.classList.contains("set-hidden")) continue;
+        if (sec.el.getBoundingClientRect().top <= top + 90) current = sec.id;
+      }
+      if (current && current !== S.settingsSection) {
+        S.settingsSection = current;
+        $$(".settings-nav-item", view).forEach((b) => b.classList.toggle("active", b.dataset.setNav === current));
+      }
+    }, { passive: true });
+  }
+}
+function iconForSection(id) {
+  const map = {
+    sidebar: "browse", server: "extension", browse: "public", sync: "sync",
+    downloads: "download", hidden: "visibilityOff", appearance: "palette",
+    reader: "menuBook", keybinds: "menuBook", covers: "photoLibrary", about: "info",
+  };
+  const name = map[id];
+  return name ? icon(name, id === "hidden" ? { outline: true } : {}) : "";
+}
+function applySettingsQuery(root, scrollFirst = true) {
+  const q = (S.settingsQuery || "").trim().toLowerCase();
+  const sections = settingsSectionsInDom(root);
+  let firstMatch = null;
+  for (const sec of sections) {
+    const match = settingsSectionMatches(sec.el, q);
+    sec.el.classList.toggle("set-hidden", !match);
+    if (match && !firstMatch) firstMatch = sec;
+  }
+  buildSettingsNav(root);
+  if (scrollFirst && firstMatch) scrollToSettingsSection(root, firstMatch.id);
+  else if (firstMatch && !S.settingsSection) {
+    S.settingsSection = firstMatch.id;
+    $$(".settings-nav-item", root).forEach((b) => b.classList.toggle("active", b.dataset.setNav === firstMatch.id));
+  }
+}
+function scrollToSettingsSection(root, id) {
+  const el = $(`#set-sec-${id}`, root) || $(`[data-set-section="${id}"]`, root);
+  if (!el) return;
+  S.settingsSection = id;
+  $$(".settings-nav-item", root).forEach((b) => b.classList.toggle("active", b.dataset.setNav === id));
+  el.scrollIntoView({ behavior: "smooth", block: "start" });
+  el.classList.add("set-flash");
+  setTimeout(() => el.classList.remove("set-flash"), 1200);
+}
 async function renderSettings() {
   const root = $("#view-settings");
   root.innerHTML = `<div class="view-head"><h1>Settings</h1><div class="spacer"></div><span class="spin-row"><span class="spinner"></span> Loading…</span></div>`;
@@ -2262,15 +2687,18 @@ async function renderSettings() {
   const srv = S.server || {};
   const syn = S.sync || {};
   root.innerHTML = `
-    <div class="view-head"><h1>Settings</h1></div>
-    <div class="set-section"><h2>${icon("browse", { cls: "ic" })} Sidebar</h2>
+    <div class="view-head"><h1>Settings</h1><span class="subtitle">pick a section on the left, or search</span></div>
+    <div class="settings-layout">
+      <nav class="settings-nav" id="settings-nav" aria-label="Settings sections"></nav>
+      <div class="settings-main" id="settings-main">
+    <div class="set-section" data-set-section="sidebar" id="set-sec-sidebar"><h2>${icon("browse", { cls: "ic" })} Sidebar</h2>
       <p class="hint">Choose which entries the sidebar shows and in which order. Settings always stays (so this page can always be reached again).</p>
       <div id="nav-rows">${navRows}</div>
       <button class="btn small ghost" id="nav-reset">Reset sidebar</button>
       <div class="field" style="margin-top:10px"><label>Collapsed by default</label>
         <label class="chk"><input type="checkbox" id="set-collapsed" ${S.collapsed ? "checked" : ""}> Start with the icon rail</label></div>
     </div>
-    <div class="set-section"><h2>${icon("extension")} Extension server</h2>
+    <div class="set-section" data-set-section="server" id="set-sec-server"><h2>${icon("extension")} Extension server</h2>
       <p class="hint">Tachiyomi extensions are Android apps. This app runs them through Suwayomi-Server, which it can download and run for you in the background (hidden, reachable only from this computer).</p>
       <div class="field"><label>Mode</label>
         <div class="seg" id="set-manage">
@@ -2281,18 +2709,22 @@ async function renderSettings() {
       <div class="field" style="margin-top:12px"><label>Extension repositories</label></div>
       <div id="set-repos">${reposHtml()}</div>
     </div>
-    <div class="set-section"><h2>${icon("public")} Browse & search</h2>
+    <div class="set-section" data-set-section="browse" id="set-sec-browse"><h2>${icon("public")} Browse & search</h2>
       <p class="hint">Pin sources on the Browse page (pin icon) to keep them at the top of the source list. Turn this on to only show global-search results from pinned sources.</p>
       <div class="field"><label class="chk"><input type="checkbox" id="set-only-pinned" ${S.onlyPinnedSearch ? "checked" : ""}> Only pinned sources in global search</label>
       <span class="faint small">${S.pinnedSources.size} pinned</span></div>
     </div>
-    <div class="set-section"><h2>${icon("sync")} Sync with other devices</h2>
+    <div class="set-section" data-set-section="sync" id="set-sec-sync"><h2>${icon("sync")} Sync with other devices</h2>
       <p class="hint">TachiPi can run a built-in Syncthing engine in the background (downloaded once, about 15&nbsp;MB) and keep your downloads folder in sync with Android or another computer — no separate sync tool to install. It runs only while TachiPi is open, on this computer only.</p>
       <div class="field"><label class="chk"><input type="checkbox" id="set-sync-enabled" ${s.syncEnabled ? "checked" : ""}> Run the built-in sync engine</label></div>
       <div id="set-sync-body">${syncSettingsHtml(syn, s)}</div>
     </div>
-    <div id="settings-tail"></div>`;
+    <div id="settings-tail"></div>
+      </div>
+    </div>`;
   $("#settings-tail", root).innerHTML = settingsTailHtml(s);
+  buildSettingsNav(root);
+  applySettingsQuery(root, false);
   bindSettings(root);
   updateImportProgressUi();
 }
@@ -2300,7 +2732,7 @@ async function renderSettings() {
 
 function settingsTailHtml(s) {
   return `
-    <div class="set-section"><h2>${icon("download")} Downloads</h2>
+    <div class="set-section" data-set-section="downloads" id="set-sec-downloads"><h2>${icon("download")} Downloads</h2>
       <p class="hint">Chapters download to this folder (TachiyomiJ2K layout). Changing the folder imports whatever is already there. Covers are cached separately below.</p>
       <div class="field"><label>Folder</label>
         <input type="text" id="set-dldir" value="${esc(s.dlDir || "")}" style="flex:1;max-width:380px">
@@ -2312,15 +2744,28 @@ function settingsTailHtml(s) {
         <button class="btn" id="set-import">${icon("download")} Import downloaded</button>
         <span id="set-import-progress" class="spin-row"></span></div>
     </div>
-    <div class="set-section"><h2>${icon("visibilityOff", { outline: true })} Hidden section</h2>
+    <div class="set-section" data-set-section="hidden" id="set-sec-hidden"><h2>${icon("visibilityOff", { outline: true })} Hidden section</h2>
       <p class="hint">Series hidden with Hide move to the locked Hidden tab and vanish from Library, History and Browse — nothing on disk changes. It locks again whenever the app closes.</p>
       <div id="set-hidden-pin">${hiddenPinSettingsHtml(s)}</div>
     </div>
-    <div class="set-section"><h2>${icon("palette")} Appearance & updates</h2>
-      <div class="field"><label>Theme</label>
+    <div class="set-section" data-set-section="appearance" id="set-sec-appearance"><h2>${icon("palette")} Appearance & updates</h2>
+      <div class="field"><label>Colour scheme</label>
         <div class="seg" id="set-theme">
-          ${["system", "dark", "light"].map((t) => `<button class="${(s.theme || "system") === t ? "active" : ""}" data-theme="${t}">${t[0].toUpperCase() + t.slice(1)}</button>`).join("")}
+          ${[["dark", "Default dark"], ["light", "Default light"], ["system", "System"], ["custom", "New (custom)"]].map(([t, label]) => `<button class="${(s.theme || "system") === t ? "active" : ""}" data-theme="${t}">${label}</button>`).join("")}
         </div></div>
+      <div id="custom-scheme" style="${(s.theme || "system") === "custom" ? "" : "display:none"}">
+        <p class="hint">Flat colours only — no gradients in custom schemes. The app derives a full range of shades from your three colours (slightly shifted lightness values). Status colours (success / warning / error) stay as they are.</p>
+        ${colorPickerHtml("primary", "Primary", customColors().primary)}
+        ${colorPickerHtml("secondary", "Secondary", customColors().secondary)}
+        ${colorPickerHtml("tertiary", "Tertiary", customColors().tertiary)}
+        <div class="field"><label>Icons</label>
+          <div class="seg" id="set-icon-variant">
+            <button class="${customColors().iconVariant === "light" ? "active" : ""}" data-icon-variant="light">Light icons</button>
+            <button class="${customColors().iconVariant === "dark" ? "active" : ""}" data-icon-variant="dark">Dark icons</button>
+          </div>
+          <span class="faint small">Light = the icons as on the default dark scheme; Dark = as on the default light scheme.</span></div>
+        <div id="custom-scheme-preview">${customSchemeSwatchesHtml(customColors())}</div>
+      </div>
       <div class="field"><label>Auto-update library every</label>
         <div class="seg" id="set-schedule">
           ${[0, 1, 6, 12, 24].map((h) => `<button class="${(s.scheduleHours || 0) === h ? "active" : ""}" data-hours="${h}">${h === 0 ? "Off" : h + "h"}</button>`).join("")}
@@ -2328,7 +2773,7 @@ function settingsTailHtml(s) {
       <p class="hint">Runs “Update library” automatically while the app is open. The first run is one interval after enabling.</p>
       <div class="field"><label class="chk"><input type="checkbox" id="set-check-updates" ${s.checkUpdatesOnStart ? "checked" : ""}> Check for app updates on startup (daily, GitHub)</label></div>
     </div>
-    <div class="set-section"><h2>${icon("menuBook")} Reader defaults</h2>
+    <div class="set-section" data-set-section="reader" id="set-sec-reader"><h2>${icon("menuBook")} Reader defaults</h2>
       <p class="hint">Changing the reader inside a series is remembered for that series only.</p>
       <div class="field"><label>Default mode</label>
         <div class="seg" id="set-rmode">
@@ -2340,7 +2785,7 @@ function settingsTailHtml(s) {
         <label class="chk"><input type="checkbox" id="set-dual" ${s.dual ? "checked" : ""}> Two pages at a time (paged)</label>
       </div>
     </div>
-    <div class="set-section"><h2>${icon("menuBook")} Keybinds</h2>
+    <div class="set-section" data-set-section="keybinds" id="set-sec-keybinds"><h2>${icon("menuBook")} Keybinds</h2>
       <p class="hint">Click a binding, then press the new key (with Ctrl/Alt/⌘ as needed). Conflicting and reserved keys (e.g. Ctrl+W) are rejected. Escape cancels capture; Clear unbinds (reader chapter keys fall back to automatic advance).</p>
       <div id="keybind-rows">${KEYBIND_ACTIONS.map((a) => `
         <div class="field keybind-row">
@@ -2350,12 +2795,12 @@ function settingsTailHtml(s) {
         </div>`).join("")}</div>
       <button class="btn small ghost" id="set-kb-reset">Reset keybinds</button>
     </div>
-    <div class="set-section"><h2>${icon("photoLibrary")} Cover cache</h2>
+    <div class="set-section" data-set-section="covers" id="set-sec-covers"><h2>${icon("photoLibrary")} Cover cache</h2>
       <p class="hint">Covers are saved locally so they show offline. Size: ${((s.coversSize || 0) / 1048576).toFixed(1)} MB</p>
       <button class="btn" id="set-clear-covers">Clear cover cache</button>
       <span class="code" style="margin-left:10px">${esc(s.coversDir || "")}</span>
     </div>
-    <div class="set-section"><h2>${icon("info")} About</h2>
+    <div class="set-section" data-set-section="about" id="set-sec-about"><h2>${icon("info")} About</h2>
       <div class="field"><label>TachiPi</label><span>${esc(S.meta?.version || "")}</span>
         <button class="btn small" id="set-about-check">Check for updates</button>
         <button class="btn small ghost" id="set-about-releases">Releases page</button></div>
@@ -2858,9 +3303,24 @@ function bindSettingsTail(root, set) {
     const b = e.target.closest("[data-theme]"); if (!b) return;
     const v = b.dataset.theme;
     await set("theme", v);
-    applyTheme(v);
     if (S.settings) S.settings.theme = v;
+    applyTheme(v);
     $$("#set-theme button", root).forEach((x) => x.classList.toggle("active", x === b));
+    const panel = $("#custom-scheme", root);
+    if (panel) panel.style.display = v === "custom" ? "" : "none";
+  });
+  bindColorPickers(root, (role, hex) => {
+    const c = customColors();
+    c[role] = hex;
+    S.customColors = c;
+    persistCustomColors();
+  });
+  $("#set-icon-variant", root)?.addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-icon-variant]"); if (!b) return;
+    const v = b.dataset.iconVariant === "dark" ? "dark" : "light";
+    const c = customColors(); c.iconVariant = v; S.customColors = c;
+    await persistCustomColors();
+    $$("#set-icon-variant button", root).forEach((x) => x.classList.toggle("active", x === b));
   });
   $("#set-schedule", root)?.addEventListener("click", async (e) => {
     const b = e.target.closest("[data-hours]"); if (!b) return;
@@ -2928,6 +3388,7 @@ async function bootRefresh() {
     S.sync = meta.sync || null;
     S.downloads.dlDir = meta.dlDir || "";
     $("#tb-version").textContent = meta.version ? `v${meta.version}` : "";
+    S.customColors = parseCustomColorsSetting(meta.customColors);
     applyTheme(meta.theme || "system");
     setCollapsed(!!meta.sidebarCollapsed, false);
     // Restore the remembered library sort (the keys are written on every
@@ -3009,6 +3470,17 @@ async function boot() {
     // zone whose handler steps that way (left zone = forward in RTL).
     const fwdZone = rd.rtl ? "#rd-zone-l" : "#rd-zone-r";
     const backZone = rd.rtl ? "#rd-zone-r" : "#rd-zone-l";
+    // Physical left/right arrows always follow the reading direction: in
+    // right-to-left mode Left turns forward (next page) and Right goes back,
+    // mirroring the click zones above. This takes precedence over the
+    // nextPage/prevPage bindings (whose defaults are →/←) so the arrows can
+    // never both point one way in RTL; custom non-arrow binds still work.
+    if (!e.ctrlKey && !e.altKey && !e.metaKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+      e.preventDefault();
+      const forward = rd.rtl ? e.key === "ArrowLeft" : e.key === "ArrowRight";
+      $(forward ? fwdZone : backZone)?.click();
+      return;
+    }
     if (keybindMatches(e, "nextPage") || e.key === " " || e.key === "PageDown" || e.key === "ArrowDown") {
       e.preventDefault(); $(fwdZone)?.click();
     } else if (keybindMatches(e, "prevPage") || e.key === "PageUp" || e.key === "ArrowUp") {
@@ -3098,6 +3570,7 @@ async function boot() {
       S.pinnedSources = new Set(settings.pinnedSources.split(",").map((x) => x.trim()).filter(Boolean));
     }
     S.onlyPinnedSearch = !!settings.onlyPinnedSearch;
+    S.customColors = parseCustomColorsSetting(settings.customColors);
     applyTheme(settings.theme || "system");
     // Belt and braces: also honour the sort remembered via get_settings.
     if (settings.librarySort && !S._sortRestored) {

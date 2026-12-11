@@ -83,6 +83,48 @@ input, select, textarea { font-family: inherit; }
   text-shadow: 0 1px 0 rgba(0,0,0,.25); }
 .tb-version { font-size: 11px; font-weight: 700; letter-spacing: .3px;
   background: var(--gold); -webkit-background-clip: text; background-clip: text; color: transparent; }
+/* Custom colour scheme (flat colours only — in a custom scheme the accent
+   tokens resolve to flat colours, so these gradient-clipped texts fall back
+   to the flat tertiary colour via --gold-text / --on-tertiary). */
+[data-icon-variant="light"] .tb-name,
+[data-icon-variant="dark"] .tb-name,
+[data-icon-variant="light"] .tb-version,
+[data-icon-variant="dark"] .tb-version { background: none; -webkit-background-clip: initial; background-clip: initial; color: var(--gold-text); -webkit-text-fill-color: currentColor; }
+/* Icon variant (custom scheme only): "light icons" = the light glyphs used on
+   the default dark scheme (near-white currentColor); "dark icons" = the dark
+   glyphs used on the default light scheme. With custom (flat) colours the
+   [data-icon-variant] attribute on <html> drives the same currentColor
+   inheritance those themes use — muted contexts stay muted either way. */
+[data-icon-variant="dark"] .ic,
+[data-icon-variant="dark"] .nav-svg,
+[data-icon-variant="dark"] #titlebar svg,
+[data-icon-variant="dark"] .banner-ic svg,
+[data-icon-variant="dark"] .tb-btn svg { fill: currentColor; }
+[data-icon-variant="dark"] .ic-faint { color: var(--muted); opacity: 1; }
+[data-icon-variant="dark"] .icon-btn { color: var(--muted); }
+[data-icon-variant="dark"] .icon-btn:hover { color: var(--text); }
+[data-icon-variant="dark"] .tb-btn { color: var(--muted); }
+[data-icon-variant="dark"] .tb-btn:hover { color: var(--text); }
+[data-icon-variant="dark"] .nav-item { color: var(--muted); }
+[data-icon-variant="dark"] .nav-item:hover { color: var(--text); }
+[data-icon-variant="dark"] .nav-item.active { color: var(--text); }
+[data-icon-variant="dark"] .nav-item .nav-svg { fill: currentColor; opacity: .8; }
+[data-icon-variant="dark"] .server-pill { color: var(--muted); }
+[data-icon-variant="dark"] .server-pill:hover { color: var(--text); }
+[data-icon-variant="dark"] .section-title .ic { color: var(--text); }
+[data-icon-variant="dark"] .set-section h2 .ic { color: var(--text); }
+[data-icon-variant="dark"] .thumb-fallback { color: var(--muted); opacity: 1; }
+[data-icon-variant="dark"] .cover-fallback { color: var(--muted); }
+[data-icon-variant="dark"] .manga-cover-fallback { color: var(--muted); }
+[data-icon-variant="dark"] .reader-bar .ic { fill: currentColor; color: inherit; }
+[data-icon-variant="dark"] .bm-mark { color: var(--gold-text); }
+[data-icon-variant="light"] .nav-item { color: var(--muted); }
+[data-icon-variant="light"] .nav-item:hover { color: var(--text); }
+[data-icon-variant="light"] .nav-item.active { color: var(--text); }
+[data-icon-variant="light"] .tb-btn { color: var(--muted); }
+[data-icon-variant="light"] .tb-btn:hover { color: var(--text); }
+[data-icon-variant="light"] .icon-btn { color: var(--muted); }
+[data-icon-variant="light"] .icon-btn:hover { color: var(--text); }
 .tb-drag { flex: 1; height: 100%; }
 .tb-btn { background: transparent; border: none; color: var(--muted); width: 34px; height: 32px; border-radius: 8px;
   display: inline-flex; align-items: center; justify-content: center; font-size: 13px; transition: background .15s, color .15s; }
@@ -230,11 +272,23 @@ select option { background: var(--bg-2); color: var(--text); }
 .cover-fallback { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 34px; color: var(--faint); }
 .badge { position: absolute; top: 8px; left: 8px; min-width: 24px; height: 22px; padding: 0 7px; border-radius: 7px;
   /* Unread-count badge: gold gradient (never flat gold). Dark text keeps the
-     count readable over the bright end of the gradient. */
-  background: var(--gold); color: #2b2517; font-size: 12px; font-weight: 800;
+     count readable over the bright end of the gradient. In a custom scheme
+     --gold is the flat tertiary colour, so use its readable on-colour. */
+  background: var(--gold); color: var(--on-tertiary, #2b2517); font-size: 12px; font-weight: 800;
   box-shadow: 0 2px 8px rgba(0,0,0,.35), inset 0 0 0 1px rgba(138,101,18,.35);
   display: flex; align-items: center; justify-content: center; }
 .badge.lib { left: auto; right: 8px; background: #059669; font-size: 11px; }
+/* Continue-reading button (Library covers with unread chapters): circular
+   open-book button pinned bottom-right. Colours come from the theme tokens
+   (--accent on --bg, like .btn.primary) so it follows the active — including
+   custom — colour scheme. */
+.continue-btn { position: absolute; right: 8px; bottom: 8px; z-index: 3; width: 34px; height: 34px;
+  border-radius: 50%; display: flex; align-items: center; justify-content: center;
+  background: var(--accent); color: var(--bg); border: 1px solid var(--border);
+  box-shadow: 0 2px 8px rgba(0,0,0,.35); transition: transform .12s ease, filter .15s; }
+.continue-btn:hover { transform: scale(1.1); filter: brightness(.92); }
+.continue-btn:active { transform: scale(.96); }
+.continue-btn .ic { width: 18px; height: 18px; }
 .card .card-title { margin-top: 7px; font-size: 12.5px; font-weight: 600; line-height: 1.3; display: -webkit-box;
   -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; min-height: 32px; }
 .card .card-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
@@ -368,7 +422,25 @@ img.cover-broken { display: none !important; }
 .reader-progressbar.rtl > div { margin-left: auto; }
 
 /* ---------- settings ---------- */
-.set-section { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 20px 22px; margin-bottom: 16px; }
+/* Settings layout: own context menu (section list) pinned left, sections
+   scroll in the right pane. The nav is sticky within the view's scroll. */
+.settings-layout { display: flex; gap: 18px; align-items: flex-start; }
+.settings-nav { flex: 0 0 210px; width: 210px; position: sticky; top: 0; align-self: flex-start;
+  max-height: calc(100vh - 150px); overflow-y: auto; display: flex; flex-direction: column; gap: 3px;
+  background: var(--bg-2); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px; }
+.settings-nav-search { margin-bottom: 8px; }
+.settings-nav-search input { width: 100%; }
+.settings-nav-item { display: flex; align-items: center; gap: 9px; width: 100%; padding: 8px 10px;
+  border-radius: 9px; border: 1px solid transparent; background: transparent; color: var(--muted);
+  font-size: 13px; font-weight: 600; text-align: left; transition: background .15s, color .15s; }
+.settings-nav-item:hover { background: var(--panel); color: var(--text); }
+.settings-nav-item.active { background: var(--gold-soft); color: var(--text); border-color: var(--gold-nav-border); }
+.settings-nav-item .n { margin-left: auto; font-size: 11px; color: var(--faint); font-weight: 600; }
+.settings-nav-empty { color: var(--faint); font-size: 12.5px; padding: 8px 10px; }
+.settings-main { flex: 1; min-width: 0; }
+.set-section { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 20px 22px; margin-bottom: 16px; scroll-margin-top: 14px; }
+.set-section.set-hidden { display: none; }
+.set-section.set-flash { outline: 2px solid var(--accent); outline-offset: 2px; }
 .set-section h2 { font-size: 16px; font-weight: 700; margin-bottom: 4px; display: flex; align-items: center; gap: 8px; }
 .set-section .hint { color: var(--muted); font-size: 12.5px; line-height: 1.55; margin-bottom: 14px; }
 .field { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
@@ -401,6 +473,16 @@ img.cover-broken { display: none !important; }
 /* Settings → Sync: QR pairing code (SVG scales losslessly). */
 .sync-qr { background: #fff; padding: 10px; border-radius: 10px; line-height: 0; flex: 0 0 auto; }
 .sync-qr svg { width: 172px; height: 172px; display: block; }
+/* Custom colour scheme pickers (Settings → Appearance): colour wheel +
+   hex / RGB / HSL fields, kept in sync. Height matches text inputs. */
+.color-field { align-items: center; }
+.color-wheel { width: 44px; height: 34px; padding: 2px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); cursor: pointer; flex: 0 0 auto; }
+.color-hex { width: 92px; font-family: ui-monospace, Consolas, monospace; }
+.color-rgb, .color-hsl { display: inline-flex; gap: 4px; align-items: center; }
+.color-rgb input, .color-hsl input { width: 52px; text-align: center; }
+.scheme-preview { display: flex; flex-wrap: wrap; gap: 8px 14px; margin: 4px 0 12px; }
+.scheme-swatch { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+.scheme-swatch-chip { width: 18px; height: 18px; border-radius: 6px; border: 1px solid var(--border); display: inline-block; flex: 0 0 auto; }
 
 
 /* ---------- stats ---------- */
