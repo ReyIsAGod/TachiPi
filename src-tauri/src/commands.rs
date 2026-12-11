@@ -46,7 +46,7 @@ pub async fn app_meta(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Value> 
         "navOrder": nav_order,
         "navHidden": nav_hidden.iter().cloned().collect::<Vec<_>>(),
         "firstTab": logic::first_visible_tab(&nav_order, &nav_hidden),
-        "theme": state.db().setting("theme").unwrap_or_else(|| "system".into()),
+        "theme": state.db().setting("theme").unwrap_or_else(|| "default".into()),
         "customColors": state.db().setting("custom_colors"),
         "defaultThemeMode": state.db().setting("default_theme_mode").unwrap_or_else(|| "dark".into()),
         "sidebarCollapsed": state.db().setting("sidebar_collapsed").as_deref() == Some("1"),
@@ -1228,7 +1228,7 @@ pub async fn get_settings(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Val
             trackers.insert(svc.to_string(), serde_json::Value::String(db.tracker_token(svc).unwrap_or_default()));
         }
         Ok(serde_json::json!({
-            "theme": get("theme", "system"),
+            "theme": get("theme", "default"),
             "sidebarCollapsed": get("sidebar_collapsed", "0") == "1",
             "librarySort": get("library_sort", "title"),
             "librarySortAscending": get("library_sort_ascending", "1") == "1",

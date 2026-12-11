@@ -597,8 +597,8 @@ async function persistCustomColors() {
   S.customColors = c;
   if (S.settings) S.settings.customColors = c;
   await invoke("set_setting", { key: "custom_colors", value: JSON.stringify(c) }).catch(() => {});
-  if ((S.settings?.theme || "system") === "custom") applyCustomScheme();
-  if ((S.settings?.theme || "system") === "custom") updateCustomSchemePreview();
+  if ((S.settings?.theme || "default") === "custom") applyCustomScheme();
+  if ((S.settings?.theme || "default") === "custom") updateCustomSchemePreview();
 }
 function parseCustomColorsSetting(raw) {
   if (!raw) return { ...DEFAULT_CUSTOM_COLORS };
@@ -622,7 +622,7 @@ function colorPickerHtml(role, label, hex) {
   const kind = (name, inputs) => `<span class="color-kind-wrap"><span class="color-kind">${name}</span><span class="color-kind-inputs">${inputs}</span></span>`;
   return `<div class="field color-field" data-color-role="${role}">
     <label>${esc(label)}</label>
-    <input type="color" class="color-wheel" data-color-wheel="${role}" value="${hex}" aria-label="${esc(label)} colour wheel">
+    <span class="color-swatch-wrap"><input type="color" class="color-wheel" data-color-wheel="${role}" value="${hex}" aria-label="${esc(label)} colour wheel"><button type="button" class="color-swatch-btn" data-color-swatch="${role}" style="background:${esc(hex)}" aria-label="${esc(label)} colour (opens colour picker)"></button></span>
     ${kind("Hex", `<input type="text" class="color-hex" data-color-hex="${role}" value="${hex}" spellcheck="false" aria-label="${esc(label)} hex">`)}
     ${kind("RGB", `<input type="number" min="0" max="255" class="color-r" data-color-r="${role}" value="${r}" aria-label="${esc(label)} red">
       <input type="number" min="0" max="255" class="color-g" data-color-g="${role}" value="${g}" aria-label="${esc(label)} green">
@@ -636,6 +636,7 @@ function syncColorPicker(role, hex) {
   const host = $(`[data-color-role="${role}"]`);
   if (!host) return;
   const wheel = host.querySelector("[data-color-wheel]"); if (wheel) wheel.value = hex;
+  const sw = host.querySelector("[data-color-swatch]"); if (sw) sw.style.background = hex;
   const hx = host.querySelector("[data-color-hex]"); if (hx && document.activeElement !== hx) hx.value = hex;
   const [r, g, b] = hexToRgb(hex), [h, s, l] = hslOf(hex);
   const set = (sel, v) => { const el = host.querySelector(sel); if (el && document.activeElement !== el) el.value = v; };
@@ -645,6 +646,11 @@ function syncColorPicker(role, hex) {
 function bindColorPickers(root, commit) {
   root.querySelectorAll("[data-color-wheel]").forEach((wheel) => {
     wheel.addEventListener("input", () => { const role = wheel.dataset.colorWheel; commit(role, wheel.value); syncColorPicker(role, wheel.value); });
+  });
+  // Visible swatch button opens the (visually hidden) native picker, so the
+  // control itself follows the design system instead of the browser's box.
+  root.querySelectorAll("[data-color-swatch]").forEach((sw) => {
+    sw.addEventListener("click", () => { root.querySelector(`[data-color-wheel="${sw.dataset.colorSwatch}"]`)?.click(); });
   });
   root.querySelectorAll("[data-color-hex]").forEach((inp) => {
     inp.addEventListener("change", () => {
@@ -741,12 +747,11 @@ function renderNav() {
 function renderSideFoot() {
   const foot = $("#side-foot");
   if (!foot) return;
-  const theme = S.settings?.theme || S.meta?.theme || "system";
+  const theme = S.settings?.theme || S.meta?.theme || "default";
   const resolved = resolvedTheme(theme);
   const isDefault = theme === "default";
   const pill = $("#server-pill");
   foot.innerHTML = "";
-  if (pill) foot.appendChild(pill);
   const actions = document.createElement("div");
   actions.className = "side-foot-actions";
   // Theme toggle: only in the built-in "Default" scheme.
@@ -784,6 +789,8 @@ function renderSideFoot() {
   sb.onclick = () => gotoTab("settings");
   actions.appendChild(sb);
   foot.appendChild(actions);
+  // Extension-server status (“Extensions ready”, …) sits below the icons.
+  if (pill) foot.appendChild(pill);
 }
 function resolvedTheme(pref) {
   if (pref === "custom") return "dark";
@@ -852,6 +859,41 @@ function openMenu(anchor, items, opts = {}) {
   m.style.top = `${Math.min(r.bottom + 6, innerHeight - m.offsetHeight - 10)}px`;
 }
 function closeMenu() { $("#ctx-menu")?.remove(); }
+/* ---- rounded dropdown buttons (app-wide) ----
+   Native <select> popups are OS-rendered and cannot be given rounded corners
+   in WebView2/Chromium, so every dropdown is a pill button opening the
+   app-drawn (rounded) menu. Options are [value, label] pairs; the chosen
+   value is read from the button's dataset and changes fire `onChange`. */
+function selectBtnHtml(id, options, value, opts = {}) {
+  const cur = options.find(([v]) => String(v) === String(value)) || options[0];
+  const label = cur ? cur[1] : "";
+  const data = options.map(([v, l]) => `${esc(String(v))}=${esc(String(l))}`).join("\n");
+  return `<button type="button" class="btn select-btn" id="${esc(id)}" data-select-value="${esc(String(value ?? (cur ? cur[0] : "")))}" data-select-options="${esc(data)}" title="${esc(opts.title || "")}" aria-label="${esc(opts.ariaLabel || id)}" ${opts.style ? `style="${esc(opts.style)}"` : ""}><span class="select-btn-label">${esc(label)}</span><span class="sel-chev-static">${icon("arrowDropDown")}</span></button>`;
+}
+function bindSelectBtn(btn, onChange) {
+  if (!btn) return;
+  btn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const existing = $("#ctx-menu");
+    if (existing && existing.dataset.forSelect === btn.id) { closeMenu(); return; }
+    const options = (btn.dataset.selectOptions || "").split("\n").filter(Boolean).map((line) => {
+      const i = line.indexOf("=");
+      return [line.slice(0, i), line.slice(i + 1)];
+    });
+    const items = options.map(([v, l]) => ({
+      label: l, keyValue: v, selected: String(v) === String(btn.dataset.selectValue),
+      onClick: () => {
+        btn.dataset.selectValue = String(v);
+        const lab = btn.querySelector(".select-btn-label");
+        if (lab) lab.textContent = l;
+        onChange(String(v));
+      },
+    }));
+    openMenu(btn, items);
+    const m = $("#ctx-menu");
+    if (m) m.dataset.forSelect = btn.id;
+  });
+}
 document.addEventListener("mousedown", (e) => {
   const m = $("#ctx-menu");
   if (m && !m.contains(e.target)) closeMenu();
@@ -1008,8 +1050,8 @@ async function renderLibrary() {
     </div>
     ${serverBannerHtml()}
     <div class="toolbar">
-      <div class="search-box has-field"><input type="search" id="lib-q" placeholder="Search ${esc((LIB_SEARCH_FIELDS.find(([k]) => k === S.libSearchField) || LIB_SEARCH_FIELDS[0])[1].toLowerCase())}…" value="${esc(S.libQuery)}"><span class="select-wrap"><select id="lib-q-field" title="Search by field" aria-label="Search by field">${LIB_SEARCH_FIELDS.map(([k, l]) => `<option value="${k}" ${S.libSearchField === k ? "selected" : ""}>${l}</option>`).join("")}</select><span class="sel-chev">${icon("arrowDropDown")}</span></span></div>
-      <span class="select-wrap"><select id="lib-shelf" title="Shelf" aria-label="Shelf">${[`0`, ...S.categories.map((c) => String(c.id))].map((cid) => `<option value="${cid}" ${S.libCat === +cid ? "selected" : ""}>${esc(shelfName(+cid))} (${counts.get(+cid) || 0})</option>`).join("")}</select><span class="sel-chev">${icon("arrowDropDown")}</span></span>
+      <div class="search-box has-field"><input type="search" id="lib-q" placeholder="Search ${esc((LIB_SEARCH_FIELDS.find(([k]) => k === S.libSearchField) || LIB_SEARCH_FIELDS[0])[1].toLowerCase())}…" value="${esc(S.libQuery)}">${selectBtnHtml("lib-q-field", LIB_SEARCH_FIELDS, S.libSearchField, { title: "Search by field", ariaLabel: "Search by field" })}</div>
+      ${selectBtnHtml("lib-shelf", [`0`, ...S.categories.map((c) => String(c.id))].map((cid) => [cid, `${shelfName(+cid)} (${counts.get(+cid) || 0})`]), String(S.libCat), { title: "Shelf", ariaLabel: "Shelf" })}
       <button class="btn" id="lib-sort" title="Sort library — pick a field; click the selected field again to flip direction. Click away or press Esc to close.">${icon("label")} ${(SORTS.find(([k]) => k === S.sort) || SORTS[0])[1]}${manual ? "" : `<span class="sort-arrow">${icon(S.sortAsc ? "arrowUp" : "arrowDown", { cls: "ic ic-sm" })}</span>`}</button>
       <button class="pill-toggle ${S.onlyUnread ? "on" : ""}" id="lib-unread" aria-pressed="${S.onlyUnread ? "true" : "false"}"><span class="pill-dot"></span>Unread only</button>
       <button class="btn" id="lib-update" ${S.updating ? "disabled" : ""}>${icon("refresh")} Update library</button>
@@ -1068,8 +1110,8 @@ async function renderLibrary() {
     e.currentTarget.setAttribute("aria-pressed", S.onlyUnread ? "true" : "false");
     renderLibraryBodyOnly();
   };
-  $("#lib-shelf", root).onchange = (e) => { S.libCat = +e.target.value; renderLibraryBodyOnly(); };
-  $("#lib-q-field", root).onchange = (e) => { S.libSearchField = e.target.value; renderLibrary(); };
+  bindSelectBtn($("#lib-shelf", root), (v) => { S.libCat = +v; renderLibraryBodyOnly(); });
+  bindSelectBtn($("#lib-q-field", root), (v) => { S.libSearchField = v; renderLibrary(); });
   $("#lib-update", root).onclick = async () => {
     S.updating = true; renderLibrary();
     try { toast(await invoke("update_library")); } catch (e) { toast(String(e), { err: true }); }
@@ -1445,10 +1487,7 @@ function browseSearchHtml() {
 function sourcesHtml(list, langs) {
   return `<div class="toolbar">
       <input type="search" id="src-filter" placeholder="Filter sources…" value="${esc(S.sourceFilter)}" style="width:230px">
-      <span class="select-wrap"><select id="src-lang" title="Source language">
-        <option value="*" ${S.srcLang === "*" ? "selected" : ""}>All languages</option>
-        ${langs.map((l) => `<option value="${esc(l)}" ${S.srcLang === l ? "selected" : ""}>${esc(l.toUpperCase())}</option>`).join("")}
-      </select><span class="sel-chev">${icon("arrowDropDown")}</span></span>
+      ${selectBtnHtml("src-lang", [["*", "All languages"], ...langs.map((l) => [l, l.toUpperCase()])], S.srcLang, { title: "Source language", ariaLabel: "Source language" })}
       ${S.sourcesLoading ? `<span class="spinner"></span>` : ""}
     </div>
     ${S.sources.length <= 1 && !S.sourcesLoading && S.server?.state === "running"
@@ -1467,11 +1506,11 @@ function sourcesHtml(list, langs) {
 }
 function bindSources(root) {
   $("#src-filter", root).oninput = debounce((e) => { S.sourceFilter = e.target.value; renderBrowse(); }, 180);
-  $("#src-lang", root).onchange = async (e) => {
-    S.srcLang = e.target.value;
+  bindSelectBtn($("#src-lang", root), async (v) => {
+    S.srcLang = v;
     await invoke("set_setting", { key: "src_lang", value: S.srcLang });
     renderBrowse();
-  };
+  });
   root.querySelectorAll("[data-src],[data-open-src]").forEach((el) =>
     el.addEventListener("click", () => openSource(el.dataset.src || el.dataset.openSrc)));
   root.querySelectorAll("[data-pin-src]").forEach((el) =>
@@ -1976,10 +2015,7 @@ function renderManga() {
           <div class="detail-cell"><span class="k">Reader</span><span class="v">${esc(readerSummary(m, S.defaults))}</span>
             ${m.reader ? `<button class="btn small ghost" id="m-reader-reset">Reset</button>` : ``}</div>
           <div class="detail-cell"><span class="k">Shelf</span><span class="v">${esc(catName(m.categoryId))}</span>
-            <select id="m-cat">
-              <option value="0" ${m.categoryId === 0 ? "selected" : ""}>Default comics</option>
-              ${S.categories.map((c) => `<option value="${c.id}" ${m.categoryId === c.id ? "selected" : ""}>${esc(c.name)}</option>`).join("")}
-            </select> <button class="btn small ghost" id="m-cat-manage">Manage…</button></div>
+            ${selectBtnHtml("m-cat", [["0", "Default comics"], ...S.categories.map((c) => [String(c.id), c.name])], String(m.categoryId), { title: "Shelf", ariaLabel: "Shelf" })} <button class="btn small ghost" id="m-cat-manage">Manage…</button></div>
           <div class="detail-cell"><span class="k">Auto-download</span>
             <label class="chk"><input type="checkbox" id="m-autodl" ${m.autoDownload ? "checked" : ""}> New chapters (uncheck to exclude this series)</label></div>
           <div class="detail-cell"><span class="k">Migration</span>
@@ -1987,7 +2023,7 @@ function renderManga() {
         </div>
     <div class="section-title">${S.chapters.length} chapters
       <div class="search-box" style="margin-left:auto"><input type="search" id="m-ch-q" placeholder="Search chapters by number or name…" value="${esc(S.chapterQuery || "")}" style="width:260px"></div>
-      <label class="chk" style="font-weight:500"><input type="checkbox" id="m-bm-only" ${S.bookmarkedOnly ? "checked" : ""}> ${icon("bookmark", { outline: !S.bookmarkedOnly })} Bookmarked only (${bookmarkedCount})</label>
+      <button type="button" class="pill-toggle ${S.bookmarkedOnly ? "on" : ""}" id="m-bm-only" aria-pressed="${S.bookmarkedOnly ? "true" : "false"}"><span class="pill-dot"></span>${icon("bookmark", { outline: !S.bookmarkedOnly })} Bookmarked only (${bookmarkedCount})</button>
     </div>
     <div id="m-chapters"></div>`;
   renderChapterList();
@@ -2112,17 +2148,22 @@ function bindMangaActions(unreadIdx) {
     toast("Reader settings reset to defaults for this series");
     const page = await invoke("get_manga", { id: m.id }); S.manga = page.manga; renderManga();
   });
-  $("#m-cat", root).onchange = async (e) => {
-    await invoke("set_manga_category", { id: m.id, categoryId: +e.target.value });
+  bindSelectBtn($("#m-cat", root), async (v) => {
+    await invoke("set_manga_category", { id: m.id, categoryId: +v });
     const page = await invoke("get_manga", { id: m.id }); S.manga = page.manga; renderManga();
-  };
+  });
   $("#m-cat-manage", root).onclick = () => openCategoriesModal();
   $("#m-autodl", root).onchange = async (e) => {
     await invoke("set_manga_auto_download", { id: m.id, on: e.target.checked });
     toast(e.target.checked ? "Auto-download included for this series" : "Auto-download excluded for this series");
   };
   $("#m-migrate", root).onclick = () => openMigrateModal();
-  $("#m-bm-only", root).onchange = (e) => { S.bookmarkedOnly = e.target.checked; renderChapterList(); };
+  $("#m-bm-only", root).onclick = (e) => {
+    S.bookmarkedOnly = !S.bookmarkedOnly;
+    e.currentTarget.classList.toggle("on", S.bookmarkedOnly);
+    e.currentTarget.setAttribute("aria-pressed", S.bookmarkedOnly ? "true" : "false");
+    renderChapterList();
+  };
   const chQ = $("#m-ch-q", root);
   if (chQ) {
     chQ.oninput = debounce(() => { S.chapterQuery = chQ.value; renderChapterList(); }, 120);
@@ -2168,7 +2209,6 @@ function renderChapterList() {
         <span class="row-title" data-read="${i}">${esc(c.name)}</span>
         ${c.scanlator ? `<span class="faint"> · ${esc(c.scanlator)}</span>` : ""}
         ${c.lastPage > 0 && !c.read ? `<span class="faint"> · page ${c.lastPage + 1}</span>` : ""}
-        ${c.bookmark ? `<span class="bm-mark" title="Bookmarked">${icon("bookmark")}</span>` : ""}
       </div>
       ${c.downloaded
         ? `<span class="tag ok">Downloaded</span>`
@@ -2511,14 +2551,15 @@ function openMigrateModal() {
   const back = openModal("Migrate series", `
     <p>Move “<strong style="color:var(--text)">${esc(m.title)}</strong>” to another source. Library membership, category, read progress, bookmarks, reader settings and tracker links carry over. Downloaded files stay under the old source folder.</p>
     <div class="field" style="margin-top:14px"><label style="min-width:auto">To source</label>
-      <select id="mg-src" style="flex:1;max-width:320px">${S.sources.map((s) => `<option value="${esc(s.id)}" ${s.id === "mangadex" ? "selected" : ""}>${esc(s.name)} (${esc(s.lang.toUpperCase())})</option>`).join("")}</select></div>
+      ${selectBtnHtml("mg-src", S.sources.map((s) => [s.id, `${s.name} (${s.lang.toUpperCase()})`]), "mangadex", { style: "flex:1;max-width:320px", ariaLabel: "To source" })}</div>
     <div class="field"><label style="min-width:auto">Query</label>
       <input type="text" id="mg-q" placeholder="${esc(m.title)}" style="flex:1">
       <button class="btn small primary" id="mg-go">${icon("search")} Search</button>
       <span id="mg-spin"></span></div>
     <div id="mg-hits"></div>`);
+  bindSelectBtn($("#mg-src", back), () => {});
   $("#mg-go", back).onclick = async () => {
-    const sid = $("#mg-src", back).value;
+    const sid = $("#mg-src", back)?.dataset.selectValue || "";
     const q = $("#mg-q", back).value.trim();
     $("#mg-spin", back).innerHTML = `<span class="spinner"></span>`;
     try {
@@ -2651,16 +2692,16 @@ async function renderHidden() {
       <span class="spin-row">${icon("lock", { outline: true })} Locked section</span>
       <button class="btn" id="hd-lock">${icon("lock", { outline: true })} Lock</button></div>
     <div class="toolbar">
-      <div class="search-box has-field"><input type="search" id="hd-q" placeholder="Search ${esc((LIB_SEARCH_FIELDS.find(([k]) => k === S.hiddenSearchField) || LIB_SEARCH_FIELDS[0])[1].toLowerCase())}…" value="${esc(S.hiddenQuery || "")}"><span class="select-wrap"><select id="hd-q-field" title="Search by field" aria-label="Search by field">${LIB_SEARCH_FIELDS.map(([k, l]) => `<option value="${k}" ${S.hiddenSearchField === k ? "selected" : ""}>${l}</option>`).join("")}</select><span class="sel-chev">${icon("arrowDropDown")}</span></span></div>
-      <span class="select-wrap"><select id="hd-shelf" title="Shelf" aria-label="Shelf">${hdShelfIds.map((cid) => `<option value="${cid}" ${S.hiddenCat === cid ? "selected" : ""}>${esc(shelfName(cid))} (${hdCounts.get(cid) || 0})</option>`).join("")}</select><span class="sel-chev">${icon("arrowDropDown")}</span></span>
+      <div class="search-box has-field"><input type="search" id="hd-q" placeholder="Search ${esc((LIB_SEARCH_FIELDS.find(([k]) => k === S.hiddenSearchField) || LIB_SEARCH_FIELDS[0])[1].toLowerCase())}…" value="${esc(S.hiddenQuery || "")}">${selectBtnHtml("hd-q-field", LIB_SEARCH_FIELDS, S.hiddenSearchField, { title: "Search by field", ariaLabel: "Search by field" })}</div>
+      ${selectBtnHtml("hd-shelf", hdShelfIds.map((cid) => [String(cid), `${shelfName(cid)} (${hdCounts.get(cid) || 0})`]), String(S.hiddenCat), { title: "Shelf", ariaLabel: "Shelf" })}
       <button class="pill-toggle ${S.hiddenUnread ? "on" : ""}" id="hd-unread" aria-pressed="${S.hiddenUnread ? "true" : "false"}"><span class="pill-dot"></span>Unread only</button>
     </div>
     ${shown.length === 0
       ? `<div class="empty"><div class="big">${icon("visibilityOff", { outline: true, cls: "ic ic-hero" })}</div><h3>Nothing hidden here</h3><p>${S.hiddenItems.length ? "No hidden series match this shelf/search." : "Open a series and press Hide to put it here."}</p></div>`
       : `<div class="grid">${shown.map((m) => cardHtml(m, { continueReading: true })).join("")}</div>`}`;
   $("#hd-q", root).oninput = debounce((e) => { S.hiddenQuery = e.target.value; renderHidden(); }, 160);
-  $("#hd-q-field", root).onchange = (e) => { S.hiddenSearchField = e.target.value; renderHidden(); };
-  $("#hd-shelf", root).onchange = (e) => { S.hiddenCat = +e.target.value; renderHidden(); };
+  bindSelectBtn($("#hd-q-field", root), (v) => { S.hiddenSearchField = v; renderHidden(); });
+  bindSelectBtn($("#hd-shelf", root), (v) => { S.hiddenCat = +v; renderHidden(); });
   $("#hd-unread", root).onclick = (e) => {
     S.hiddenUnread = !S.hiddenUnread;
     e.currentTarget.classList.toggle("on", S.hiddenUnread);
@@ -2890,7 +2931,7 @@ function settingsTailHtml(s) {
           ${[["default", "Default"], ["custom", "New (custom)"]].map(([t, label]) => `<button class="${(s.theme || "default") === t ? "active" : ""}" data-theme="${t}">${label}</button>`).join("")}
         </div>
         <span class="faint small">Default follows the light/dark toggle in the sidebar.</span></div>
-      <div id="custom-scheme" style="${(s.theme || "system") === "custom" ? "" : "display:none"}">
+      <div id="custom-scheme" style="${(s.theme || "default") === "custom" ? "" : "display:none"}">
         <p class="hint">Flat colours only — no gradients in custom schemes. The app derives a full range of shades from your three colours (slightly shifted lightness values). Status colours (success / warning / error) stay as they are.</p>
         ${colorPickerHtml("primary", "Primary", customColors().primary)}
         ${colorPickerHtml("secondary", "Secondary", customColors().secondary)}
@@ -2998,7 +3039,7 @@ function syncSettingsHtml(sy, s) {
     return `<div class="field"><label>${esc(d?.name || "Remote device")}</label><span class="code" style="flex:1;max-width:420px;overflow:hidden;text-overflow:ellipsis">${esc(id)}</span><span class="faint small">${d ? (d.connected ? "Connected" : "Not connected") : sy.state === "running" ? "Not connected" : ""}${seat || files ? ` · ${esc(seat + files)}` : ""}</span><button class="btn small danger" data-sync-del="${esc(id)}" title="Remove this device">Remove</button></div>`;
   }).join("");
   const mode = s.syncScopeMode || "library";
-  const extOpts = (sy.sourcesInLibrary || []).map(([id, name]) => `<option value="${esc(id)}" ${(s.syncScopeExtension || "") === id ? "selected" : ""}>${esc(name)}</option>`).join("");
+  const extOpts = (sy.sourcesInLibrary || []).map(([id, name]) => [id, name]);
   const selNames = sy.selectedNames || [];
   const selList = selNames.length ? `<div class="field"><label>Selected series</label><span class="faint small">${selNames.map(([, n]) => esc(n)).join(", ")}</span></div>` : "";
   return `
@@ -3022,7 +3063,7 @@ function syncSettingsHtml(sy, s) {
         <button class="${mode === "extension" ? "active" : ""}" data-scope="extension">One extension</button>
         <button class="${mode === "selected" ? "active" : ""}" data-scope="selected">Specific series</button>
       </div></div>
-    ${mode === "extension" ? `<div class="field"><label>Extension</label><select id="set-sync-ext" style="flex:1;max-width:380px">${extOpts || `<option value="">(no library series yet)</option>`}</select></div>` : ""}
+    ${mode === "extension" ? `<div class="field"><label>Extension</label>${selectBtnHtml("set-sync-ext", extOpts.length ? extOpts : [["", "(no library series yet)"]], s.syncScopeExtension || "", { style: "flex:1;max-width:380px", ariaLabel: "Extension" })}</div>` : ""}
     ${mode === "selected" ? `<div class="field"><label>Pick series</label><input type="search" id="set-sync-sel-q" placeholder="Filter library…" style="flex:1;max-width:300px"><button class="btn small" id="set-sync-sel-add-toggle">Add series…</button></div><div id="set-sync-sel-list"></div>${selList}` : ""}
     <div class="field"><label class="chk"><input type="checkbox" id="set-sync-files" ${s.syncShareFiles ? "checked" : ""}> Also sync downloaded chapter files (large!)</label></div>
     <div class="field"><label>Downloads folder</label><span class="code">${esc(sy.folderPath || s.dlDir || "")}</span><span class="faint small">${esc(sy.folderState || "")}</span></div>
@@ -3252,14 +3293,14 @@ function bindSyncButtons(root) {
   $("#set-sync-scope", root)?.addEventListener("click", async (e) => {
     const b = e.target.closest("[data-scope]"); if (!b) return;
     const mode = b.dataset.scope;
-    const ext = $("#set-sync-ext", root)?.value || S.settings?.syncScopeExtension || "";
+    const ext = $("#set-sync-ext", root)?.dataset.selectValue || S.settings?.syncScopeExtension || "";
     const sel = (S.settings?.syncScopeSelected || "").split(",").map((x) => x.trim()).filter(Boolean);
     await syncApplyScope(mode, ext, sel);
     refreshSyncSection(root);
   });
-  $("#set-sync-ext", root)?.addEventListener("change", async (e) => {
+  bindSelectBtn($("#set-sync-ext", root), async (v) => {
     const sel = (S.settings?.syncScopeSelected || "").split(",").map((x) => x.trim()).filter(Boolean);
-    await syncApplyScope("extension", e.target.value, sel);
+    await syncApplyScope("extension", v, sel);
     toast("Sync scope updated");
   });
   const selToggle = $("#set-sync-sel-add-toggle", root);
@@ -3607,7 +3648,7 @@ async function bootRefresh() {
     S.customColors = parseCustomColorsSetting(meta.customColors);
     if (meta.defaultThemeMode === "light" || meta.defaultThemeMode === "dark") S.defaultThemeMode = meta.defaultThemeMode;
     if (meta.theme === "dark" || meta.theme === "light") S.defaultThemeMode = meta.theme;
-    applyTheme(meta.theme || "system");
+    applyTheme(meta.theme || "default");
     setCollapsed(!!meta.sidebarCollapsed, false);
     // Restore the remembered library sort (the keys are written on every
     // change; until now nothing read them back, so it always reset to Title).
@@ -3798,7 +3839,7 @@ async function boot() {
     if (settings.defaultThemeMode === "light" || settings.defaultThemeMode === "dark") S.defaultThemeMode = settings.defaultThemeMode;
     if (settings.theme === "dark" || settings.theme === "light") S.defaultThemeMode = settings.theme;
     if (settings.customSchemePresets !== undefined) S.settings.customSchemePresets = settings.customSchemePresets;
-    applyTheme(settings.theme || "system");
+    applyTheme(settings.theme || "default");
     // Belt and braces: also honour the sort remembered via get_settings.
     if (settings.librarySort && !S._sortRestored) {
       if (SORTS.some(([k]) => k === settings.librarySort)) {

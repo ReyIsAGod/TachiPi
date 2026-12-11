@@ -184,6 +184,25 @@ let proc = null;
   check("sidebar footer: icons only (no labels in either state)", extras.footBtnLabels === 0, JSON.stringify(extras));
   check("settings: Advanced section holds cover cache + shelves moved there", extras.hasAdvanced && !extras.hasCoversSec && !extras.hasShelvesSec, JSON.stringify(extras));
   check("hidden: /hidden in library search opens section", extras.hiddenOpened === true, JSON.stringify(extras));
+  const round2 = await evaluate(cdp, `(async () => {
+    const noSelects = document.querySelectorAll('select').length === 0;
+    const swatches = document.querySelectorAll('.color-swatch-btn').length;
+    const pillBelow = (() => {
+      const foot = document.querySelector('#side-foot');
+      if (!foot) return false;
+      const actions = foot.querySelector('.side-foot-actions');
+      const pill = foot.querySelector('#server-pill');
+      if (!actions || !pill) return false;
+      return actions.compareDocumentPosition(pill) & Node.DOCUMENT_POSITION_FOLLOWING ? true : pill.compareDocumentPosition(actions) & Node.DOCUMENT_POSITION_PRECEDING ? false : foot.lastElementChild === pill;
+    })();
+    const footOrder = [...document.querySelectorAll('#side-foot > *')].map(el => el.id || el.className).join('|');
+    const libFieldBtn = !!document.querySelector('#lib-q-field.select-btn');
+    const shelfBtn = !!document.querySelector('#lib-shelf.select-btn');
+    return { noSelects, swatches, pillBelow, footOrder, libFieldBtn, shelfBtn };
+  })()`);
+  check("dropdowns: no native <select> left (all rounded pill buttons)", round2.noSelects && round2.libFieldBtn && round2.shelfBtn, JSON.stringify(round2));
+  check("sidebar footer: server pill below theme/settings icons", round2.pillBelow === true, JSON.stringify(round2));
+  check("custom scheme: design-system swatch buttons for the colour wheel", round2.swatches === 3, JSON.stringify(round2));
 
   const rtl = await evaluate(cdp, `(async () => {
     // Preview-mode stub: get_reader_pages returns undefined outside Tauri,
@@ -260,6 +279,21 @@ let proc = null;
     };
   })()`);
   check("library: open-book continue button only on unread covers", cont.count === 1 && !cont.finishedHasBtn && cont.iconOk, JSON.stringify(cont));
+  const bm = await evaluate(cdp, `(() => {
+    S.manga = { id: 1, title: "Smoke" };
+    S.chapters = [{ id: 42, name: "Ch 42", read: false, lastPage: 0, bookmark: 1780000000, number: 42 }, { id: 41, name: "Ch 41", read: true, lastPage: 0, bookmark: 0, number: 41 }];
+    S.bookmarkedOnly = false; S.chapterQuery = "";
+    renderManga();
+    const dup = document.querySelectorAll('.bm-mark').length;
+    const toggle = document.querySelector('#m-bm-only');
+    const isPill = !!toggle && toggle.classList.contains('pill-toggle') && toggle.tagName === 'BUTTON';
+    if (toggle) toggle.click();
+    const onlyMarked = document.querySelectorAll('.chapter-row.bookmarked').length;
+    const onlyTotal = document.querySelectorAll('.chapter-row').length;
+    return { dup, isPill, onlyMarked, onlyTotal, bmState: S.bookmarkedOnly };
+  })()`);
+  check("manga page: no duplicate bookmark glyph beside chapter title", bm.dup === 0, JSON.stringify(bm));
+  check("manga page: Bookmarked only is a pill toggle (filters to bookmarked)", bm.isPill && bm.bmState === true && bm.onlyMarked === 1 && bm.onlyTotal === 1, JSON.stringify(bm));
   console.log(failures === 0 ? "\nSMOKE TEST ALL PASSED" : `\nSMOKE TEST ${failures} FAILURE(S)`);
   process.exitCode = failures === 0 ? 0 : 1;
 })().catch((e) => {
