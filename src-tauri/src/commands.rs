@@ -1079,13 +1079,6 @@ pub async fn remove_store(state: State<'_, Arc<S>>, url: String) -> CmdResult<()
 // ---- server management ----
 
 #[tauri::command]
-pub async fn get_server_status(state: State<'_, Arc<S>>) -> CmdResult<ServerDto> {
-    let st = state.inner().clone();
-    st.srv.check();
-    Ok(ServerDto::from_manager(&st.srv, st.manage_server.load(AO::SeqCst)))
-}
-
-#[tauri::command]
 pub async fn server_install(state: State<'_, Arc<S>>) -> CmdResult<()> {
     let st = state.inner().clone();
     st.srv.install();
@@ -1115,13 +1108,6 @@ pub async fn server_restart(state: State<'_, Arc<S>>) -> CmdResult<()> {
 }
 
 // ---- sync (managed Syncthing) management ----
-
-#[tauri::command]
-pub async fn get_sync_status(state: State<'_, Arc<S>>) -> CmdResult<SyncDto> {
-    let st = state.inner().clone();
-    st.sync_m.check();
-    Ok(SyncDto::from_manager(&st.sync_m, st.sync_enabled.load(AO::SeqCst), &state::sync_scope_view(&st)))
-}
 
 #[tauri::command]
 pub async fn sync_set_scope(state: State<'_, Arc<S>>, mode: String, extension: String, selected: Vec<String>) -> CmdResult<SyncDto> {
@@ -1360,69 +1346,9 @@ pub async fn save_nav_settings(state: State<'_, Arc<S>>, order: Vec<String>, hid
 
 
 // ---- trackers ----
-
-#[tauri::command]
-pub async fn tracker_search(state: State<'_, Arc<S>>, manga_id: i64, service: String, query: String) -> CmdResult<Vec<serde_json::Value>> {
-    let st = state.inner().clone();
-    run_blocking(move || {
-        let token = st.db().tracker_token(&service).unwrap_or_default();
-        let title = st.db().manga(manga_id).map(|m| m.title).unwrap_or_default();
-        let q = if query.trim().is_empty() { title } else { query };
-        let hits = crate::trackers::search(&service, &token, &q)?;
-        Ok(hits
-            .iter()
-            .map(|h| {
-                serde_json::json!({
-                    "id": h.id, "title": h.title,
-                    "cover": h.cover.clone().unwrap_or_default(),
-                    "chapters": h.chapters,
-                })
-            })
-            .collect())
-    })
-    .await
-}
-
-#[tauri::command]
-pub async fn tracker_link(state: State<'_, Arc<S>>, manga_id: i64, service: String, remote_id: String, remote_title: String) -> CmdResult<()> {
-    let st = state.inner().clone();
-    let st2 = st.clone();
-    let svc = service.clone();
-    run_blocking(move || {
-        let st = st2;
-        st.db().set_tracker_link(manga_id, &svc, &remote_id, &remote_title);
-        Ok(())
-    })
-    .await?;
-    state::push_tracker_progress(&st, manga_id);
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn tracker_links(state: State<'_, Arc<S>>, manga_id: i64) -> CmdResult<serde_json::Value> {
-    let st = state.inner().clone();
-    run_blocking(move || {
-        let db = st.db();
-        let mut out = serde_json::Map::new();
-        for (svc, _) in crate::trackers::services() {
-            if let Some((rid, rt)) = db.tracker_link(manga_id, svc) {
-                out.insert(svc.to_string(), serde_json::json!({ "id": rid, "title": rt }));
-            }
-        }
-        Ok(serde_json::Value::Object(out))
-    })
-    .await
-}
-
-#[tauri::command]
-pub async fn tracker_unlink(state: State<'_, Arc<S>>, manga_id: i64, service: String) -> CmdResult<()> {
-    let st = state.inner().clone();
-    run_blocking(move || {
-        st.db().clear_tracker_link(manga_id, &service);
-        Ok(())
-    })
-    .await
-}
+// Only token validation is exposed: series↔tracker linking happens outside
+// the UI (links, if any, arrive via restored backups), and progress is
+// pushed automatically by `state::push_tracker_progress`.
 
 #[tauri::command]
 pub async fn tracker_whoami(_state: State<'_, Arc<S>>, service: String, token: String) -> CmdResult<String> {

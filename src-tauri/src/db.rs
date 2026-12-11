@@ -1042,10 +1042,6 @@ impl Db {
         );
     }
 
-    pub fn clear_tracker_link(&self, manga_id: i64, service: &str) {
-        let _ = self.0.execute("DELETE FROM tracker_link WHERE manga_id=? AND service=?", params![manga_id, service]);
-    }
-
     /// Migration: re-point a series at a different source entry (new source + key),
     /// carrying library membership, category, progress, bookmarks, reader settings
     /// and tracker links over. Chapter rows are matched by number-or-name in
@@ -1224,10 +1220,6 @@ impl Db {
         vec![]
     }
 
-    pub fn canonical_manga_id_from_canon(&self, canon: &str) -> Option<i64> {
-        let (src, title) = canon.split_once('\u{1}')?;
-        self.canonical_manga_id(src, title)
-    }
     pub fn sync_apply_read(&self, chapter_id: i64, read: bool, ts: i64) {
         let _ = self.0.execute(
             "UPDATE chapter SET read=?, last_page=CASE WHEN ?=1 THEN last_page ELSE 0 END, read_at=? WHERE id=?",
@@ -1627,7 +1619,8 @@ mod tests {
         let chs = db.chapters(a);
         db.set_progress(chs[0].id, 1, true);
         assert_eq!(db.read_chapter_count(a), 1);
-        db.clear_tracker_link(a, "anilist");
+        // (no unlink API — links are only cleared by deleting the series row)
+        db.0.execute("DELETE FROM tracker_link WHERE manga_id=? AND service=?", rusqlite::params![a, "anilist"]).unwrap();
         assert!(db.tracker_link(a, "anilist").is_none());
         db.set_tracker_token("anilist", "   ");
         assert!(db.tracker_token("anilist").is_none());

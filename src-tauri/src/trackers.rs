@@ -4,10 +4,10 @@
 //! developer settings) into Settings; the app never sees your password and there
 //! is no OAuth redirect dance. The token is stored in the local settings table.
 //!
-//! Mapping a series to a tracker entry is manual-first: search by title, pick the
-//! result, and the remote id is stored per series. Once linked, reading progress
-//! is reported automatically, and the tracker can be searched again at any time
-//! to fix a wrong match.
+//! Series may carry a stored link to a tracker entry (`tracker_link` table,
+//! e.g. restored from a backup); once linked, reading progress is reported
+//! automatically. There is no in-app search-and-link UI — only token
+//! validation (`whoami`) is exposed to the frontend.
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use std::sync::OnceLock;
@@ -30,15 +30,6 @@ fn kitsu(token: &str, method: reqwest::Method, path: &str, body: Option<Value>) 
         req = req.json(&b);
     }
     Ok(req.send()?.error_for_status()?.json()?)
-}
-
-/// A tracker search hit.
-#[derive(Clone, Debug, Default)]
-pub struct Hit {
-    pub id: String,
-    pub title: String,
-    pub cover: Option<String>,
-    pub chapters: i64,
 }
 
 /// One linked entry's progress as reported by the tracker.
@@ -90,86 +81,6 @@ fn mal(token: &str, method: reqwest::Method, path: &str, json_body: Option<Value
         req = req.json(&b);
     }
     Ok(req.send()?.error_for_status()?.json()?)
-}
-
-fn urlenc(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
-            _ => out.push_str(&format!("%{:02X}", b)),
-        }
-    }
-    out
-}
-
-
-pub fn search(service: &str, token: &str, query: &str) -> Result<Vec<Hit>> {
-    if token.trim().is_empty() {
-        return Err(anyhow!("no token configured"));
-    }
-    match service {
-        ANILIST => {
-            let d = anilist(
-                token,
-                "query($q: String) { Page(perPage: 20) { media(search: $q, type: MANGA) { id title { romaji english native } coverImage { large } chapters } } }",
-                json!({ "q": query }),
-            )?;
-            Ok(d["Page"]["media"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|m| Hit {
-                    id: jstr(&m["id"]),
-                    title: {
-                        let t = &m["title"];
-                        let s = jstr(&t["english"]);
-                        if !s.is_empty() { s } else { let r = jstr(&t["romaji"]); if !r.is_empty() { r } else { jstr(&t["native"]) } }
-                    },
-                    cover: m["coverImage"]["large"].as_str().filter(|s| !s.is_empty()).map(String::from),
-                    chapters: m["chapters"].as_i64().unwrap_or(0),
-                })
-                .collect())
-        }
-        MAL => {
-            let d = mal(token, reqwest::Method::GET, &format!("/manga?q={}&limit=20", urlenc(query)), None)?;
-            Ok(d["data"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|n| {
-                    let m = &n["node"];
-                    Hit {
-                        id: jstr(&m["id"]),
-                        title: jstr(&m["title"]),
-                        cover: m["main_picture"]["medium"].as_str().filter(|s| !s.is_empty()).map(String::from),
-                        chapters: m["num_chapters"].as_i64().unwrap_or(0),
-                    }
-                })
-                .collect())
-        }
-        KITSU => {
-            let d = kitsu(token, reqwest::Method::GET, &format!("/manga?filter[text]={}&page[limit]=20", urlenc(query)), None)?;
-            Ok(d["data"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|m| {
-                    let a = &m["attributes"];
-                    Hit {
-                        id: jstr(&m["id"]),
-                        title: {
-                            let en = jstr(&a["titles"]["en"]);
-                            if !en.is_empty() { en } else { let r = jstr(&a["titles"]["en_jp"]); if !r.is_empty() { r } else { jstr(&a["canonicalTitle"]) } }
-                        },
-                        cover: a["posterImage"]["small"].as_str().filter(|s| !s.is_empty()).map(String::from),
-                        chapters: a["chapterCount"].as_i64().unwrap_or(0),
-                    }
-                })
-                .collect())
-        }
-        other => Err(anyhow!("unknown tracker {other}")),
-    }
 }
 
 pub fn read_progress(service: &str, token: &str, remote_id: &str) -> Result<Progress> {
@@ -269,19 +180,5 @@ pub fn whoami(service: &str, token: &str) -> Result<String> {
             Ok(jstr(&d["data"][0]["attributes"]["name"]))
         }
         other => Err(anyhow!("unknown tracker {other}")),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn urlenc_escapes() {
-        assert_eq!(urlenc("a b&c"), "a%20b%26c");
-        assert_eq!(urlenc("Frieren: Beyond"), "Frieren%3A%20Beyond");
-    }
-    #[test]
-    fn no_token_is_an_error() {
-        assert!(search(ANILIST, "", "x").is_err());
     }
 }

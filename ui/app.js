@@ -2090,7 +2090,7 @@ async function toggleReaderBookmark() {
 }
 
 
-/* ---- trackers ---- */
+// (tracker tokens are rendered in Settings; see TRACKER_SVCS below)
 const TRACKER_SVCS = [["anilist", "AniList"], ["mal", "MyAnimeList"], ["kitsu", "Kitsu"]];
 
 
