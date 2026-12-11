@@ -175,12 +175,9 @@ pub fn is_keiyoushi_store(url: &str) -> bool {
     u.split('/').any(|seg| seg == "keiyoushi" || seg.starts_with("keiyoushi."))
 }
 
-/// Stores present on the server that should be removed. As of 1.2.5 the
-/// reconcile never removes anything: Keiyoushi is the default store and is
-/// kept in whatever spelling the server already has.
-pub fn stores_to_remove(_stores: &[StoreInfo], _user_added: &[String]) -> Vec<String> {
-    vec![]
-}
+// Note: as of 1.2.5 the store reconcile never removes stores — Keiyoushi is
+// the default store and is kept in whatever spelling the server already has,
+// so there is deliberately no `stores_to_remove` helper.
 
 /// Repositories that should be (re-)added to the server: the user's own
 /// missing stores, plus the default Keiyoushi store whenever it is absent
@@ -377,9 +374,6 @@ mod tests {
             StoreInfo { name: "Keiyoushi".into(), url: "https://raw.githubusercontent.com/keiyoushi/extensions-source/repo/repo.json".into() },
             StoreInfo { name: "Mine".into(), url: "https://example.com/mine/index.min.json".into() },
         ];
-        // Keiyoushi is the default again: never removed, whatever spelling.
-        assert!(stores_to_remove(&present, &[]).is_empty());
-        assert!(stores_to_remove(&present, &["https://raw.githubusercontent.com/keiyoushi/extensions-source/repo/index.min.json".into()]).is_empty());
         // Missing user repositories are scheduled to be re-added; present ones are not.
         assert_eq!(stores_to_add(&["https://example.com/mine/index.min.json".into(), "https://example.com/gone/index.min.json".into()], &present), vec!["https://example.com/gone/index.min.json".to_string()]);
         assert!(stores_to_add(&["https://raw.githubusercontent.com/keiyoushi/extensions-source/repo/index.min.json".into()], &present).is_empty());

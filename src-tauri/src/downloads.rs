@@ -329,7 +329,6 @@ pub fn download_chapter(src: &dyn Source, mkey: &str, ckey: &str, mdir: &Path, d
 mod tests {
     use super::*;
     use crate::source::{ChapterEntry, Listing, MangaEntry};
-    use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
 
     #[test]
