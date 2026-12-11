@@ -116,7 +116,7 @@ let proc = null;
     return {
       segBtns,
       panelVisible: !!panel && panel.style.display !== 'none',
-      wheels: document.querySelectorAll('.color-wheel').length,
+      wheels: document.querySelectorAll('.color-swatch-btn').length,
       hexes: document.querySelectorAll('.color-hex').length,
       rgbInputs: document.querySelectorAll('[data-color-r], [data-color-g], [data-color-b]').length,
       hslInputs: document.querySelectorAll('[data-color-h], [data-color-s], [data-color-l]').length,
@@ -134,10 +134,23 @@ let proc = null;
     const hex = document.querySelector('[data-color-hex="tertiary"]');
     hex.value = '#3366cc'; hex.dispatchEvent(new Event('change', { bubbles: true }));
     await new Promise(r => setTimeout(r, 600));
-    const wheel = document.querySelector('[data-color-wheel="tertiary"]');
-    return { gold: document.documentElement.style.getPropertyValue('--gold'), wheelVal: wheel && wheel.value };
+    const sw = document.querySelector('[data-color-swatch="tertiary"]');
+    const popBtn = document.querySelector('[data-color-swatch="tertiary"]');
+    if (popBtn) popBtn.click();
+    await new Promise(r => setTimeout(r, 300));
+    const pop = document.querySelector('#color-pop');
+    const popNative = document.querySelectorAll('input[type="color"]').length;
+    const popW = pop ? pop.getBoundingClientRect().width : 0;
+    const popHex = pop ? pop.querySelector('[data-cp-hex]')?.textContent : '';
+    const before = document.documentElement.style.getPropertyValue('--gold');
+    if (pop) {
+      pop.querySelector('[data-cp-done]')?.click();
+      await new Promise(r => setTimeout(r, 200));
+    }
+    return { gold: document.documentElement.style.getPropertyValue('--gold'), swBg: sw && sw.style.background, popW, popHex, popNative, before };
   })()`);
-  check("custom scheme: tertiary hex change applies + syncs wheel", custom2.gold.toLowerCase() === '#3366cc' && custom2.wheelVal === '#3366cc', JSON.stringify(custom2));
+  check("custom scheme: tertiary hex change applies + syncs swatch", custom2.gold.toLowerCase() === '#3366cc' && custom2.swBg.includes('51, 102, 204'), JSON.stringify(custom2));
+  check("colour popover: compact in-app picker, no native colour dialog", custom2.popW > 0 && custom2.popW <= 280 && custom2.popNative === 0 && custom2.popHex.toLowerCase() === '#3366cc', JSON.stringify(custom2));
   const custom3 = await evaluate(cdp, `(async () => {
     document.querySelector('#set-icon-variant button[data-icon-variant="dark"]')?.click();
     await new Promise(r => setTimeout(r, 500));

@@ -613,16 +613,19 @@ function parseCustomColorsSetting(raw) {
     };
   } catch { return { ...DEFAULT_CUSTOM_COLORS }; }
 }
-/* One colour-picker row for the custom scheme: a native colour wheel
-   (input[type=color]) plus editable hex / RGB / HSL fields, all kept in
-   sync. Commits through `commit(role, hex)` — the appearance section. */
+/* One colour-picker row for the custom scheme: a swatch button that opens a
+   compact in-app picker popover (saturation/value square + hue bar) styled
+   with the design tokens — the native <input type="color"> dialog is NOT
+   used (its pop-down cannot be styled and renders oversized). Editable
+   hex / RGB / HSL fields sit alongside, all kept in sync. Commits through
+   `commit(role, hex)` — the appearance section. */
 function colorPickerHtml(role, label, hex) {
   const [r, g, b] = hexToRgb(hex);
   const [h, s, l] = hslOf(hex);
   const kind = (name, inputs) => `<span class="color-kind-wrap"><span class="color-kind">${name}</span><span class="color-kind-inputs">${inputs}</span></span>`;
   return `<div class="field color-field" data-color-role="${role}">
     <label>${esc(label)}</label>
-    <span class="color-swatch-wrap"><input type="color" class="color-wheel" data-color-wheel="${role}" value="${hex}" aria-label="${esc(label)} colour wheel"><button type="button" class="color-swatch-btn" data-color-swatch="${role}" style="background:${esc(hex)}" aria-label="${esc(label)} colour (opens colour picker)"></button></span>
+    <button type="button" class="color-swatch-btn" data-color-swatch="${role}" style="background:${esc(hex)}" aria-label="${esc(label)} colour (opens colour picker)" aria-haspopup="dialog"></button>
     ${kind("Hex", `<input type="text" class="color-hex" data-color-hex="${role}" value="${hex}" spellcheck="false" aria-label="${esc(label)} hex">`)}
     ${kind("RGB", `<input type="number" min="0" max="255" class="color-r" data-color-r="${role}" value="${r}" aria-label="${esc(label)} red">
       <input type="number" min="0" max="255" class="color-g" data-color-g="${role}" value="${g}" aria-label="${esc(label)} green">
@@ -632,10 +635,81 @@ function colorPickerHtml(role, label, hex) {
       <input type="number" min="0" max="100" class="color-l" data-color-l="${role}" value="${l}" aria-label="${esc(label)} lightness">`)}
   </div>`;
 }
+function hsvToRgb(h, s, v) {
+  s /= 100; v /= 100;
+  const c = v * s, x = c * (1 - Math.abs(((h / 60) % 2) - 1)), m = v - c;
+  let rgb = [0, 0, 0];
+  if (h < 60) rgb = [c, x, 0]; else if (h < 120) rgb = [x, c, 0];
+  else if (h < 180) rgb = [0, c, x]; else if (h < 240) rgb = [0, x, c];
+  else if (h < 300) rgb = [x, 0, c]; else rgb = [c, 0, x];
+  return rgb.map((t) => Math.round((t + m) * 255));
+}
+function rgbToHsv(r, g, b) {
+  r /= 255; g /= 255; b /= 255;
+  const max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min;
+  let h = 0;
+  if (d !== 0) {
+    if (max === r) h = (g - b) / d + (g < b ? 6 : 0);
+    else if (max === g) h = (b - r) / d + 2;
+    else h = (r - g) / d + 4;
+    h *= 60;
+  }
+  return [Math.round(h), Math.round(max === 0 ? 0 : (d / max) * 100), Math.round(max * 100)];
+}
+function closeColorPop() { $("#color-pop")?.remove(); }
+function openColorPop(anchor, role, label, commit) {
+  closeColorPop();
+  const [h0, s0, v0] = rgbToHsv(...hexToRgb(customColors()[role]));
+  const pop = document.createElement("div");
+  pop.className = "color-pop";
+  pop.id = "color-pop";
+  pop.dataset.role = role;
+  pop.innerHTML = `
+    <div class="color-pop-head"><span>${esc(label)}</span><span class="color-pop-hex code" data-cp-hex></span></div>
+    <div class="color-sv" data-cp-sv><div class="color-sv-thumb" data-cp-sv-thumb></div></div>
+    <div class="color-hue" data-cp-hue><div class="color-hue-thumb" data-cp-hue-thumb></div></div>
+    <div class="color-pop-foot"><button type="button" class="btn small" data-cp-done>Done</button></div>`;
+  document.body.appendChild(pop);
+  const sv = pop.querySelector("[data-cp-sv]");
+  const svThumb = pop.querySelector("[data-cp-sv-thumb]");
+  const hue = pop.querySelector("[data-cp-hue]");
+  const hueThumb = pop.querySelector("[data-cp-hue-thumb]");
+  const hexOut = pop.querySelector("[data-cp-hex]");
+  let [h, s, v] = [h0, s0, v0];
+  const paint = () => {
+    sv.style.background = `linear-gradient(to top, #000, transparent), linear-gradient(to right, #fff, ${rgbToHex(...hsvToRgb(h, 100, 100))})`;
+    svThumb.style.left = `${s}%`; svThumb.style.top = `${100 - v}%`;
+    hueThumb.style.left = `${(h / 360) * 100}%`;
+    hexOut.textContent = rgbToHex(...hsvToRgb(h, s, v));
+  };
+  const apply = () => {
+    const hex = rgbToHex(...hsvToRgb(h, s, v));
+    paint(); commit(role, hex); syncColorPicker(role, hex);
+  };
+  const dragger = (el, onMove) => (e) => {
+    e.preventDefault(); e.stopPropagation();
+    const move = (ev) => {
+      const r = el.getBoundingClientRect();
+      onMove(Math.max(0, Math.min(1, (ev.clientX - r.left) / (r.width || 1))), Math.max(0, Math.min(1, (ev.clientY - r.top) / (r.height || 1))));
+    };
+    move(e);
+    const up = () => { document.removeEventListener("pointermove", move); document.removeEventListener("pointerup", up); };
+    document.addEventListener("pointermove", move);
+    document.addEventListener("pointerup", up);
+  };
+  sv.addEventListener("pointerdown", dragger(sv, (x, y) => { s = Math.round(x * 100); v = Math.round((1 - y) * 100); apply(); }));
+  hue.addEventListener("pointerdown", dragger(hue, (x) => { h = Math.round(x * 360) % 360; apply(); }));
+  pop.querySelector("[data-cp-done]").addEventListener("click", (e) => { e.stopPropagation(); closeColorPop(); });
+  pop.addEventListener("mousedown", (e) => e.stopPropagation());
+  paint();
+  const r = anchor.getBoundingClientRect();
+  const pw = 232, ph = pop.offsetHeight || 210;
+  pop.style.left = `${Math.max(8, Math.min(r.left, innerWidth - pw - 8))}px`;
+  pop.style.top = `${Math.min(r.bottom + 6, innerHeight - ph - 8)}px`;
+}
 function syncColorPicker(role, hex) {
   const host = $(`[data-color-role="${role}"]`);
   if (!host) return;
-  const wheel = host.querySelector("[data-color-wheel]"); if (wheel) wheel.value = hex;
   const sw = host.querySelector("[data-color-swatch]"); if (sw) sw.style.background = hex;
   const hx = host.querySelector("[data-color-hex]"); if (hx && document.activeElement !== hx) hx.value = hex;
   const [r, g, b] = hexToRgb(hex), [h, s, l] = hslOf(hex);
@@ -644,13 +718,16 @@ function syncColorPicker(role, hex) {
   set("[data-color-h]", h); set("[data-color-s]", s); set("[data-color-l]", l);
 }
 function bindColorPickers(root, commit) {
-  root.querySelectorAll("[data-color-wheel]").forEach((wheel) => {
-    wheel.addEventListener("input", () => { const role = wheel.dataset.colorWheel; commit(role, wheel.value); syncColorPicker(role, wheel.value); });
-  });
-  // Visible swatch button opens the (visually hidden) native picker, so the
-  // control itself follows the design system instead of the browser's box.
+  // Swatch button opens the compact in-app picker popover (design tokens,
+  // 232px wide) — never the oversized native colour dialog.
   root.querySelectorAll("[data-color-swatch]").forEach((sw) => {
-    sw.addEventListener("click", () => { root.querySelector(`[data-color-wheel="${sw.dataset.colorSwatch}"]`)?.click(); });
+    sw.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const role = sw.dataset.colorSwatch;
+      if ($("#color-pop")?.dataset.role === role) { closeColorPop(); return; }
+      const label = sw.closest("[data-color-role]")?.querySelector("label")?.textContent || role;
+      openColorPop(sw, role, label, commit);
+    });
   });
   root.querySelectorAll("[data-color-hex]").forEach((inp) => {
     inp.addEventListener("change", () => {
@@ -897,6 +974,8 @@ function bindSelectBtn(btn, onChange) {
 document.addEventListener("mousedown", (e) => {
   const m = $("#ctx-menu");
   if (m && !m.contains(e.target)) closeMenu();
+  const cp = $("#color-pop");
+  if (cp && !cp.contains(e.target) && !e.target.closest?.("[data-color-swatch]")) closeColorPop();
 });
 
 /* ---- server pill ---- */
