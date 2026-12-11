@@ -13,13 +13,17 @@ impl Db {
         c.execute_batch(
             "PRAGMA foreign_keys=ON;
              CREATE TABLE manga(id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, description TEXT DEFAULT '', author TEXT DEFAULT '', artist TEXT DEFAULT '', genres TEXT DEFAULT '', status TEXT DEFAULT '', favorite INTEGER DEFAULT 0, added_at INTEGER DEFAULT 0, category_id INTEGER DEFAULT 0, auto_download INTEGER DEFAULT 1, hidden INTEGER DEFAULT 0, lib_order INTEGER DEFAULT 0, UNIQUE(source,key));
-             CREATE TABLE chapter(id INTEGER PRIMARY KEY, manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, key TEXT NOT NULL, name TEXT NOT NULL, number REAL DEFAULT -1, scanlator TEXT DEFAULT '', date INTEGER DEFAULT 0, ord INTEGER DEFAULT 0, read INTEGER DEFAULT 0, last_page INTEGER DEFAULT 0, read_at INTEGER DEFAULT 0, bookmark INTEGER DEFAULT 0, first_seen INTEGER DEFAULT 0, UNIQUE(manga_id,key));
+             CREATE TABLE chapter(id INTEGER PRIMARY KEY, manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, key TEXT NOT NULL, name TEXT NOT NULL, number REAL DEFAULT -1, scanlator TEXT DEFAULT '', date INTEGER DEFAULT 0, ord INTEGER DEFAULT 0, read INTEGER DEFAULT 0, last_page INTEGER DEFAULT 0, read_at INTEGER DEFAULT 0, bookmark INTEGER DEFAULT 0, first_seen INTEGER DEFAULT 0, progress_secs INTEGER DEFAULT 0, duration_secs INTEGER DEFAULT 0, UNIQUE(manga_id,key));
              CREATE TABLE category(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, sort_order INTEGER DEFAULT 0);
              CREATE TABLE settings(k TEXT PRIMARY KEY, v TEXT);
              CREATE TABLE manga_reader(manga_id INTEGER PRIMARY KEY REFERENCES manga(id) ON DELETE CASCADE, mode TEXT NOT NULL, rtl INTEGER NOT NULL, dual INTEGER NOT NULL);
+             CREATE TABLE novel_reader(manga_id INTEGER PRIMARY KEY REFERENCES manga(id) ON DELETE CASCADE, font_size INTEGER DEFAULT 0, line_height REAL DEFAULT 0, width INTEGER DEFAULT 0);
              CREATE TABLE sources(id TEXT PRIMARY KEY, name TEXT NOT NULL, lang TEXT NOT NULL);
              CREATE TABLE tracker_link(manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, service TEXT NOT NULL, remote_id TEXT NOT NULL, remote_title TEXT DEFAULT '', PRIMARY KEY(manga_id, service));
              CREATE TABLE IF NOT EXISTS user_stores(url TEXT PRIMARY KEY, added_at INTEGER DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS ln_repositories(url TEXT PRIMARY KEY, enabled INTEGER DEFAULT 1, added_at INTEGER DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS ln_repo_cache(url TEXT PRIMARY KEY, json TEXT, fetched_at INTEGER DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS ln_plugins(id TEXT PRIMARY KEY, name TEXT, site TEXT, lang TEXT, version TEXT, url TEXT, icon_url TEXT, custom_js TEXT, custom_css TEXT, repo_url TEXT, installed_at INTEGER DEFAULT 0);
              CREATE TABLE IF NOT EXISTS sync_ts(kind TEXT NOT NULL, entity TEXT NOT NULL, field TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY(kind,entity,field));
              CREATE TABLE IF NOT EXISTS sync_tombs(kind TEXT NOT NULL, entity TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY(kind,entity));",
         )
@@ -75,6 +79,11 @@ pub struct LibManga {
     pub date_fetched: i64,
     /// Manual (drag & drop) library position; 0 = never placed manually.
     pub lib_order: i64,
+    /// Series kind derived from the source-id prefix (manga|novel|anime).
+    pub kind: String,
+    /// Source id (for kind derivation in DTOs that lack a manga row).
+    #[allow(dead_code)]
+    pub source: String,
 }
 
 #[derive(Clone, Debug)]
@@ -87,6 +96,10 @@ pub struct Chapter {
     pub read: bool,
     pub last_page: i64,
     pub bookmark: bool,
+    /// Watched position in seconds (anime episodes); 0 = unknown.
+    pub progress_secs: i64,
+    /// Episode runtime in seconds; 0 = unknown.
+    pub duration_secs: i64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -326,6 +339,35 @@ impl Db {
         if !has_related {
             c.execute("ALTER TABLE manga ADD COLUMN related TEXT DEFAULT ''", [])?;
         }
+        // anime episode progress (seconds watched + runtime), additive like the rest
+        for (table, col, ddl) in [
+            ("chapter", "progress_secs", "ALTER TABLE chapter ADD COLUMN progress_secs INTEGER DEFAULT 0"),
+            ("chapter", "duration_secs", "ALTER TABLE chapter ADD COLUMN duration_secs INTEGER DEFAULT 0"),
+        ] {
+            let has: bool = c
+                .prepare(&format!("PRAGMA table_info({table})"))
+                .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(1)).map(|it| it.filter_map(|r| r.ok()).collect::<Vec<_>>()))
+                .map(|names| names.iter().any(|n| n == col))
+                .unwrap_or(false);
+            if !has {
+                c.execute(ddl, [])?;
+            }
+        }
+        // light-novel plugin repositories / installs / listing cache + per-series
+        // novel-reader overrides (font size, line height, measure)
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS ln_repositories(
+               url TEXT PRIMARY KEY, enabled INTEGER DEFAULT 1, added_at INTEGER DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS ln_repo_cache(
+               url TEXT PRIMARY KEY, json TEXT, fetched_at INTEGER DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS ln_plugins(
+               id TEXT PRIMARY KEY, name TEXT, site TEXT, lang TEXT, version TEXT,
+               url TEXT, icon_url TEXT, custom_js TEXT, custom_css TEXT,
+               repo_url TEXT, installed_at INTEGER DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS novel_reader(
+               manga_id INTEGER PRIMARY KEY REFERENCES manga(id) ON DELETE CASCADE,
+               font_size INTEGER DEFAULT 0, line_height REAL DEFAULT 0, width INTEGER DEFAULT 0);",
+        )?;
         let db = Self(c);
         // Collapse any series that was stored twice under different source keys
         // (Suwayomi hands out a new internal id on each uncached fetch).
@@ -641,7 +683,8 @@ impl Db {
                COALESCE((SELECT MAX(read_at) FROM chapter c WHERE c.manga_id=m.id),0),
                COALESCE((SELECT MAX(date) FROM chapter c WHERE c.manga_id=m.id),0),
                {fetched_expr},
-               {order_expr}
+               {order_expr},
+               COALESCE(m.source,'')
              FROM manga m WHERE m.favorite=1"
         );
         let mut st = match self.0.prepare(&sql) {
@@ -650,7 +693,8 @@ impl Db {
         };
         let rows: Vec<LibManga> = st
             .query_map([], |r| {
-                Ok(LibManga { id: r.get(0)?, title: r.get(1)?, cover: r.get(2)?, added: r.get(3)?, author: r.get(4)?, artist: r.get(5)?, genres: r.get(6)?, unread: r.get(7)?, total: r.get(8)?, last_read: r.get(9)?, latest_chapter: r.get(10)?, date_fetched: r.get(11)?, lib_order: r.get(12)? })
+                let source: String = r.get(13).unwrap_or_default();
+                Ok(LibManga { id: r.get(0)?, title: r.get(1)?, cover: r.get(2)?, added: r.get(3)?, author: r.get(4)?, artist: r.get(5)?, genres: r.get(6)?, unread: r.get(7)?, total: r.get(8)?, last_read: r.get(9)?, latest_chapter: r.get(10)?, date_fetched: r.get(11)?, lib_order: r.get(12)?, kind: crate::source::kind_of(&source).to_string(), source })
             })
             .map(|it| it.filter_map(|x| x.ok()).collect())
             .unwrap_or_default();
@@ -788,11 +832,31 @@ impl Db {
     /// Chapter rows first seen after `since` (unix seconds), oldest last-seen first.
     /// Used by auto-download: a chapter counts as *new* only when this build saw it
     /// for the first time after the previous library update ran.
+    /// Anime progress columns present? (Real DBs are migrated in `Db::open`;
+    /// minimal test schemas may not be — same tolerance as `hidden`.)
+    fn has_episode_progress_columns(&self) -> bool {
+        self.0
+            .prepare("PRAGMA table_info(chapter)")
+            .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(1)).map(|it| it.filter_map(|r| r.ok()).collect::<Vec<_>>()))
+            .map(|names| names.iter().any(|n| n == "progress_secs"))
+            .unwrap_or(false)
+    }
+
+    fn chapter_exprs(&self) -> (String, String) {
+        if self.has_episode_progress_columns() {
+            ("COALESCE(progress_secs,0)".into(), "COALESCE(duration_secs,0)".into())
+        } else {
+            ("0".into(), "0".into())
+        }
+    }
+
     pub fn new_chapters_since(&self, manga_id: i64, since: i64) -> Vec<Chapter> {
-        let mut st = match self.0.prepare(
-            "SELECT id,key,name,scanlator,date,read,last_page,bookmark FROM chapter
-             WHERE manga_id=? AND first_seen>? ORDER BY ord ASC",
-        ) {
+        let (p_expr, d_expr) = self.chapter_exprs();
+        let sql = format!(
+            "SELECT id,key,name,scanlator,date,read,last_page,bookmark,{p_expr},{d_expr} FROM chapter
+             WHERE manga_id=? AND first_seen>? ORDER BY ord ASC"
+        );
+        let mut st = match self.0.prepare(&sql) {
             Ok(s) => s,
             Err(_) => return vec![],
         };
@@ -805,23 +869,140 @@ impl Db {
             read: r.get::<_, i64>(5)? != 0,
             last_page: r.get(6)?,
             bookmark: r.get::<_, i64>(7)? != 0,
+            progress_secs: r.get(8).unwrap_or(0),
+            duration_secs: r.get(9).unwrap_or(0),
         }))
         .map(|it| it.filter_map(|x| x.ok()).collect())
         .unwrap_or_default()
     }
 
     pub fn chapters(&self, manga_id: i64) -> Vec<Chapter> {
-        let mut st = match self.0.prepare(
-            "SELECT id,key,name,scanlator,date,read,last_page,bookmark FROM chapter WHERE manga_id=? ORDER BY ord ASC",
-        ) {
+        let (p_expr, d_expr) = self.chapter_exprs();
+        let sql = format!("SELECT id,key,name,scanlator,date,read,last_page,bookmark,{p_expr},{d_expr} FROM chapter WHERE manga_id=? ORDER BY ord ASC");
+        let mut st = match self.0.prepare(&sql) {
             Ok(s) => s,
             Err(_) => return vec![],
         };
         st.query_map([manga_id], |r| {
-            Ok(Chapter { id: r.get(0)?, key: r.get(1)?, name: r.get(2)?, scanlator: r.get(3)?, date: r.get(4)?, read: r.get::<_, i64>(5)? != 0, last_page: r.get(6)?, bookmark: r.get::<_, i64>(7)? != 0 })
+            Ok(Chapter { id: r.get(0)?, key: r.get(1)?, name: r.get(2)?, scanlator: r.get(3)?, date: r.get(4)?, read: r.get::<_, i64>(5)? != 0, last_page: r.get(6)?, bookmark: r.get::<_, i64>(7)? != 0, progress_secs: r.get(8).unwrap_or(0), duration_secs: r.get(9).unwrap_or(0) })
         })
         .map(|it| it.filter_map(|x| x.ok()).collect())
         .unwrap_or_default()
+    }
+
+    /// Saves watched position for an anime episode (seconds). Marks the
+    /// episode read at ≥90% of a known duration, mirroring `set_progress`.
+    pub fn set_episode_progress(&self, chapter_id: i64, secs: i64, duration_secs: i64, ended: bool) {
+        let t = now();
+        let read = ended || (duration_secs > 0 && secs * 10 >= duration_secs * 9);
+        if self.has_episode_progress_columns() {
+            let _ = self.0.execute(
+                "UPDATE chapter SET progress_secs=?, duration_secs=CASE WHEN ?>0 THEN ? ELSE duration_secs END,
+                 read=CASE WHEN ?=1 THEN 1 ELSE read END, read_at=? WHERE id=?",
+                params![secs.max(0), duration_secs.max(0), duration_secs.max(0), read as i64, t, chapter_id],
+            );
+        }
+        if read {
+            self.sync_set_ts(&chapter_id.to_string(), "read", t);
+        }
+    }
+
+    // ---------- novel reader settings ----------
+
+    /// Per-series novel-reader overrides: (font_size px, line_height, width px); 0 = default.
+    pub fn novel_reader(&self, manga_id: i64) -> Option<(i64, f64, i64)> {
+        self.0
+            .query_row("SELECT font_size,line_height,width FROM novel_reader WHERE manga_id=?", [manga_id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?, r.get::<_, i64>(2)?))
+            })
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn set_novel_reader(&self, manga_id: i64, font_size: i64, line_height: f64, width: i64) {
+        let _ = self.0.execute(
+            "INSERT INTO novel_reader(manga_id,font_size,line_height,width) VALUES(?,?,?,?)
+             ON CONFLICT(manga_id) DO UPDATE SET font_size=excluded.font_size, line_height=excluded.line_height, width=excluded.width",
+            params![manga_id, font_size, line_height, width],
+        );
+    }
+
+    // ---------- light-novel repositories / plugins ----------
+
+    pub fn ln_repositories(&self) -> Vec<(String, bool)> {
+        let Ok(mut st) = self.0.prepare("SELECT url,enabled FROM ln_repositories ORDER BY added_at ASC, url ASC") else {
+            return vec![];
+        };
+        st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)))
+            .map(|it| it.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn add_ln_repository(&self, url: &str) {
+        let u = url.trim();
+        if !u.is_empty() {
+            let _ = self.0.execute(
+                "INSERT INTO ln_repositories(url,enabled,added_at) VALUES(?,1,?) ON CONFLICT(url) DO NOTHING",
+                params![u, now()],
+            );
+        }
+    }
+
+    pub fn remove_ln_repository(&self, url: &str) {
+        let _ = self.0.execute("DELETE FROM ln_repositories WHERE url=?", [url.trim()]);
+    }
+
+    pub fn set_ln_repository_enabled(&self, url: &str, enabled: bool) {
+        let _ = self.0.execute("UPDATE ln_repositories SET enabled=? WHERE url=?", params![enabled as i64, url.trim()]);
+    }
+
+    pub fn ln_repo_cached(&self, url: &str) -> Option<String> {
+        self.0.query_row("SELECT json FROM ln_repo_cache WHERE url=?", [url], |r| r.get(0)).optional().ok().flatten()
+    }
+
+    pub fn set_ln_repo_cache(&self, url: &str, json: &str) {
+        let _ = self.0.execute(
+            "INSERT INTO ln_repo_cache(url,json,fetched_at) VALUES(?,?,?) ON CONFLICT(url) DO UPDATE SET json=excluded.json, fetched_at=excluded.fetched_at",
+            params![url, json, now()],
+        );
+    }
+
+    /// Installed LN plugins: (id, name, site, lang, version, url, icon_url, repo_url).
+    pub fn ln_plugins(&self) -> Vec<(String, String, String, String, String, String, String, String)> {
+        let Ok(mut st) = self.0.prepare("SELECT id,name,site,lang,version,url,icon_url,repo_url FROM ln_plugins ORDER BY name ASC") else {
+            return vec![];
+        };
+        st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0).unwrap_or_default(),
+                r.get::<_, String>(1).unwrap_or_default(),
+                r.get::<_, String>(2).unwrap_or_default(),
+                r.get::<_, String>(3).unwrap_or_default(),
+                r.get::<_, String>(4).unwrap_or_default(),
+                r.get::<_, String>(5).unwrap_or_default(),
+                r.get::<_, String>(6).unwrap_or_default(),
+                r.get::<_, String>(7).unwrap_or_default(),
+            ))
+        })
+        .map(|it| it.filter_map(|r| r.ok()).collect())
+        .unwrap_or_default()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_ln_plugin(&self, id: &str, name: &str, site: &str, lang: &str, version: &str, url: &str, icon_url: &str, custom_js: &str, custom_css: &str, repo_url: &str) {
+        let _ = self.0.execute(
+            "INSERT INTO ln_plugins(id,name,site,lang,version,url,icon_url,custom_js,custom_css,repo_url,installed_at)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?)
+             ON CONFLICT(id) DO UPDATE SET name=excluded.name, site=excluded.site, lang=excluded.lang,
+               version=excluded.version, url=excluded.url, icon_url=excluded.icon_url,
+               custom_js=excluded.custom_js, custom_css=excluded.custom_css, repo_url=excluded.repo_url",
+            params![id, name, site, lang, version, url, icon_url, custom_js, custom_css, repo_url, now()],
+        );
+    }
+
+    pub fn delete_ln_plugin(&self, id: &str) {
+        let _ = self.0.execute("DELETE FROM ln_plugins WHERE id=?", [id]);
     }
 
     pub fn set_progress(&self, chapter_id: i64, page: i64, read: bool) {

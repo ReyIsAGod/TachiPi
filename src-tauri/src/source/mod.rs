@@ -2,8 +2,36 @@
 use anyhow::Result;
 use std::sync::OnceLock;
 
+pub mod jellyfin;
+pub mod lnreader;
 pub mod mangadex;
 pub mod suwayomi;
+
+/// Series kind derived from the source-id prefix (no `kind` column needed):
+/// `lnreader:<pluginId>` → light novel, `anime:<sid>` → anime, everything else
+/// (MangaDex, `tachidesk:` extensions) → manga.
+pub fn kind_of(source_id: &str) -> &'static str {
+    if source_id.starts_with("lnreader:") {
+        "novel"
+    } else if source_id.starts_with("anime:") {
+        "anime"
+    } else {
+        "manga"
+    }
+}
+
+/// Percent-encode a string for use as a single URL path segment (the loopback
+/// image route carries the target URL encoded this way).
+pub fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct MangaEntry {
@@ -29,6 +57,9 @@ pub struct ChapterEntry {
     pub number: f64,
     pub scanlator: String,
     pub date: i64,
+    /// Paginated-list continuation token (LNReader `parsePage`); empty = last page.
+    #[allow(dead_code)]
+    pub page: String,
 }
 
 #[derive(Clone, Debug)]
@@ -56,6 +87,45 @@ pub trait Source: Send + Sync {
     fn chapters(&self, key: &str) -> Result<Vec<ChapterEntry>>;
     /// Absolute, directly fetchable image URLs.
     fn pages(&self, manga_key: &str, chapter_key: &str) -> Result<Vec<String>>;
+
+    // ---- text (light-novel) seam: novel sources override these ----
+    fn is_text(&self) -> bool {
+        false
+    }
+    fn chapter_text(&self, _manga_key: &str, _chapter_key: &str) -> Result<String> {
+        Err(anyhow::anyhow!("source has no text chapters"))
+    }
+    /// Base URL chapter-relative links/images resolve against (plugin `site`).
+    fn site_base(&self) -> String {
+        String::new()
+    }
+
+    // ---- video (anime) seam: anime sources override these ----
+    fn is_video(&self) -> bool {
+        false
+    }
+    fn episode_stream(&self, _manga_key: &str, _chapter_key: &str) -> Result<VideoEntry> {
+        Err(anyhow::anyhow!("not a video source"))
+    }
+}
+
+/// One playable stream for an episode (Aniyomi `Video`): URL + required
+/// headers + subtitle/audio tracks. Never persisted — stream URLs expire, so
+/// they are re-resolved at play/download time.
+#[derive(Clone, Debug, Default)]
+pub struct VideoEntry {
+    pub url: String,
+    pub title: String,
+    pub headers: Vec<(String, String)>,
+    pub subtitle_tracks: Vec<TrackEntry>,
+    pub audio_tracks: Vec<TrackEntry>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TrackEntry {
+    pub url: String,
+    pub lang: String,
+    pub title: String,
 }
 
 pub fn client() -> &'static reqwest::blocking::Client {

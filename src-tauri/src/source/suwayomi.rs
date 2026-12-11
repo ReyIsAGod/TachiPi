@@ -311,6 +311,7 @@ impl Source for Suwayomi {
                         number: c["chapterNumber"].as_f64().unwrap_or(-1.0),
                         scanlator: jstr(&c["scanlator"]),
                         date: jstr(&c["uploadDate"]).parse::<i64>().unwrap_or(0) / 1000,
+                        page: String::new(),
                     },
                 )
             })

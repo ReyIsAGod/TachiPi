@@ -48,6 +48,10 @@ fn tables(db: &Db) -> Result<Value> {
         "chapter": dump_table(db, "SELECT * FROM chapter ORDER BY manga_id, ord")?,
         "category": dump_table(db, "SELECT * FROM category ORDER BY sort_order, id")?,
         "manga_reader": dump_table(db, "SELECT * FROM manga_reader ORDER BY manga_id")?,
+        "novel_reader": dump_table(db, "SELECT * FROM novel_reader ORDER BY manga_id")?,
+        "ln_repositories": dump_table(db, "SELECT * FROM ln_repositories ORDER BY added_at, url")?,
+        "ln_plugins": dump_table(db, "SELECT * FROM ln_plugins ORDER BY id")?,
+        "ln_repo_cache": dump_table(db, "SELECT * FROM ln_repo_cache ORDER BY url")?,
         "tracker_link": dump_table(db, "SELECT * FROM tracker_link ORDER BY manga_id, service")?,
         "sources": dump_table(db, "SELECT * FROM sources ORDER BY id")?,
         "settings": dump_table(db, "SELECT * FROM settings ORDER BY k")?,
@@ -190,6 +194,42 @@ fn restore_tables(db: &Db, t: &Value) -> Result<Counts> {
 
 
 pub fn restore_rest(db: &Db, t: &Value, id_map: &HashMap<i64, i64>) {
+    // Light-novel repositories/plugins/cache ride along (plugin JS is NOT
+    // embedded: bundles re-download from their stored URLs on demand).
+    if let Some(rows) = t["ln_repositories"].as_array() {
+        for r in rows {
+            let url = s(r, "url");
+            if !url.trim().is_empty() {
+                let _ = db.0.execute(
+                    "INSERT INTO ln_repositories(url,enabled,added_at) VALUES(?,?,?) ON CONFLICT(url) DO UPDATE SET enabled=excluded.enabled",
+                    rusqlite::params![url, i(r, "enabled"), i(r, "added_at")],
+                );
+            }
+        }
+    }
+    if let Some(rows) = t["ln_plugins"].as_array() {
+        for r in rows {
+            let id = s(r, "id");
+            if !id.trim().is_empty() {
+                db.upsert_ln_plugin(&id, &s(r, "name"), &s(r, "site"), &s(r, "lang"), &s(r, "version"), &s(r, "url"), &s(r, "icon_url"), &s(r, "custom_js"), &s(r, "custom_css"), &s(r, "repo_url"));
+            }
+        }
+    }
+    if let Some(rows) = t["ln_repo_cache"].as_array() {
+        for r in rows {
+            let url = s(r, "url");
+            if !url.trim().is_empty() {
+                db.set_ln_repo_cache(&url, &s(r, "json"));
+            }
+        }
+    }
+    if let Some(rows) = t["novel_reader"].as_array() {
+        for r in rows {
+            if let Some(&live) = id_map.get(&i(r, "manga_id")) {
+                db.set_novel_reader(live, i(r, "font_size"), f(r, "line_height"), i(r, "width"));
+            }
+        }
+    }
     if let Some(rows) = t["manga_reader"].as_array() {
         for r in rows {
             if let Some(&live) = id_map.get(&i(r, "manga_id")) {

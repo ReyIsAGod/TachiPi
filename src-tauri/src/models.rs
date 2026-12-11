@@ -26,6 +26,8 @@ pub struct LibMangaDto {
     pub date_fetched: i64,
     pub lib_order: i64,
     pub category_id: i64,
+    /// Series kind: manga | novel | anime (drives the Library kind pills).
+    pub kind: String,
 }
 
 impl From<&LibManga> for LibMangaDto {
@@ -45,6 +47,7 @@ impl From<&LibManga> for LibMangaDto {
             date_fetched: m.date_fetched,
             lib_order: m.lib_order,
             category_id: 0, // filled by the caller (needs the db)
+            kind: m.kind.clone(),
         }
     }
 }
@@ -69,6 +72,18 @@ pub struct MangaDto {
     pub category_id: i64,
     pub auto_download: bool,
     pub reader: Option<ReaderDto>,
+    /// Series kind: manga | novel | anime.
+    pub kind: String,
+    /// Novel text-reader settings for this series (novels only).
+    pub novel_reader: Option<NovelReaderDto>,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct NovelReaderDto {
+    pub font_size: i64,
+    pub line_height: f64,
+    pub width: i64,
 }
 
 impl From<&Manga> for MangaDto {
@@ -98,6 +113,8 @@ impl From<&Manga> for MangaDto {
             category_id: 0,
             auto_download: false,
             reader: None,
+            kind: crate::source::kind_of(&m.source).to_string(),
+            novel_reader: None,
         }
     }
 }
@@ -124,6 +141,9 @@ pub struct ChapterDto {
     pub downloaded: bool,
     pub queued: Option<String>, // "queued" | "failed"
     pub progress: Option<String>, // "done/total" while running
+    /// Anime watched position (seconds) / runtime; 0 = unknown.
+    pub progress_secs: i64,
+    pub duration_secs: i64,
 }
 
 impl From<&Chapter> for ChapterDto {
@@ -143,6 +163,8 @@ impl From<&Chapter> for ChapterDto {
             downloaded: false,
             queued: None,
             progress: None,
+            progress_secs: c.progress_secs,
+            duration_secs: c.duration_secs,
         }
     }
 }
@@ -417,6 +439,87 @@ impl SyncDto {
             selected_names: scope.selected_names.clone(),
         }
     }
+}
+
+use crate::lnserver::Status as LnStatus;
+use crate::player::Status as PlayerStatus;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LnServerDto {
+    pub state: String,
+    pub message: String,
+    pub frac: f32,
+    pub installed: bool,
+    pub base_url: String,
+    pub log_path: String,
+    pub plugins_dir: String,
+}
+
+impl LnServerDto {
+    pub fn from_manager(mgr: &crate::lnserver::LnServerManager) -> Self {
+        let (state, message, frac) = match mgr.status() {
+            LnStatus::NotInstalled => ("notInstalled".to_string(), String::new(), 0.0),
+            LnStatus::Installing { msg, frac } => ("installing".to_string(), msg, frac),
+            LnStatus::Stopped => ("stopped".to_string(), String::new(), 0.0),
+            LnStatus::Starting => ("starting".to_string(), "Starting…".to_string(), 0.0),
+            LnStatus::Running => ("running".to_string(), String::new(), 0.0),
+            LnStatus::Failed(e) => ("failed".to_string(), e, 0.0),
+        };
+        Self {
+            state,
+            message,
+            frac,
+            installed: mgr.installed(),
+            base_url: mgr.base_url(),
+            log_path: mgr.log_path().to_string_lossy().to_string(),
+            plugins_dir: mgr.plugins_dir().to_string_lossy().to_string(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerDto {
+    pub state: String,
+    pub message: String,
+    pub frac: f32,
+    pub installed: bool,
+    pub log_path: String,
+}
+
+impl PlayerDto {
+    pub fn from_manager(mgr: &crate::player::PlayerManager) -> Self {
+        let (state, message, frac) = match mgr.status() {
+            PlayerStatus::NotInstalled => ("notInstalled".to_string(), String::new(), 0.0),
+            PlayerStatus::Installing { msg, frac } => ("installing".to_string(), msg, frac),
+            PlayerStatus::Ready => ("ready".to_string(), String::new(), 0.0),
+            PlayerStatus::Failed(e) => ("failed".to_string(), e, 0.0),
+        };
+        Self { state, message, frac, installed: mgr.installed(), log_path: mgr.log_path().to_string_lossy().to_string() }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LnPluginDto {
+    pub id: String,
+    pub name: String,
+    pub site: String,
+    pub lang: String,
+    pub version: String,
+    pub url: String,
+    pub icon_url: String,
+    pub repo_url: String,
+    pub installed: bool,
+    pub has_update: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LnRepoDto {
+    pub url: String,
+    pub enabled: bool,
 }
 
 /// Scope as the Settings page needs it (filled from the settings store).

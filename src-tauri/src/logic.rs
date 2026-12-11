@@ -476,7 +476,7 @@ mod tests {
 
     #[test]
     fn previous_means_older_chapters() {
-        let mk = |id| Chapter { id, key: id.to_string(), name: format!("c{id}"), scanlator: String::new(), date: 0, read: false, last_page: 0, bookmark: false };
+        let mk = |id| Chapter { id, key: id.to_string(), name: format!("c{id}"), scanlator: String::new(), date: 0, read: false, last_page: 0, bookmark: false, progress_secs: 0, duration_secs: 0 };
         let list = vec![mk(4), mk(3), mk(2), mk(1)]; // newest first
         assert_eq!(previous_ids(&list, 1), vec![2, 1]); // before chapter 3: chapters 2 and 1
         assert!(previous_ids(&list, 3).is_empty());

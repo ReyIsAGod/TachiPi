@@ -150,6 +150,7 @@ impl Source for MangaDex {
                     number: ch.parse().unwrap_or(-1.0),
                     scanlator: scan,
                     date: parse_iso(a["publishAt"].as_str().unwrap_or("")),
+                    page: String::new(),
                 });
             }
             off += 500;

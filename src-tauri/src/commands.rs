@@ -53,6 +53,8 @@ pub async fn app_meta(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Value> 
         "librarySort": state.db().setting("library_sort"),
         "librarySortAscending": state.db().setting("library_sort_ascending").as_deref() != Some("0"),
         "server": ServerDto::from_manager(&state.srv, state.manage_server.load(AO::SeqCst)),
+        "lnServer": LnServerDto::from_manager(&state.ln_srv),
+        "player": PlayerDto::from_manager(&state.player),
         "sync": SyncDto::from_manager(&state.sync_m, state.sync_enabled.load(AO::SeqCst), &state::sync_scope_view(&state)),
         "dlDir": state.dl_dir(),
         "downloadsRoot": state.dl_dir(),
@@ -156,8 +158,20 @@ pub fn manga_dto(state: &AppState, db: &Db, m: &db::Manga) -> MangaDto {
     d.category_id = db.manga_category(m.id);
     d.auto_download = db.manga_auto_download(m.id);
     d.reader = db.manga_reader(m.id).map(|(mode, rtl, dual)| ReaderDto { mode, rtl, dual });
+    if d.kind == "novel" {
+        d.novel_reader = db.novel_reader(m.id).map(|(font_size, line_height, width)| NovelReaderDto { font_size, line_height, width });
+    }
     d.source_name = state.source_display_name_with(db, &m.source);
     d
+}
+
+/// Global novel defaults from settings (0 = built-in frontend default).
+pub fn novel_defaults(db: &Db) -> NovelReaderDto {
+    NovelReaderDto {
+        font_size: db.setting("novel_font_size").and_then(|v| v.parse().ok()).unwrap_or(0),
+        line_height: db.setting("novel_line_height").and_then(|v| v.parse().ok()).unwrap_or(0.0),
+        width: db.setting("novel_width").and_then(|v| v.parse().ok()).unwrap_or(0),
+    }
 }
 
 pub fn chapter_dtos(state: &AppState, manga_id: i64, downloaded: &HashSet<i64>) -> Vec<ChapterDto> {
@@ -192,6 +206,8 @@ pub struct MangaPageDto {
     pub manga: MangaDto,
     pub chapters: Vec<ChapterDto>,
     pub defaults: ReaderDto,
+    /// Global novel defaults (font size px, line height, measure px).
+    pub novel_defaults: NovelReaderDto,
 }
 
 pub fn reader_defaults(db: &Db) -> ReaderDto {
@@ -210,10 +226,11 @@ pub async fn get_manga(state: State<'_, Arc<S>>, id: i64) -> CmdResult<MangaPage
         let m = db.manga(id).ok_or_else(|| anyhow::anyhow!("series not found"))?;
         let dto = manga_dto(&st, &db, &m);
         let defaults = reader_defaults(&db);
+        let ndefaults = novel_defaults(&db);
         drop(db);
         let downloaded = st.downloaded_ids(id);
         let chapters = chapter_dtos(&st, id, &downloaded);
-        Ok(MangaPageDto { manga: dto, chapters, defaults })
+        Ok(MangaPageDto { manga: dto, chapters, defaults, novel_defaults: ndefaults })
     })
     .await
 }
@@ -447,6 +464,111 @@ pub async fn get_reader_pages(state: State<'_, Arc<S>>, manga_id: i64, chapter_i
         }
         let src = st.source(&m.source).ok_or_else(|| anyhow::anyhow!("source not available"))?;
         src.pages(&m.key, &ch.key)
+    })
+    .await
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NovelChapterDto {
+    pub html: String,
+    pub downloaded: bool,
+}
+
+/// Novel chapter text: downloaded `chapter.html` wins offline, else the
+/// source's `parseChapter` output sanitised through the allowlist.
+#[tauri::command]
+pub async fn get_novel_chapter(state: State<'_, Arc<S>>, manga_id: i64, chapter_id: i64) -> CmdResult<NovelChapterDto> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        let (m, ch) = {
+            let db = st.db();
+            let m = db.manga(manga_id).ok_or_else(|| anyhow::anyhow!("series not found"))?;
+            let ch = db.chapters(manga_id).into_iter().find(|c| c.id == chapter_id).ok_or_else(|| anyhow::anyhow!("chapter not found"))?;
+            (m, ch)
+        };
+        if let Some(p) = st.chapter_path(&m, &ch) {
+            if let Some(html) = downloads::local_text(&p) {
+                return Ok(NovelChapterDto { html, downloaded: true });
+            }
+        }
+        let src = st.source(&m.source).ok_or_else(|| anyhow::anyhow!("source not available"))?;
+        if !src.is_text() {
+            anyhow::bail!("not a novel series");
+        }
+        let raw = src.chapter_text(&m.key, &ch.key)?;
+        let clean = crate::noveltext::sanitize(&raw, &src.site_base(), &st.image_base());
+        Ok(NovelChapterDto { html: clean, downloaded: false })
+    })
+    .await
+}
+
+/// Anime episode stream (freshly resolved; never persisted). Downloaded
+/// episodes short-circuit to their local file.
+#[tauri::command]
+pub async fn get_episode_stream(state: State<'_, Arc<S>>, manga_id: i64, chapter_id: i64) -> CmdResult<serde_json::Value> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        let (m, ch) = {
+            let db = st.db();
+            let m = db.manga(manga_id).ok_or_else(|| anyhow::anyhow!("series not found"))?;
+            let ch = db.chapters(manga_id).into_iter().find(|c| c.id == chapter_id).ok_or_else(|| anyhow::anyhow!("chapter not found"))?;
+            (m, ch)
+        };
+        if let Some(p) = st.chapter_path(&m, &ch) {
+            if let Some(v) = downloads::local_video(&p) {
+                return Ok(serde_json::json!({
+                    "url": v.to_string_lossy(),
+                    "title": ch.name,
+                    "headers": [],
+                    "subtitleTracks": [],
+                    "audioTracks": [],
+                    "downloaded": true,
+                    "progressSecs": ch.progress_secs,
+                }));
+            }
+        }
+        let src = st.source(&m.source).ok_or_else(|| anyhow::anyhow!("source not available"))?;
+        if !src.is_video() {
+            anyhow::bail!("not an anime series");
+        }
+        let v = src.episode_stream(&m.key, &ch.key)?;
+        Ok(serde_json::json!({
+            "url": v.url,
+            "title": v.title,
+            "headers": v.headers,
+            "subtitleTracks": v.subtitle_tracks.iter().map(|t| serde_json::json!({"url": t.url, "lang": t.lang, "title": t.title})).collect::<Vec<_>>(),
+            "audioTracks": v.audio_tracks.iter().map(|t| serde_json::json!({"url": t.url, "lang": t.lang, "title": t.title})).collect::<Vec<_>>(),
+            "downloaded": false,
+            "progressSecs": ch.progress_secs,
+        }))
+    })
+    .await
+}
+
+/// Save watched position for an anime episode (seconds). Read-marking at
+/// ≥90% / end-of-file happens in `Db::set_episode_progress`.
+#[tauri::command]
+pub async fn set_episode_progress(state: State<'_, Arc<S>>, chapter_id: i64, secs: i64, duration_secs: i64, ended: bool, manga_id: i64) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        st.db().set_episode_progress(chapter_id, secs, duration_secs, ended);
+        // Episodes read to the end count toward trackers like chapters.
+        let read_hit = ended || (duration_secs > 0 && secs * 10 >= duration_secs * 9);
+        if read_hit {
+            state::push_tracker_progress(&st, manga_id);
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_novel_reader(state: State<'_, Arc<S>>, id: i64, font_size: i64, line_height: f64, width: i64) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        st.db().set_novel_reader(id, font_size, line_height, width);
+        Ok(())
     })
     .await
 }
@@ -1215,6 +1337,404 @@ pub async fn sync_remove_device(state: State<'_, Arc<S>>, device_id: String) -> 
 }
 
 
+// ---- light-novel host / plugins ----
+
+pub const DEFAULT_LN_REPO: &str = "https://raw.githubusercontent.com/LNReader/lnreader-plugins/plugins/v3.0.0/.dist/plugins.min.json";
+
+fn ln_http() -> Result<reqwest::blocking::Client> {
+    Ok(reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(60)).user_agent("TachiPi/0.1").build()?)
+}
+
+#[derive(serde::Deserialize, serde::Serialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+struct LnIndexItem {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    site: String,
+    #[serde(default)]
+    lang: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    icon_url: String,
+    #[serde(default)]
+    custom_js: Option<String>,
+    #[serde(default)]
+    custom_css: Option<String>,
+}
+
+fn ln_fetch_index(db: &Db, url: &str) -> Result<Vec<LnIndexItem>> {
+    match ln_http()?.get(url).send().and_then(|r| r.error_for_status()).and_then(|r| r.json::<Vec<LnIndexItem>>()) {
+        Ok(items) => {
+            if let Ok(json) = serde_json::to_string(&items) {
+                db.set_ln_repo_cache(url, &json);
+            }
+            Ok(items)
+        }
+        Err(e) => match db.ln_repo_cached(url) {
+            Some(json) => Ok(serde_json::from_str(&json).unwrap_or_default()),
+            None => Err(e.into()),
+        },
+    }
+}
+
+fn ln_semver_newer(a: &str, b: &str) -> bool {
+    let parse = |s: &str| -> Vec<i64> { s.split('.').map(|p| p.parse::<i64>().unwrap_or(0)).collect() };
+    let (x, y) = (parse(a), parse(b));
+    for i in 0..x.len().max(y.len()) {
+        let (u, v) = (x.get(i).copied().unwrap_or(0), y.get(i).copied().unwrap_or(0));
+        if u > v {
+            return true;
+        }
+        if u < v {
+            return false;
+        }
+    }
+    false
+}
+
+fn ln_ensure_default_repo(db: &Db) {
+    if db.ln_repositories().is_empty() && db.setting("ln_default_repo_done").is_none() {
+        db.add_ln_repository(DEFAULT_LN_REPO);
+        db.set_setting("ln_default_repo_done", "1");
+    }
+}
+
+#[tauri::command]
+pub async fn ln_server_install(state: State<'_, Arc<S>>) -> CmdResult<()> {
+    let st = state.inner().clone();
+    st.ln_srv.install();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn ln_server_start(state: State<'_, Arc<S>>) -> CmdResult<()> {
+    let st = state.inner().clone();
+    st.ln_srv.start();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn ln_server_stop(state: State<'_, Arc<S>>) -> CmdResult<()> {
+    let st = state.inner().clone();
+    st.ln_srv.stop();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn ln_server_restart(state: State<'_, Arc<S>>) -> CmdResult<()> {
+    let st = state.inner().clone();
+    st.ln_srv.stop();
+    st.ln_srv.start();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn ln_list_repositories(state: State<'_, Arc<S>>) -> CmdResult<Vec<LnRepoDto>> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        let db = st.db();
+        ln_ensure_default_repo(&db);
+        Ok(db.ln_repositories().into_iter().map(|(url, enabled)| LnRepoDto { url, enabled }).collect())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn ln_add_repository(state: State<'_, Arc<S>>, url: String) -> CmdResult<()> {
+    let st = state.inner().clone();
+    let url = url.trim().to_string();
+    run_blocking(move || {
+        anyhow::ensure!(!url.is_empty(), "repository URL is empty");
+        st.db().add_ln_repository(&url);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn ln_remove_repository(state: State<'_, Arc<S>>, url: String) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        st.db().remove_ln_repository(&url);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn ln_set_repository_enabled(state: State<'_, Arc<S>>, url: String, enabled: bool) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        st.db().set_ln_repository_enabled(&url, enabled);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn ln_list_available_plugins(state: State<'_, Arc<S>>) -> CmdResult<Vec<LnPluginDto>> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        let db = st.db();
+        ln_ensure_default_repo(&db);
+        let installed: HashMap<String, String> = db.ln_plugins().into_iter().map(|(id, _n, _s, _l, v, _u, _i, _r)| (id, v)).collect();
+        let mut merged: Vec<LnPluginDto> = vec![];
+        let mut seen: HashSet<String> = HashSet::new();
+        let repos: Vec<String> = db.ln_repositories().into_iter().filter(|(_, e)| *e).map(|(u, _)| u).collect();
+        for url in repos.iter().rev() {
+            let Ok(items) = ln_fetch_index(&db, url) else { continue };
+            for it in items {
+                if it.id.trim().is_empty() || !seen.insert(it.id.clone()) {
+                    continue;
+                }
+                let inst = installed.get(&it.id);
+                merged.push(LnPluginDto {
+                    id: it.id.clone(),
+                    name: it.name.clone(),
+                    site: it.site.clone(),
+                    lang: it.lang.clone(),
+                    version: it.version.clone(),
+                    url: it.url.clone(),
+                    icon_url: it.icon_url.clone(),
+                    repo_url: url.clone(),
+                    installed: inst.is_some(),
+                    has_update: inst.map(|v| ln_semver_newer(&it.version, v)).unwrap_or(false),
+                });
+            }
+        }
+        merged.sort_by(|a, b| a.lang.cmp(&b.lang).then(a.name.cmp(&b.name)));
+        Ok(merged)
+    })
+    .await
+}
+
+fn ln_validate_id(id: &str) -> Result<()> {
+    anyhow::ensure!(
+        !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')),
+        "invalid plugin id"
+    );
+    Ok(())
+}
+
+fn ln_sidecar_reload(state: &AppState) -> Result<serde_json::Value> {
+    let client = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(30)).build()?;
+    let mut req = client.post(format!("{}/plugins/reload", state.ln_srv.base_url()));
+    let token = state.ln_srv.token();
+    if !token.is_empty() {
+        req = req.header("Authorization", format!("Bearer {token}"));
+    }
+    Ok(req.send()?.error_for_status()?.json()?)
+}
+
+fn ln_install_plugin_blocking(state: &AppState, plugin_id: &str) -> Result<()> {
+    ln_validate_id(plugin_id)?;
+    let db = state.db();
+    let mut found: Option<LnIndexItem> = None;
+    let mut repo_url = String::new();
+    for url in db.ln_repositories().into_iter().filter(|(_, e)| *e).map(|(u, _)| u) {
+        if let Ok(items) = ln_fetch_index(&db, &url) {
+            if let Some(it) = items.into_iter().find(|i| i.id == plugin_id) {
+                found = Some(it);
+                repo_url = url;
+                break;
+            }
+        }
+    }
+    let item = found.ok_or_else(|| anyhow::anyhow!("plugin \"{plugin_id}\" not found in any enabled repository"))?;
+    if item.url.trim().is_empty() {
+        anyhow::bail!("plugin \"{plugin_id}\" has no download URL");
+    }
+    let dir = state.ln_srv.plugins_dir().join(plugin_id);
+    std::fs::create_dir_all(&dir)?;
+    let download = |url: &str, dest: &std::path::Path| -> Result<()> {
+        let bytes = crate::source::client().get(url).send()?.error_for_status()?.bytes()?;
+        let part = dest.with_extension("part");
+        std::fs::write(&part, &bytes)?;
+        std::fs::rename(&part, dest)?;
+        Ok(())
+    };
+    download(&item.url, &dir.join("index.js"))?;
+    if let Some(u) = item.custom_js.as_ref().filter(|s| !s.trim().is_empty()) {
+        let _ = download(u, &dir.join("custom.js"));
+    }
+    if let Some(u) = item.custom_css.as_ref().filter(|s| !s.trim().is_empty()) {
+        let _ = download(u, &dir.join("custom.css"));
+    }
+    if state.ln_ready() {
+        let res = ln_sidecar_reload(state)?;
+        let loaded = res["loaded"].as_array().map(|a| a.iter().any(|v| v.as_str() == Some(plugin_id))).unwrap_or(false);
+        if !loaded {
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = ln_sidecar_reload(state);
+            anyhow::bail!("the light-novel server could not load plugin \"{plugin_id}\"");
+        }
+    }
+    db.upsert_ln_plugin(&item.id, &item.name, &item.site, &item.lang, &item.version, &item.url, &item.icon_url, item.custom_js.as_deref().unwrap_or(""), item.custom_css.as_deref().unwrap_or(""), &repo_url);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn ln_install_plugin(state: State<'_, Arc<S>>, plugin_id: String) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || ln_install_plugin_blocking(&st, &plugin_id)).await
+}
+
+#[tauri::command]
+pub async fn ln_update_plugin(state: State<'_, Arc<S>>, plugin_id: String) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || ln_install_plugin_blocking(&st, &plugin_id)).await
+}
+
+#[tauri::command]
+pub async fn ln_uninstall_plugin(state: State<'_, Arc<S>>, plugin_id: String) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        ln_validate_id(&plugin_id)?;
+        let dir = st.ln_srv.plugins_dir().join(&plugin_id);
+        let _ = std::fs::remove_dir_all(&dir);
+        st.db().delete_ln_plugin(&plugin_id);
+        if st.ln_ready() {
+            let _ = ln_sidecar_reload(&st);
+        }
+        Ok(())
+    })
+    .await
+}
+
+// ---- anime player ----
+
+#[tauri::command]
+pub async fn player_install(state: State<'_, Arc<S>>) -> CmdResult<()> {
+    let st = state.inner().clone();
+    st.player.install();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn player_open(state: State<'_, Arc<S>>, manga_id: i64, chapter_id: i64) -> CmdResult<()> {
+    let st = state.inner().clone();
+    let app = st.app.clone();
+    run_blocking(move || {
+        let (m, ch) = {
+            let db = st.db();
+            let m = db.manga(manga_id).ok_or_else(|| anyhow::anyhow!("series not found"))?;
+            let ch = db.chapters(manga_id).into_iter().find(|c| c.id == chapter_id).ok_or_else(|| anyhow::anyhow!("chapter not found"))?;
+            (m, ch)
+        };
+        let (url, headers) = if let Some(p) = st.chapter_path(&m, &ch) {
+            if let Some(v) = downloads::local_video(&p) {
+                (v.to_string_lossy().to_string(), vec![])
+            } else {
+                let src = st.source(&m.source).ok_or_else(|| anyhow::anyhow!("source not available"))?;
+                let v = src.episode_stream(&m.key, &ch.key)?;
+                (v.url, v.headers)
+            }
+        } else {
+            let src = st.source(&m.source).ok_or_else(|| anyhow::anyhow!("source not available"))?;
+            let v = src.episode_stream(&m.key, &ch.key)?;
+            (v.url, v.headers)
+        };
+        let hwnd = main_window_hwnd(&app);
+        let bounds = player_bounds(&app);
+        st.player.open(&url, &headers, ch.progress_secs as f64, hwnd, bounds)?;
+        let mgr = st.player.clone();
+        let app2 = st.app.clone();
+        let dbtx = st.dbtx.clone();
+        let cid = chapter_id;
+        crate::player::spawn_observer(std::sync::Arc::downgrade(&mgr), move |ev| {
+            use tauri::Emitter;
+            let _ = app2.emit("player-progress", ev.clone());
+            let name = ev["name"].as_str().unwrap_or("");
+            if name == "time-pos" || name == "eof-reached" {
+                let secs = ev["data"].as_f64().unwrap_or(0.0) as i64;
+                let ended = name == "eof-reached" || ev["data"].as_bool().unwrap_or(false);
+                if let Ok(db) = dbtx.lock() {
+                    db.set_episode_progress(cid, secs, 0, ended);
+                }
+            }
+        });
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn player_pause(state: State<'_, Arc<S>>) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        st.player.pause_toggle()?;
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn player_seek(state: State<'_, Arc<S>>, secs: f64) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        st.player.seek(secs)?;
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn player_set_volume(state: State<'_, Arc<S>>, volume: i64) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        st.player.set_volume(volume)?;
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn player_set_track(state: State<'_, Arc<S>>, kind: String, track_id: i64) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        st.player.set_track(&kind, track_id)?;
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn player_stop(state: State<'_, Arc<S>>) -> CmdResult<()> {
+    let st = state.inner().clone();
+    st.player.stop_process();
+    Ok(())
+}
+
+#[cfg(windows)]
+fn main_window_hwnd(app: &tauri::AppHandle) -> Option<isize> {
+    use tauri::Manager;
+    let win = app.get_webview_window("main")?;
+    use raw_window_handle::HasWindowHandle;
+    let handle = win.window_handle().ok()?;
+    match handle.as_raw() {
+        raw_window_handle::RawWindowHandle::Win32(h) => Some(h.hwnd.get() as isize),
+        _ => None,
+    }
+}
+#[cfg(not(windows))]
+fn main_window_hwnd(_app: &tauri::AppHandle) -> Option<isize> {
+    None
+}
+
+fn player_bounds(app: &tauri::AppHandle) -> Option<(i32, i32, i32, i32)> {
+    use tauri::Manager;
+    let win = app.get_webview_window("main")?;
+    let pos = win.outer_position().ok()?;
+    let size = win.inner_size().ok()?;
+    Some((pos.x, pos.y, size.width as i32, size.height as i32))
+}
+
 // ---- settings ----
 
 #[tauri::command]
@@ -1262,6 +1782,12 @@ pub async fn get_settings(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Val
             "customColors": get("custom_colors", ""),
             "defaultThemeMode": get("default_theme_mode", "dark"),
             "customSchemePresets": get("custom_scheme_presets", ""),
+            "jellyfinUrl": get("jellyfin_url", ""),
+            "jellyfinApiKey": get("jellyfin_api_key", ""),
+            "jellyfinUserId": get("jellyfin_user_id", ""),
+            "novelFontSize": get("novel_font_size", "0"),
+            "novelLineHeight": get("novel_line_height", "0"),
+            "novelWidth": get("novel_width", "0"),
         }))
     })
     .await

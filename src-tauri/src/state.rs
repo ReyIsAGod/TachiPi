@@ -4,9 +4,11 @@
 
 use crate::db::{self, Db};
 use crate::downloads::{self, Progress};
+use crate::lnserver::{LnServerManager, Status as LnStatus};
+use crate::player::{PlayerManager, Status as PlayerStatus};
 use crate::server::{ServerManager, Status as SrvStatus};
 use crate::sync::{Status as SyncStatus, SyncManager};
-use crate::source::{mangadex::MangaDex, suwayomi::{self, Suwayomi}, Source, SourceInfo};
+use crate::source::{jellyfin::{Jellyfin, JellyfinConfig}, lnreader::LnReader, mangadex::MangaDex, suwayomi::{self, Suwayomi}, Source, SourceInfo};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AO};
@@ -32,6 +34,8 @@ pub struct DlJob {
 pub struct AppState {
     pub dbtx: Arc<Mutex<Db>>,
     pub srv: ServerManager,
+    pub ln_srv: Arc<LnServerManager>,
+    pub player: Arc<PlayerManager>,
     pub sources: Mutex<Vec<SourceInfo>>,
     pub dl_dir: Mutex<String>,
     pub server_url: Mutex<String>,
@@ -87,6 +91,8 @@ impl AppState {
         let state = Arc::new(Self {
             dbtx: Arc::new(Mutex::new(db)),
             srv,
+            ln_srv: Arc::new(LnServerManager::new()),
+            player: Arc::new(PlayerManager::new()),
             sources: Mutex::new(Vec::new()),
             dl_dir: Mutex::new(dl_dir),
             server_url: Mutex::new(server_url),
@@ -143,6 +149,12 @@ impl AppState {
             state.sync_m.start();
         }
         state.spawn_sync_watcher();
+        // Light-novel sidecar: autostart only if already installed (never auto-download).
+        if state.ln_srv.installed() {
+            state.ln_srv.start();
+        }
+        state.spawn_ln_watcher();
+        state.spawn_player_watcher();
         state
     }
 
@@ -167,7 +179,26 @@ impl AppState {
     }
 
     pub fn source(&self, id: &str) -> Option<Arc<dyn Source>> {
-        make_source(id, &self.base())
+        make_source(id, &self.base(), &self.ln_srv, &self.jellyfin_config())
+    }
+
+    /// Jellyfin config from settings (empty strings when unconfigured).
+    pub fn jellyfin_config(&self) -> JellyfinConfig {
+        let db = self.db();
+        JellyfinConfig {
+            base: db.setting("jellyfin_url").unwrap_or_default(),
+            api_key: db.setting("jellyfin_api_key").unwrap_or_default(),
+            user_id: db.setting("jellyfin_user_id").unwrap_or_default(),
+        }
+    }
+
+    pub fn jellyfin_configured(&self) -> bool {
+        let c = self.jellyfin_config();
+        !c.base.trim().is_empty()
+    }
+
+    pub fn ln_ready(&self) -> bool {
+        self.ln_srv.status() == LnStatus::Running
     }
 
     pub fn builtin_sources() -> Vec<SourceInfo> {
@@ -180,6 +211,18 @@ impl AppState {
             if let Ok(s) = suwayomi::list_sources(&self.base()) {
                 v.extend(s);
             }
+        }
+        // Installed LN plugins become sources (`lnreader:<pluginId>`).
+        if self.ln_ready() {
+            let db = self.db();
+            for (id, name, _site, lang, _ver, _url, _icon, _repo) in db.ln_plugins() {
+                let lang = if lang.trim().is_empty() { "en".to_string() } else { lang };
+                v.push(SourceInfo { id: format!("lnreader:{id}"), name, lang, latest: true, nsfw: false });
+            }
+        }
+        // Jellyfin anime source (configured in Settings → Anime).
+        if self.jellyfin_configured() {
+            v.push(SourceInfo { id: "anime:jellyfin".into(), name: "Jellyfin".into(), lang: "en".into(), latest: true, nsfw: false });
         }
         self.db().save_sources(&v);
         *self.sources.lock().unwrap() = v.clone();
@@ -347,11 +390,40 @@ pub fn resolve_source_name(live: &[SourceInfo], db: &Db, id: &str) -> String {
     id.to_string()
 }
 
-pub fn make_source(id: &str, base: &str) -> Option<Arc<dyn Source>> {
+pub fn make_source(id: &str, base: &str, ln: &Arc<LnServerManager>, jellyfin: &JellyfinConfig) -> Option<Arc<dyn Source>> {
     if id == "mangadex" {
         return Some(Arc::new(MangaDex));
     }
-    id.strip_prefix("tachidesk:").map(|sid| Arc::new(Suwayomi::new(base, sid)) as Arc<dyn Source>)
+    if let Some(sid) = id.strip_prefix("tachidesk:") {
+        return Some(Arc::new(Suwayomi::new(base, sid)));
+    }
+    if let Some(plugin_id) = id.strip_prefix("lnreader:") {
+        // Site base comes from the installed-plugin row (saved at install time).
+        let site = ln_site_for_plugin(ln, plugin_id);
+        return Some(LnReader::new(&ln.base_url(), &ln.token(), plugin_id, &site));
+    }
+    if id == "anime:jellyfin" {
+        if jellyfin.base.trim().is_empty() {
+            return None;
+        }
+        return Some(Jellyfin::new(jellyfin.clone()));
+    }
+    None
+}
+
+/// Plugin `site` is persisted in the sources table only as (name, lang); the
+/// authoritative site is read from `ln_plugins` via a fresh DB connection.
+fn ln_site_for_plugin(ln: &LnServerManager, plugin_id: &str) -> String {
+    let _ = ln;
+    match Db::open_existing() {
+        Ok(db) => db
+            .ln_plugins()
+            .into_iter()
+            .find(|(id, _, _, _, _, _, _, _)| id == plugin_id)
+            .map(|(_, _, site, _, _, _, _, _)| site)
+            .unwrap_or_default(),
+        Err(_) => String::new(),
+    }
 }
 
 pub fn emit_jobs(app: &AppHandle, state: &AppState) {
@@ -409,7 +481,24 @@ pub fn pump_downloads(state: Arc<AppState>) {
     }
     let st = state.clone();
     std::thread::spawn(move || {
-        let r = downloads::download_chapter(&*src, &mk, &ck, &dir, &name, cbz, &prog);
+        let r = if src.is_text() {
+            match src.chapter_text(&mk, &ck) {
+                Ok(raw) => {
+                    let clean = crate::noveltext::sanitize(&raw, &src.site_base(), &st.image_base());
+                    downloads::download_text_chapter(&clean, &dir, &name, &prog)
+                }
+                Err(e) => Err(e),
+            }
+        } else if src.is_video() {
+            let ffmpeg = st.player.ffmpeg_binary();
+            match (ffmpeg, src.episode_stream(&mk, &ck)) {
+                (Some(ff), Ok(video)) => downloads::download_episode(&ff, &video, &dir, &name, &prog),
+                (None, _) => Err(anyhow::anyhow!("ffmpeg is not installed — install the anime player from Settings → Anime")),
+                (_, Err(e)) => Err(e),
+            }
+        } else {
+            downloads::download_chapter(&*src, &mk, &ck, &dir, &name, cbz, &prog)
+        };
         finish_download(&st, id, r);
     });
     emit_jobs(&state.app, &state);
@@ -622,6 +711,63 @@ impl AppState {
                     let dto = crate::models::ServerDto::from_manager(&st.srv, manage);
                     let _ = st.app.emit("server-changed", serde_json::to_value(&dto).unwrap_or(serde_json::Value::Null));
                     last_install_emit = std::time::Instant::now();
+                }
+                last = cur;
+            }
+        });
+    }
+}
+
+// ---------- ln-host watcher ----------
+
+impl AppState {
+    /// Polls the LN sidecar like the server watcher: emits `lnserver-changed`
+    /// (throttled while installing), auto-starts after a fresh install.
+    pub fn spawn_ln_watcher(self: &Arc<Self>) {
+        let st = self.clone();
+        std::thread::spawn(move || {
+            let mut last = st.ln_srv.status();
+            let mut last_emit = std::time::Instant::now();
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                st.ln_srv.check();
+                let cur = st.ln_srv.status();
+                if matches!(last, LnStatus::Installing { .. }) && cur == LnStatus::Stopped {
+                    st.ln_srv.start();
+                }
+                let state_changed = cur != last;
+                let progress_tick = matches!(cur, LnStatus::Installing { .. } | LnStatus::Starting) && last_emit.elapsed() >= std::time::Duration::from_millis(1000);
+                if state_changed || progress_tick {
+                    use tauri::Emitter;
+                    let dto = crate::models::LnServerDto::from_manager(&st.ln_srv);
+                    let _ = st.app.emit("lnserver-changed", serde_json::to_value(&dto).unwrap_or(serde_json::Value::Null));
+                    last_emit = std::time::Instant::now();
+                }
+                last = cur;
+            }
+        });
+    }
+}
+
+// ---------- player watcher ----------
+
+impl AppState {
+    /// Polls the anime player install status: emits `player-changed`.
+    pub fn spawn_player_watcher(self: &Arc<Self>) {
+        let st = self.clone();
+        std::thread::spawn(move || {
+            let mut last = st.player.status();
+            let mut last_emit = std::time::Instant::now();
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                let cur = st.player.status();
+                let state_changed = cur != last;
+                let progress_tick = matches!(cur, PlayerStatus::Installing { .. }) && last_emit.elapsed() >= std::time::Duration::from_millis(1000);
+                if state_changed || progress_tick {
+                    use tauri::Emitter;
+                    let dto = crate::models::PlayerDto::from_manager(&st.player);
+                    let _ = st.app.emit("player-changed", serde_json::to_value(&dto).unwrap_or(serde_json::Value::Null));
+                    last_emit = std::time::Instant::now();
                 }
                 last = cur;
             }

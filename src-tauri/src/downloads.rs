@@ -2,6 +2,7 @@
 //!   <root>/<Source name (LANG)>/<manga title>/<[scanlator_]chapter name>/001.jpg   (or <chapter>.cbz)
 use crate::source::{client, Source};
 use anyhow::{anyhow, Result};
+use std::io::BufRead as _BufRead;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::io::{Read, Write};
@@ -101,6 +102,135 @@ pub fn downloaded_set(mdir: &Path, chapters: &[(i64, String, String)]) -> HashSe
         .collect()
 }
 
+// ---------- text (light novel) + video (anime) chapter files ----------
+
+pub const TEXT_FILE: &str = "chapter.html";
+pub const VIDEO_EXTS: &[&str] = &["mkv", "mp4", "webm", "avi", "mov", "m4v"];
+
+fn is_video_file(name: &str) -> bool {
+    let l = name.to_lowercase();
+    !l.ends_with(".part") && VIDEO_EXTS.iter().any(|e| l.ends_with(&format!(".{e}")))
+}
+
+/// Downloaded text chapter HTML for a folder (`chapter.html`), if complete.
+pub fn local_text(path: &Path) -> Option<String> {
+    if !path.is_dir() {
+        return None;
+    }
+    let p = path.join(TEXT_FILE);
+    let s = std::fs::read_to_string(&p).ok()?;
+    if s.trim().is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+/// Downloaded episode video file inside a chapter folder, if any.
+pub fn local_video(path: &Path) -> Option<PathBuf> {
+    if !path.is_dir() {
+        return None;
+    }
+    listing(path)
+        .into_iter()
+        .find(|n| is_video_file(n))
+        .map(|n| path.join(n))
+}
+
+/// Downloads one novel chapter: sanitised HTML → `<mdir>/<dirname>_tmp/chapter.html`, then rename.
+pub fn download_text_chapter(html: &str, mdir: &Path, dirname: &str, prog: &Progress) -> Result<()> {
+    prog.total.store(1, AO::SeqCst);
+    prog.done.store(0, AO::SeqCst);
+    if prog.cancel.load(AO::SeqCst) {
+        return Err(anyhow!("cancelled"));
+    }
+    if let Some(root) = mdir.parent().and_then(|p| p.parent()) {
+        ensure_root(root)?;
+    }
+    let tmp = mdir.join(format!("{dirname}{TMP_SUFFIX}"));
+    std::fs::create_dir_all(&tmp)?;
+    let part = tmp.join(format!("{TEXT_FILE}.part"));
+    std::fs::write(&part, html)?;
+    std::fs::rename(&part, tmp.join(TEXT_FILE))?;
+    prog.done.store(1, AO::SeqCst);
+    let dest = mdir.join(dirname);
+    if dest.exists() {
+        std::fs::remove_dir_all(&dest)?;
+    }
+    std::fs::rename(&tmp, &dest)?;
+    Ok(())
+}
+
+/// Downloads one anime episode with ffmpeg into `<mdir>/<dirname>_tmp/episode.mkv`, then rename into place.
+pub fn download_episode(ffmpeg: &Path, video: &crate::source::VideoEntry, mdir: &Path, dirname: &str, prog: &Progress) -> Result<()> {
+    prog.total.store(100, AO::SeqCst);
+    prog.done.store(0, AO::SeqCst);
+    if prog.cancel.load(AO::SeqCst) {
+        return Err(anyhow!("cancelled"));
+    }
+    if let Some(root) = mdir.parent().and_then(|p| p.parent()) {
+        ensure_root(root)?;
+    }
+    let tmp = mdir.join(format!("{dirname}{TMP_SUFFIX}"));
+    std::fs::create_dir_all(&tmp)?;
+    let out = tmp.join("episode.mkv");
+    if out.exists() && out.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+        prog.done.store(100, AO::SeqCst);
+        let dest = mdir.join(dirname);
+        if dest.exists() {
+            std::fs::remove_dir_all(&dest)?;
+        }
+        std::fs::rename(&tmp, &dest)?;
+        return Ok(());
+    }
+    let mut cmd = std::process::Command::new(ffmpeg);
+    cmd.arg("-y").arg("-i").arg(&video.url);
+    for (k, v) in &video.headers {
+        cmd.arg("-headers").arg(format!("{k}: {v}\r\n"));
+    }
+    cmd.arg("-c").arg("copy").arg("-progress").arg("pipe:2").arg(&out);
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn()?;
+    let mut stderr = child.stderr.take().unwrap();
+    let reader = std::io::BufReader::new(&mut stderr);
+    let mut last_pct = 0usize;
+    for line in reader.lines() {
+        if prog.cancel.load(AO::SeqCst) {
+            let _ = child.kill();
+            return Err(anyhow!("cancelled"));
+        }
+        let Ok(line) = line else { break };
+        if let Some(v) = line.strip_prefix("out_time_ms=") {
+            // no total duration known; map to a slow crawl so the bar moves
+            if let Ok(us) = v.trim().parse::<f64>() {
+                let _ = us;
+                last_pct = (last_pct + 3).min(97);
+                prog.done.store(last_pct, AO::SeqCst);
+            }
+        }
+    }
+    let status = child.wait()?;
+    if !status.success() {
+        return Err(anyhow!("ffmpeg failed to download the episode"));
+    }
+    if prog.cancel.load(AO::SeqCst) {
+        return Err(anyhow!("cancelled"));
+    }
+    prog.done.store(100, AO::SeqCst);
+    let _ = out.parent();
+    let dest = mdir.join(dirname);
+    if dest.exists() {
+        std::fs::remove_dir_all(&dest)?;
+    }
+    std::fs::rename(&tmp, &dest)?;
+    Ok(())
+}
+
 /// One downloaded series found on disk: source folder name, series folder name, chapter count.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OnDiskSeries {
@@ -113,15 +243,24 @@ fn has_images(path: &Path) -> bool {
     listing(path).iter().any(|n| is_image(n) && !n.ends_with(".part"))
 }
 
-/// A completed chapter on disk: an image folder with at least one page, or a .cbz file.
-/// Interrupted downloads live in `<name>_tmp` folders and never count.
+fn has_text(path: &Path) -> bool {
+    path.join(TEXT_FILE).exists() && path.join(TEXT_FILE).metadata().map(|m| m.len() > 0).unwrap_or(false)
+}
+
+fn has_video(path: &Path) -> bool {
+    listing(path).iter().any(|n| is_video_file(n))
+}
+
+/// A completed chapter on disk: an image folder with at least one page, a .cbz
+/// file, a novel folder with `chapter.html`, or an episode folder with a video
+/// file. Interrupted downloads live in `<name>_tmp` folders and never count.
 fn is_downloaded_chapter(path: &Path) -> bool {
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     if name.starts_with('.') || name.ends_with(TMP_SUFFIX) {
         return false;
     }
     if path.is_dir() {
-        has_images(path)
+        has_images(path) || has_text(path) || has_video(path)
     } else {
         name.to_lowercase().ends_with(".cbz")
     }

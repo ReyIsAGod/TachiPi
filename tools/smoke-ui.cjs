@@ -273,13 +273,69 @@ let proc = null;
     return { ok: true, lClicks, rClicks };
   })()`);
   check("LTR: ArrowRight = next (right zone), ArrowLeft = back", ltr.ok && ltr.rClicks === 1 && ltr.lClicks === 1, JSON.stringify(ltr));
+  const kinds = await evaluate(cdp, `(async () => {
+    // libFiltered() is the unit under test; renderLibrary() re-fetches and
+    // would replace these fixtures with the real (empty) library.
+    const orig = invoke;
+    const patched = async (cmd, args) => {
+      if (cmd === 'get_library') return [
+        { id: 1, title: 'Manga One', unread: 1, categoryId: 0, kind: 'manga' },
+        { id: 2, title: 'Novel One', unread: 2, categoryId: 0, kind: 'novel' },
+        { id: 3, title: 'Anime One', unread: 0, categoryId: 0, kind: 'anime' },
+      ];
+      if (cmd === 'get_categories') return [];
+      return orig(cmd, args);
+    };
+    eval('invoke = patched');
+    S.categories = [];
+    S.libQuery = ''; S.libCat = 0; S.onlyUnread = false; S.libKind = 'manga';
+    await renderLibrary();
+    eval('invoke = orig');
+    const pills = [...document.querySelectorAll('[data-lib-kind]')].map(b => b.dataset.libKind + ':' + (b.classList.contains('on') ? 'on' : 'off'));
+    const mangaCards = document.querySelectorAll('#lib-body .card').length;
+    // Drive via the state setter + body re-render (click handlers re-render and
+    // first re-fetch the real library, which would clobber the fixtures).
+    S.libKind = 'novel'; renderLibraryBodyOnly();
+    const novelCards = document.querySelectorAll('#lib-body .card').length;
+    const novelOn = !!document.querySelector('[data-lib-kind="novel"]');
+    S.libKind = 'anime'; renderLibraryBodyOnly();
+    const animeCards = document.querySelectorAll('#lib-body .card').length;
+    S.libKind = 'manga'; renderLibraryBodyOnly();
+    return { pills, mangaCards, novelCards, novelOn, animeCards, kind: S.libKind };
+  })()`);
+  check("library: kind pills default to Manga and filter the shared grid", kinds.pills.join('|') === 'manga:on|novel:off|anime:off' && kinds.mangaCards === 1 && kinds.novelCards === 1 && kinds.animeCards === 1, JSON.stringify(kinds));
+  const novel = await evaluate(cdp, `(async () => {
+    const orig = invoke;
+    const patched = async (cmd, args) => {
+      if (cmd === 'get_novel_chapter') return { html: '<p>Hello novel world</p>', downloaded: false };
+      if (cmd === 'set_chapter_progress') return null;
+      return orig(cmd, args);
+    };
+    eval('invoke = patched');
+    S.manga = { id: 2, title: 'Novel One', kind: 'novel', source: 'lnreader:test' };
+    S.chapters = [{ id: 21, name: 'Ch 1', read: false, lastPage: 0, bookmark: false }];
+    S.defaults = { mode: 'paged', rtl: false, dual: false };
+    S.novelDefaults = { fontSize: 19, lineHeight: 1.75, width: 720 };
+    S.reader = null;
+    openReader(0);
+    for (let w = 0; w < 30; w++) {
+      await new Promise(r => setTimeout(r, 200));
+      if (document.querySelector('.novel-text')) break;
+    }
+    const art = document.querySelector('.novel-text');
+    const ok = !!art && art.textContent.includes('Hello novel world');
+    const hasModeSeg = !!document.querySelector('#rd-mode');
+    eval('invoke = orig');
+    return { ok, hasModeSeg: !!hasModeSeg, kind: S.reader && S.reader.kind };
+  })()`);
+  check("novel reader: text renders, no paged/webtoon seg", novel.ok && !novel.hasModeSeg && novel.kind === 'novel', JSON.stringify(novel));
   const cont = await evaluate(cdp, `(async () => {
     S.library = [
       { id: 7, title: 'Unread Series', unread: 3, categoryId: 0 },
       { id: 8, title: 'Finished Series', unread: 0, categoryId: 0 },
     ];
     S.categories = [];
-    S.libQuery = ''; S.libCat = 0; S.onlyUnread = false;
+    S.libQuery = ''; S.libCat = 0; S.onlyUnread = false; S.libKind = 'manga';
     await renderLibrary();
     const btns = document.querySelectorAll('.continue-btn');
     const finished = document.querySelector('.card[data-id="8"] .continue-btn');
