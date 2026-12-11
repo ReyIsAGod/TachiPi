@@ -131,8 +131,10 @@ input, select, textarea { font-family: inherit; }
 .tb-btn:hover { background: var(--panel-2); color: var(--text); }
 /* Sidebar-toggle glyph is an outline icon (stroke rect + divider). The generic
    light-theme rule fills every #titlebar SVG, which would turn the rect into a
-   solid block — keep this one outline-only (and following currentColor) always. */
-#sidebar-toggle svg { fill: none; }
+   solid block — keep this one outline-only (and following currentColor) always.
+   Specificity must beat `[data-theme="light"] #titlebar svg` (ID+attr+elem),
+   hence the doubled ID and !important. */
+#titlebar #sidebar-toggle svg { fill: none !important; stroke: currentColor; }
 /* Close hover stays red with white X (its own background, theme-independent). */
 .tb-close:hover { background: #e81123; color: #fff; }
 /* Light mode: every icon follows the (dark) text colour — never a hard-coded
@@ -195,9 +197,20 @@ body.sidebar-collapsed .nav-item.active::before { left: 0; }
   text-align: left; width: 100%; white-space: nowrap; transition: background .15s, color .15s; }
 .side-foot-btn:hover { background: var(--panel); color: var(--text); }
 .side-foot-btn.active { background: var(--gold-soft); color: var(--text); border-color: var(--gold-nav-border); }
-.side-foot-btn .nav-label { flex: 1; }
-body.sidebar-collapsed .side-foot-btn { justify-content: center; padding: 11px 0; gap: 0; }
-body.sidebar-collapsed .side-foot-btn .nav-label { display: none; }
+/* Footer glyphs follow icon colour like the main nav (the base .nav-svg fill
+   rule is scoped to .nav-item, so without this the settings gear rendered
+   with the SVG default fill — black — in dark mode). */
+.side-foot-btn .nav-svg { fill: currentColor; stroke: none; opacity: .72; transition: opacity .15s; }
+.side-foot-btn:hover .nav-svg { opacity: .95; }
+.side-foot-btn.active .nav-svg { opacity: 1; }
+/* Icons-only footer actions: expanded = theme left, settings right (row with
+   a spacer); collapsed rail = theme above settings (column). */
+.side-foot-actions { display: flex; align-items: center; gap: 4px; }
+.side-foot-actions .spacer { flex: 1; }
+.side-foot-actions .side-foot-btn { width: auto; padding: 10px 11px; }
+body.sidebar-collapsed .side-foot-actions { flex-direction: column; }
+body.sidebar-collapsed .side-foot-actions .spacer { display: none; }
+body.sidebar-collapsed .side-foot-btn { justify-content: center; padding: 11px; }
 .server-pill { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 10px; background: var(--panel);
   border: 1px solid var(--border); font-size: 12px; color: var(--muted); cursor: pointer; white-space: nowrap; overflow: hidden; }
 .server-pill:hover { color: var(--text); }
@@ -224,8 +237,8 @@ strong { font-weight: 650; }
 .search-box { position: relative; display: inline-flex; align-items: stretch; }
 .search-box input { width: 240px; }
 /* Library search: field selector at the right end of the search box. */
-.search-box.has-field select { border-left: none; border-radius: 0 10px 10px 0; padding-right: 26px; cursor: pointer; }
-.search-box.has-field input[type="search"] { border-radius: 10px 0 0 10px; }
+.search-box.has-field select { border-left: none; border-radius: 0 999px 999px 0; padding-right: 26px; cursor: pointer; }
+.search-box.has-field input[type="search"] { border-radius: 999px 0 0 999px; }
 .search-box.has-field .sel-chev { right: 8px; }
 /* Pill toggle (e.g. Library "Unread only"): a pill-shaped switch button. */
 .pill-toggle { display: inline-flex; align-items: center; gap: 7px; padding: 6px 14px 6px 12px; border-radius: 999px;
@@ -235,12 +248,22 @@ strong { font-weight: 650; }
 .pill-toggle .pill-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--faint); flex: 0 0 auto; transition: background .15s; }
 .pill-toggle.on { background: var(--accent); color: var(--bg); border-color: transparent; }
 .pill-toggle.on .pill-dot { background: var(--bg); }
-input[type="text"], input[type="password"], input[type="search"], select, textarea {
+input[type="text"], input[type="password"], input[type="search"], input[type="number"], select, textarea {
   background: var(--panel); border: 1px solid var(--border); color: var(--text); border-radius: 10px;
   padding: 8px 12px; font-size: 13.5px; outline: none; transition: border-color .15s, box-shadow .15s; }
 input:focus, select:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--panel-2); }
 input::placeholder { color: var(--faint); }
+/* Number inputs (colour RGB/HSL fields): hide the browser spinners so they
+   match the other text fields, and keep the height consistent. */
+input[type="number"]::-webkit-outer-spin-button,
+input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
+/* All dropdowns get curved edges. Native <select> popups are OS-rendered
+   (WebView2/Chromium ignores border-radius there), so the closed control is
+   fully rounded and the app-drawn menus (.menu) are rounded to match. */
+select { border-radius: 999px; }
 select option { background: var(--bg-2); color: var(--text); }
+.menu { border-radius: 14px; }
 .btn { display: inline-flex; align-items: center; gap: 6px; padding: 8px 14px; border-radius: 10px; font-size: 13px; font-weight: 600;
   border: 1px solid var(--border); background: var(--panel); color: var(--text); transition: background .15s, transform .1s; }
 .btn:hover { background: var(--panel-2); } .btn:active { transform: scale(.97); }
@@ -378,7 +401,7 @@ img.cover-broken { display: none !important; }
 /* Language dropdown next to the source filter: padded custom select with
    the chevron inset from the edge (native arrow sits too close to the text). */
 .select-wrap { position: relative; display: inline-flex; }
-.select-wrap select { appearance: none; -webkit-appearance: none; padding: 9px 34px 9px 12px; border-radius: 10px; cursor: pointer; }
+.select-wrap select { appearance: none; -webkit-appearance: none; padding: 9px 34px 9px 12px; border-radius: 999px; cursor: pointer; }
 .select-wrap .sel-chev { position: absolute; right: 11px; top: 50%; transform: translateY(-50%); color: var(--muted); pointer-events: none; display: inline-flex; }
 .select-wrap .sel-chev .ic { width: 18px; height: 18px; }
 .select-wrap select:hover { border-color: var(--accent-2); }
@@ -513,7 +536,11 @@ img.cover-broken { display: none !important; }
 /* Custom colour scheme pickers (Settings → Appearance): colour wheel +
    hex / RGB / HSL fields, kept in sync. Height matches text inputs. */
 .color-field { align-items: flex-start; }
-.color-wheel { width: 44px; height: 34px; padding: 2px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); cursor: pointer; flex: 0 0 auto; margin-top: 16px; }
+/* Colour wheel: a rounded swatch in the panel style (not a raw browser
+   colour box), hover/focus states matching the text inputs. */
+.color-wheel { width: 44px; height: 34px; padding: 2px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); cursor: pointer; flex: 0 0 auto; margin-top: 16px; transition: border-color .15s, box-shadow .15s; }
+.color-wheel:hover { border-color: var(--accent-2); }
+.color-wheel:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--panel-2); outline: none; }
 .color-hex { width: 92px; font-family: ui-monospace, Consolas, monospace; }
 /* Each input kind (Hex/RGB/HSL) is labelled ABOVE its boxes. */
 .color-kind-wrap { display: inline-flex; flex-direction: column; gap: 2px; }

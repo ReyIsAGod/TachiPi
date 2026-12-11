@@ -561,11 +561,16 @@ function applyCustomScheme() {
 }
 function normalizeThemePref(pref) {
   // Migration path: pre-"Default" installs stored dark/light/system. Dark and
-  // light become the single Default scheme at that remembered mode; System
-  // stays System.
+  // light become the single Default scheme at that remembered mode. The old
+  // "system" option is gone: it becomes Default at whatever mode the OS was
+  // resolving to, so the sidebar toggle owns dark/light from here on.
   if (pref === "dark" || pref === "light") return { theme: "default", defaultThemeMode: pref };
-  if (pref === "default" || pref === "custom" || pref === "system") return { theme: pref, defaultThemeMode: null };
-  return { theme: "system", defaultThemeMode: null };
+  if (pref === "system") {
+    const sys = window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+    return { theme: "default", defaultThemeMode: sys };
+  }
+  if (pref === "default" || pref === "custom") return { theme: pref, defaultThemeMode: null };
+  return { theme: "default", defaultThemeMode: "dark" };
 }
 function applyTheme(pref) {
   const el = document.documentElement;
@@ -581,7 +586,11 @@ function applyTheme(pref) {
   el.dataset.theme = resolvedTheme(pref);
 }
 window.matchMedia("(prefers-color-scheme: light)").addEventListener?.("change", () => {
-  if ((S.settings?.theme || S.meta?.theme || "system") === "system") applyTheme("system");
+  // Legacy "system" installs (not yet migrated) still follow the OS; once
+  // migrated to Default, the sidebar toggle owns the mode and OS changes are
+  // ignored.
+  const cur = S.settings?.theme || S.meta?.theme;
+  if (!cur || cur === "system") applyTheme("system");
 });
 async function persistCustomColors() {
   const c = customColors();
@@ -727,29 +736,31 @@ function renderNav() {
   renderSideFoot();
 }
 /* Sidebar footer: theme toggle + Settings, pinned to the bottom, icons only
-   (the label shows only while expanded; the rail keeps just the glyph). */
+   in both expanded and collapsed states. Expanded: theme left, Settings
+   right. Collapsed rail: theme above Settings (flex column). */
 function renderSideFoot() {
   const foot = $("#side-foot");
   if (!foot) return;
   const theme = S.settings?.theme || S.meta?.theme || "system";
   const resolved = resolvedTheme(theme);
-  const isDefault = theme === "default" || theme === "system" || theme === "dark" || theme === "light";
+  const isDefault = theme === "default";
   const pill = $("#server-pill");
   foot.innerHTML = "";
   if (pill) foot.appendChild(pill);
-  // Theme toggle: only in the built-in "Default" scheme (and when System is
-  // following the OS, toggling pins an explicit dark/light choice).
+  const actions = document.createElement("div");
+  actions.className = "side-foot-actions";
+  // Theme toggle: only in the built-in "Default" scheme.
   if (isDefault) {
     const tb = document.createElement("button");
     tb.className = "side-foot-btn";
     tb.id = "theme-toggle";
     tb.title = resolved === "light" ? "Switch to dark mode" : "Switch to light mode";
     tb.setAttribute("aria-label", tb.title);
-    tb.innerHTML = `<span class="nav-icon">${icon(resolved === "light" ? "brightness6" : "brightness6")}</span><span class="nav-label">${resolved === "light" ? "Dark" : "Light"}</span>`;
+    tb.innerHTML = `<span class="nav-icon">${icon("brightness6")}</span>`;
     // The glyph is the same half-filled circle in both states (Material
-    // brightness_6); the label names the mode you'd switch TO.
+    // brightness_6); the tooltip names the mode you'd switch TO.
     tb.onclick = async () => {
-      const next = resolvedTheme(S.settings?.theme || S.meta?.theme || "system") === "light" ? "dark" : "light";
+      const next = resolvedTheme(S.settings?.theme || S.meta?.theme || "default") === "light" ? "dark" : "light";
       S.defaultThemeMode = next;
       if (S.settings) S.settings.theme = "default";
       if (S.meta) S.meta.theme = "default";
@@ -758,16 +769,21 @@ function renderSideFoot() {
       applyTheme("default");
       renderSideFoot();
     };
-    foot.insertBefore(tb, pill);
+    actions.appendChild(tb);
   }
+  const spacer = document.createElement("span");
+  spacer.className = "spacer";
+  actions.appendChild(spacer);
   const sb = document.createElement("button");
   const settingsActive = S.tab === "settings" && !S.manga && !S.reader;
   sb.className = "side-foot-btn" + (settingsActive ? " active" : "");
-  sb.title = S.collapsed ? "Settings" : "";
+  sb.title = "Settings";
+  sb.setAttribute("aria-label", "Settings");
   sb.dataset.tab = "settings";
-  sb.innerHTML = `<span class="nav-icon">${navIcon("settings", settingsActive)}</span><span class="nav-label">Settings</span>`;
+  sb.innerHTML = `<span class="nav-icon">${navIcon("settings", settingsActive)}</span>`;
   sb.onclick = () => gotoTab("settings");
-  foot.insertBefore(sb, pill);
+  actions.appendChild(sb);
+  foot.appendChild(actions);
 }
 function resolvedTheme(pref) {
   if (pref === "custom") return "dark";
@@ -2669,13 +2685,12 @@ const SETTINGS_SECTIONS = [
   { id: "browse", label: "Browse & search" },
   { id: "sync", label: "Sync" },
   { id: "downloads", label: "Downloads" },
-  { id: "shelves", label: "Shelves" },
   { id: "hidden", label: "Hidden section" },
   { id: "appearance", label: "Appearance" },
   { id: "updates", label: "Updates" },
   { id: "reader", label: "Reader defaults" },
   { id: "keybinds", label: "Keybinds" },
-  { id: "covers", label: "Cover cache" },
+  { id: "advanced", label: "Advanced" },
   { id: "about", label: "About" },
 ];
 function settingsSectionsInDom(root) {
@@ -2744,8 +2759,8 @@ function buildSettingsNav(root) {
 function iconForSection(id) {
   const map = {
     sidebar: "browse", server: "extension", browse: "public", sync: "sync",
-    downloads: "download", shelves: "label", hidden: "visibilityOff", appearance: "palette",
-    updates: "update", reader: "menuBook", keybinds: "menuBook", covers: "photoLibrary", about: "info",
+    downloads: "download", hidden: "visibilityOff", appearance: "palette",
+    updates: "update", reader: "menuBook", keybinds: "menuBook", advanced: "extension", about: "info",
   };
   const name = map[id];
   return name ? icon(name, id === "hidden" ? { outline: true } : {}) : "";
@@ -2799,10 +2814,10 @@ async function renderSettings() {
   }).join("");
   const srv = S.server || {};
   const syn = S.sync || {};
-  // Normalize the colour-scheme preference (legacy dark/light → Default at
-  // that mode); the toggle in the sidebar then owns dark/light from here.
+  // Normalize the colour-scheme preference (legacy dark/light/system →
+  // Default at that mode); the toggle in the sidebar then owns dark/light.
   {
-    const norm = normalizeThemePref(s.theme || "system");
+    const norm = normalizeThemePref(s.theme || "default");
     if (s.theme !== norm.theme || (norm.defaultThemeMode && s.defaultThemeMode !== norm.defaultThemeMode)) {
       s.theme = norm.theme;
       if (norm.defaultThemeMode) { s.defaultThemeMode = norm.defaultThemeMode; S.defaultThemeMode = norm.defaultThemeMode; }
@@ -2864,16 +2879,6 @@ function settingsTailHtml(s) {
       <div class="field"><label class="chk"><input type="checkbox" id="set-cbz" ${s.dlCbz ? "checked" : ""}> Save chapters as .cbz</label></div>
       <div class="field"><label class="chk"><input type="checkbox" id="set-autodl" ${s.autoDownload ? "checked" : ""}> Auto-download new chapters (all library series, except any excluded on its series page)</label></div>
       <div class="field"><label class="chk"><input type="checkbox" id="set-autodl-unread" ${s.autoDlUnreadOnly ? "checked" : ""} ${s.autoDownload ? "" : "disabled"}> …unread chapters only</label></div>
-      <div class="field"><label>Import</label>
-        <button class="btn" id="set-import">${icon("download")} Import downloaded</button>
-        <span id="set-import-progress" class="spin-row"></span></div>
-      <div class="field"><label>Library</label>
-        <button class="btn" id="set-lib-meta">${icon("refresh")} Refresh metadata & covers</button>
-        <span class="faint small">Re-fetches details and covers for every library series.</span></div>
-    </div>
-    <div class="set-section" data-set-section="shelves" id="set-sec-shelves"><h2>${icon("label")} Shelves</h2>
-      <p class="hint">Manage your library shelves (categories). Series keep exactly one shelf; “Default comics” is built in. Deleting a shelf moves its series back to Default comics.</p>
-      <button class="btn" id="set-lib-cats">${icon("label")} Manage shelves…</button>
     </div>
     <div class="set-section" data-set-section="hidden" id="set-sec-hidden"><h2>${icon("visibilityOff", { outline: true })} Hidden section</h2>
       <p class="hint">Series hidden with Hide move to the locked Hidden tab and vanish from Library, History and Browse — nothing on disk changes. It locks again whenever the app closes.</p>
@@ -2882,7 +2887,7 @@ function settingsTailHtml(s) {
     <div class="set-section" data-set-section="appearance" id="set-sec-appearance"><h2>${icon("palette")} Appearance</h2>
       <div class="field"><label>Colour scheme</label>
         <div class="seg" id="set-theme">
-          ${[["default", "Default"], ["system", "System"], ["custom", "New (custom)"]].map(([t, label]) => `<button class="${(s.theme || "system") === t ? "active" : ""}" data-theme="${t}">${label}</button>`).join("")}
+          ${[["default", "Default"], ["custom", "New (custom)"]].map(([t, label]) => `<button class="${(s.theme || "default") === t ? "active" : ""}" data-theme="${t}">${label}</button>`).join("")}
         </div>
         <span class="faint small">Default follows the light/dark toggle in the sidebar.</span></div>
       <div id="custom-scheme" style="${(s.theme || "system") === "custom" ? "" : "display:none"}">
@@ -2939,10 +2944,21 @@ function settingsTailHtml(s) {
         </div>`).join("")}</div>
       <button class="btn small ghost" id="set-kb-reset">Reset keybinds</button>
     </div>
-    <div class="set-section" data-set-section="covers" id="set-sec-covers"><h2>${icon("photoLibrary")} Cover cache</h2>
-      <p class="hint">Covers are saved locally so they show offline. Size: ${((s.coversSize || 0) / 1048576).toFixed(1)} MB</p>
-      <button class="btn" id="set-clear-covers">Clear cover cache</button>
-      <span class="code" style="margin-left:10px">${esc(s.coversDir || "")}</span>
+    <div class="set-section" data-set-section="advanced" id="set-sec-advanced"><h2>${icon("extension")} Advanced</h2>
+      <p class="hint">Maintenance actions: importing already-downloaded chapters, refreshing library metadata, managing shelves, and the cover cache.</p>
+      <div class="field"><label>Import</label>
+        <button class="btn" id="set-import">${icon("download")} Import downloaded</button>
+        <span id="set-import-progress" class="spin-row"></span></div>
+      <div class="field"><label>Metadata</label>
+        <button class="btn" id="set-lib-meta">${icon("refresh")} Refresh metadata & covers</button>
+        <span class="faint small">Re-fetches details and covers for every library series.</span></div>
+      <div class="field"><label>Shelves</label>
+        <button class="btn" id="set-lib-cats">${icon("label")} Manage shelves…</button>
+        <span class="faint small">“Default comics” is built in; deleting a shelf moves its series back there.</span></div>
+      <div class="field"><label>Cover cache</label>
+        <button class="btn" id="set-clear-covers">${icon("photoLibrary")} Clear cover cache</button>
+        <span class="faint small" id="set-covers-size">Size: ${((s.coversSize || 0) / 1048576).toFixed(1)} MB</span></div>
+      <div class="field"><label></label><span class="code">${esc(s.coversDir || "")}</span></div>
     </div>
     <div class="set-section" data-set-section="about" id="set-sec-about"><h2>${icon("info")} About</h2>
       <div class="field"><label>TachiPi</label><span>${esc(S.meta?.version || "")}</span></div>
@@ -3534,8 +3550,8 @@ function bindSettingsTail(root, set) {
     // Update just the size text in place — no page reload.
     const size = await invoke("get_settings").catch(() => null);
     if (size && S.settings) S.settings.coversSize = size.coversSize;
-    const hint = e.target.closest(".set-section")?.querySelector(".hint");
-    if (hint && S.settings) hint.textContent = `Covers are saved locally so they show offline. Size: ${((S.settings.coversSize || 0) / 1048576).toFixed(1)} MB`;
+    const hint = $("#set-covers-size", root);
+    if (hint && S.settings) hint.textContent = `Size: ${((S.settings.coversSize || 0) / 1048576).toFixed(1)} MB`;
   });
   $("#set-updates-check", root)?.addEventListener("click", async () => {
     const host = $("#set-updates-result", root);

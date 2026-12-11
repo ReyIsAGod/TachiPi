@@ -101,7 +101,7 @@ let proc = null;
       .filter(b => b.style.display !== 'none').map(b => b.dataset.setNav);
     return { visible, navVisible };
   })()`);
-  check("settings: search filters to Cover cache", searchRes.visible.includes('covers') && !searchRes.visible.includes('keybinds') && searchRes.navVisible.includes('covers'), JSON.stringify(searchRes));
+  check("settings: search filters to Advanced (cover cache lives there)", searchRes.visible.includes('advanced') && !searchRes.visible.includes('keybinds') && searchRes.navVisible.includes('advanced'), JSON.stringify(searchRes));
   await evaluate(cdp, `(() => { const i = document.querySelector('#set-search'); if (i) { i.value=''; i.dispatchEvent(new Event('input',{bubbles:true})); } })()`);
   await sleep(600);
   const cleared = await evaluate(cdp, `document.querySelectorAll('.set-section.set-hidden').length`);
@@ -126,7 +126,7 @@ let proc = null;
       goodVar: getComputedStyle(document.documentElement).getPropertyValue('--good').trim(),
     };
   })()`);
-  check("custom scheme: New after defaults + pickers + icon toggle + flat gold", custom1.segBtns.join('|') === 'Default|System|New (custom)'
+  check("custom scheme: New after defaults + pickers + icon toggle + flat gold", custom1.segBtns.join('|') === 'Default|New (custom)'
     && custom1.panelVisible && custom1.wheels === 3 && custom1.hexes === 3 && custom1.rgbInputs === 9 && custom1.hslInputs === 9
     && custom1.iconToggle && custom1.theme === 'dark' && custom1.goldFlat, JSON.stringify(custom1));
   check("custom scheme: status colours unchanged", custom1.goodVar.trim() === '#4ade80', "good=" + custom1.goodVar);
@@ -172,9 +172,17 @@ let proc = null;
       await new Promise(r => setTimeout(r, 600));
       hiddenOpened = document.querySelector('#view-hidden.active') !== null;
     }
-    return { toggleVisible, afterToggle, hiddenNav, settingsNav, settingsFoot, hiddenOpened };
+    const segBtns = [...document.querySelectorAll('#set-theme button')].map(b => b.textContent.trim()).join('|');
+    const footBtnLabels = [...document.querySelectorAll('.side-foot-btn .nav-label')].length;
+    const hasAdvanced = !!document.querySelector('[data-set-section="advanced"]');
+    const hasCoversSec = !!document.querySelector('[data-set-section="covers"]');
+    const hasShelvesSec = !!document.querySelector('[data-set-section="shelves"]');
+    return { toggleVisible, afterToggle, hiddenNav, settingsNav, settingsFoot, hiddenOpened, segBtns, footBtnLabels, hasAdvanced, hasCoversSec, hasShelvesSec };
   })()`);
   check("sidebar: theme toggle in default + settings in footer (no hidden entry)", extras.toggleVisible && extras.settingsFoot && !extras.settingsNav && !extras.hiddenNav, JSON.stringify(extras));
+  check("appearance: no System option (only Default | New (custom))", extras.segBtns === 'Default|New (custom)', JSON.stringify(extras));
+  check("sidebar footer: icons only (no labels in either state)", extras.footBtnLabels === 0, JSON.stringify(extras));
+  check("settings: Advanced section holds cover cache + shelves moved there", extras.hasAdvanced && !extras.hasCoversSec && !extras.hasShelvesSec, JSON.stringify(extras));
   check("hidden: /hidden in library search opens section", extras.hiddenOpened === true, JSON.stringify(extras));
 
   const rtl = await evaluate(cdp, `(async () => {
