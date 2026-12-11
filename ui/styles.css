@@ -129,6 +129,10 @@ input, select, textarea { font-family: inherit; }
 .tb-btn { background: transparent; border: none; color: var(--muted); width: 34px; height: 32px; border-radius: 8px;
   display: inline-flex; align-items: center; justify-content: center; font-size: 13px; transition: background .15s, color .15s; }
 .tb-btn:hover { background: var(--panel-2); color: var(--text); }
+/* Sidebar-toggle glyph is an outline icon (stroke rect + divider). The generic
+   light-theme rule fills every #titlebar SVG, which would turn the rect into a
+   solid block — keep this one outline-only (and following currentColor) always. */
+#sidebar-toggle svg { fill: none; }
 /* Close hover stays red with white X (its own background, theme-independent). */
 .tb-close:hover { background: #e81123; color: #fff; }
 /* Light mode: every icon follows the (dark) text colour — never a hard-coded
@@ -183,7 +187,17 @@ body.sidebar-collapsed #sidebar { width: var(--sidebar-rail); }
 body.sidebar-collapsed .nav-label, body.sidebar-collapsed .side-foot-text { display: none; }
 body.sidebar-collapsed .nav-item { justify-content: center; padding: 11px 0; gap: 0; }
 body.sidebar-collapsed .nav-item.active::before { left: 0; }
-.side-foot { border-top: 1px solid var(--border); padding-top: 10px; }
+.side-foot { border-top: 1px solid var(--border); padding-top: 10px; display: flex; flex-direction: column; gap: 4px; }
+/* Footer icon buttons (theme toggle + Settings): icons only; in the expanded
+   sidebar they're full-width nav-style rows, in the rail they're centered. */
+.side-foot-btn { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 11px;
+  border: 1px solid transparent; background: transparent; color: var(--muted); font-size: 14px; font-weight: 550;
+  text-align: left; width: 100%; white-space: nowrap; transition: background .15s, color .15s; }
+.side-foot-btn:hover { background: var(--panel); color: var(--text); }
+.side-foot-btn.active { background: var(--gold-soft); color: var(--text); border-color: var(--gold-nav-border); }
+.side-foot-btn .nav-label { flex: 1; }
+body.sidebar-collapsed .side-foot-btn { justify-content: center; padding: 11px 0; gap: 0; }
+body.sidebar-collapsed .side-foot-btn .nav-label { display: none; }
 .server-pill { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 10px; background: var(--panel);
   border: 1px solid var(--border); font-size: 12px; color: var(--muted); cursor: pointer; white-space: nowrap; overflow: hidden; }
 .server-pill:hover { color: var(--text); }
@@ -207,8 +221,20 @@ strong { font-weight: 650; }
 
 /* toolbar controls */
 .toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
-.search-box { position: relative; }
+.search-box { position: relative; display: inline-flex; align-items: stretch; }
 .search-box input { width: 240px; }
+/* Library search: field selector at the right end of the search box. */
+.search-box.has-field select { border-left: none; border-radius: 0 10px 10px 0; padding-right: 26px; cursor: pointer; }
+.search-box.has-field input[type="search"] { border-radius: 10px 0 0 10px; }
+.search-box.has-field .sel-chev { right: 8px; }
+/* Pill toggle (e.g. Library "Unread only"): a pill-shaped switch button. */
+.pill-toggle { display: inline-flex; align-items: center; gap: 7px; padding: 6px 14px 6px 12px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--panel); color: var(--muted); font-size: 13px; font-weight: 600;
+  transition: background .15s, color .15s, border-color .15s; }
+.pill-toggle:hover { color: var(--text); border-color: var(--accent-2); }
+.pill-toggle .pill-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--faint); flex: 0 0 auto; transition: background .15s; }
+.pill-toggle.on { background: var(--accent); color: var(--bg); border-color: transparent; }
+.pill-toggle.on .pill-dot { background: var(--bg); }
 input[type="text"], input[type="password"], input[type="search"], select, textarea {
   background: var(--panel); border: 1px solid var(--border); color: var(--text); border-radius: 10px;
   padding: 8px 12px; font-size: 13.5px; outline: none; transition: border-color .15s, box-shadow .15s; }
@@ -263,8 +289,7 @@ select option { background: var(--bg-2); color: var(--text); }
 
 /* ---------- cover cards ---------- */
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 14px 12px; }
-.card { cursor: pointer; border-radius: var(--radius); transition: transform .15s; -webkit-user-select: none; user-select: none; }
-.card:hover { transform: translateY(-3px); }
+.card { position: relative; cursor: pointer; border-radius: var(--radius); -webkit-user-select: none; user-select: none; }
 .card .cover-wrap { position: relative; aspect-ratio: 2/3; border-radius: var(--radius); overflow: hidden;
   background: var(--panel-2); border: 1px solid var(--border); box-shadow: 0 8px 24px rgba(0,0,0,.3); }
 .card img.cover { width: 100%; height: 100%; object-fit: cover; display: block; }
@@ -278,13 +303,17 @@ select option { background: var(--bg-2); color: var(--text); }
   box-shadow: 0 2px 8px rgba(0,0,0,.35), inset 0 0 0 1px rgba(138,101,18,.35);
   display: flex; align-items: center; justify-content: center; }
 .badge.lib { left: auto; right: 8px; background: #059669; font-size: 11px; }
+/* Unread count: pinned to the card's top-right, raised slightly above the
+   cover's top edge with a small right inset. It lives on .card (not inside
+   .cover-wrap, whose overflow:hidden would clip the raise). */
+.badge.unread { left: auto; right: 8px; top: -6px; z-index: 4; }
 /* Continue-reading button (Library covers with unread chapters): circular
-   open-book button pinned bottom-right. Colours come from the theme tokens
-   (--accent on --bg, like .btn.primary) so it follows the active — including
-   custom — colour scheme. */
+   open-book button pinned bottom-right. No border; the circle fill is the
+   theme background (black in dark, ivory/white in light) and the glyph uses
+   the theme text colour, like other icons. */
 .continue-btn { position: absolute; right: 8px; bottom: 8px; z-index: 3; width: 34px; height: 34px;
   border-radius: 50%; display: flex; align-items: center; justify-content: center;
-  background: var(--accent); color: var(--bg); border: 1px solid var(--border);
+  background: var(--bg); color: var(--text); border: none;
   box-shadow: 0 2px 8px rgba(0,0,0,.35); transition: transform .12s ease, filter .15s; }
 .continue-btn:hover { transform: scale(1.1); filter: brightness(.92); }
 .continue-btn:active { transform: scale(.96); }
@@ -360,6 +389,9 @@ img.cover-broken { display: none !important; }
 .chapter-row.bookmarked .row-title { color: var(--text); }
 
 /* ---------- manga page ---------- */
+/* Manga back button stays reachable while the chapter list scrolls. */
+.manga-back-bar { position: sticky; top: -22px; z-index: 6; margin: -22px -26px 12px; padding: 22px 26px 10px;
+  background: linear-gradient(180deg, var(--bg) 82%, transparent); }
 .manga-hero { display: flex; gap: 18px; margin-bottom: 10px; align-items: stretch; }
 .manga-cover { width: 140px; align-self: stretch; border-radius: 12px; object-fit: cover; border: 1px solid var(--border);
   box-shadow: var(--shadow); flex: 0 0 auto; background: var(--panel-2); }
@@ -401,13 +433,18 @@ img.cover-broken { display: none !important; }
 .reader-bar .btn:hover { background: #262626; }
 .reader-bar .btn.on { background: linear-gradient(135deg, rgba(249,231,159,.28), rgba(212,175,55,.16) 55%, rgba(184,134,11,.24)); color: #f3d67b; border-color: rgba(212,175,55,.55); }
 .reader-bar .btn.on .ic { fill: url(#goldGrad); }
-.reader-title { font-weight: 700; font-size: 14px; }
+/* Centered group: prev chapter | "Title — Chapter · page" | next chapter. */
+.reader-center { display: flex; align-items: center; gap: 10px; flex: 1; justify-content: center; min-width: 0; }
+.reader-title { font-weight: 700; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .reader-page-ind { color: #9aa3b8; font-size: 12.5px; font-variant-numeric: tabular-nums; }
 .reader-stage { position: absolute; top: 52px; bottom: 0; left: 0; right: 0; overflow: hidden; }
 .reader-stage.webtoon { overflow-y: auto; }
-.paged-wrap { display: flex; align-items: center; justify-content: center; gap: 4px; height: 100%; padding: 14px; position: relative; }
+.paged-wrap { display: flex; align-items: center; justify-content: center; gap: 0; height: 100%; padding: 14px; position: relative; }
 .paged-wrap img { max-height: 100%; max-width: 100%; object-fit: contain; border-radius: 4px; box-shadow: 0 10px 40px rgba(0,0,0,.5); }
 .paged-wrap img.side { max-width: 49%; }
+/* Two-page spread reads as one image: no gap, no inner rounding/shadow seam. */
+.paged-wrap img.side.left-page { border-radius: 4px 0 0 4px; box-shadow: none; }
+.paged-wrap img.side.right-page { border-radius: 0 4px 4px 0; box-shadow: none; }
 .paged-zone { position: absolute; top: 0; bottom: 0; width: 33%; z-index: 2; cursor: pointer; }
 .paged-zone.left { left: 0; } .paged-zone.right { right: 0; }
 .paged-zone.center { left: 33%; width: 34%; cursor: default; }
@@ -475,11 +512,24 @@ img.cover-broken { display: none !important; }
 .sync-qr svg { width: 172px; height: 172px; display: block; }
 /* Custom colour scheme pickers (Settings → Appearance): colour wheel +
    hex / RGB / HSL fields, kept in sync. Height matches text inputs. */
-.color-field { align-items: center; }
-.color-wheel { width: 44px; height: 34px; padding: 2px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); cursor: pointer; flex: 0 0 auto; }
+.color-field { align-items: flex-start; }
+.color-wheel { width: 44px; height: 34px; padding: 2px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); cursor: pointer; flex: 0 0 auto; margin-top: 16px; }
 .color-hex { width: 92px; font-family: ui-monospace, Consolas, monospace; }
+/* Each input kind (Hex/RGB/HSL) is labelled ABOVE its boxes. */
+.color-kind-wrap { display: inline-flex; flex-direction: column; gap: 2px; }
+.color-kind { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .6px; color: var(--faint); line-height: 1.2; }
+.color-kind-inputs { display: inline-flex; gap: 4px; align-items: center; }
+.color-kind-inputs input { width: 52px; text-align: center; }
+.color-kind-inputs input.color-hex { width: 92px; text-align: left; }
 .color-rgb, .color-hsl { display: inline-flex; gap: 4px; align-items: center; }
 .color-rgb input, .color-hsl input { width: 52px; text-align: center; }
+/* Saved custom-scheme presets. */
+.scheme-preset-list { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.scheme-preset { display: inline-flex; align-items: center; gap: 8px; padding: 6px 8px 6px 12px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--panel); font-size: 12.5px; font-weight: 600; }
+.scheme-preset-dots { display: inline-flex; gap: 3px; }
+.scheme-dot { width: 12px; height: 12px; border-radius: 50%; border: 1px solid var(--border); display: inline-block; }
+.scheme-preset-name { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .scheme-preview { display: flex; flex-wrap: wrap; gap: 8px 14px; margin: 4px 0 12px; }
 .scheme-swatch { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
 .scheme-swatch-chip { width: 18px; height: 18px; border-radius: 6px; border: 1px solid var(--border); display: inline-block; flex: 0 0 auto; }

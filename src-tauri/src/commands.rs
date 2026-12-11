@@ -48,6 +48,7 @@ pub async fn app_meta(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Value> 
         "firstTab": logic::first_visible_tab(&nav_order, &nav_hidden),
         "theme": state.db().setting("theme").unwrap_or_else(|| "system".into()),
         "customColors": state.db().setting("custom_colors"),
+        "defaultThemeMode": state.db().setting("default_theme_mode").unwrap_or_else(|| "dark".into()),
         "sidebarCollapsed": state.db().setting("sidebar_collapsed").as_deref() == Some("1"),
         "librarySort": state.db().setting("library_sort"),
         "librarySortAscending": state.db().setting("library_sort_ascending").as_deref() != Some("0"),
@@ -1259,6 +1260,8 @@ pub async fn get_settings(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Val
             "defaultStoreDone": get("default_store_done", "0") == "1",
             "keybinds": get("keybinds", ""),
             "customColors": get("custom_colors", ""),
+            "defaultThemeMode": get("default_theme_mode", "dark"),
+            "customSchemePresets": get("custom_scheme_presets", ""),
         }))
     })
     .await

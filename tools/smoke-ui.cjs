@@ -63,7 +63,7 @@ let proc = null;
     navItems: document.querySelectorAll('#nav .nav-item').length,
     hasTitlebar: !!document.querySelector('#titlebar'),
   }))()`);
-  check("boot: library active + nav rendered", boot.libActive && boot.navItems >= 7 && boot.hasTitlebar, JSON.stringify(boot));
+  check("boot: library active + nav rendered", boot.libActive && boot.navItems >= 6 && boot.hasTitlebar, JSON.stringify(boot));
   await evaluate(cdp, `document.querySelector('[data-tab="settings"]')?.click()`);
   await sleep(1200);
   const set1 = await evaluate(cdp, `(() => {
@@ -78,7 +78,7 @@ let proc = null;
       sections: document.querySelectorAll('.set-section[data-set-section]').length,
     };
   })()`);
-  check("settings: context menu + search + sections", set1.settingsActive && set1.navPresent && set1.searchPresent && set1.layout && set1.navCount >= 10 && set1.sections >= 10, JSON.stringify(set1));
+  check("settings: context menu + search + sections", set1.settingsActive && set1.navPresent && set1.searchPresent && set1.layout && set1.navCount >= 11 && set1.sections >= 12, JSON.stringify(set1));
   const scrollRes = await evaluate(cdp, `(async () => {
     const btn = document.querySelector('[data-set-nav="keybinds"]');
     if (!btn) return { ok: false, why: 'no keybinds nav item' };
@@ -118,15 +118,15 @@ let proc = null;
       panelVisible: !!panel && panel.style.display !== 'none',
       wheels: document.querySelectorAll('.color-wheel').length,
       hexes: document.querySelectorAll('.color-hex').length,
-      rgbInputs: document.querySelectorAll('.color-rgb input').length,
-      hslInputs: document.querySelectorAll('.color-hsl input').length,
+      rgbInputs: document.querySelectorAll('[data-color-r], [data-color-g], [data-color-b]').length,
+      hslInputs: document.querySelectorAll('[data-color-h], [data-color-s], [data-color-l]').length,
       iconToggle: !!document.querySelector('#set-icon-variant'),
       theme: document.documentElement.dataset.theme,
       goldFlat: getComputedStyle(document.documentElement).getPropertyValue('--gold').trim().startsWith('#'),
       goodVar: getComputedStyle(document.documentElement).getPropertyValue('--good').trim(),
     };
   })()`);
-  check("custom scheme: New after defaults + pickers + icon toggle + flat gold", custom1.segBtns.join('|') === 'Default dark|Default light|System|New (custom)'
+  check("custom scheme: New after defaults + pickers + icon toggle + flat gold", custom1.segBtns.join('|') === 'Default|System|New (custom)'
     && custom1.panelVisible && custom1.wheels === 3 && custom1.hexes === 3 && custom1.rgbInputs === 9 && custom1.hslInputs === 9
     && custom1.iconToggle && custom1.theme === 'dark' && custom1.goldFlat, JSON.stringify(custom1));
   check("custom scheme: status colours unchanged", custom1.goodVar.trim() === '#4ade80', "good=" + custom1.goodVar);
@@ -145,7 +145,7 @@ let proc = null;
   })()`);
   check("custom scheme: dark icons toggle", custom3.variant === 'dark', JSON.stringify(custom3));
   const back = await evaluate(cdp, `(async () => {
-    document.querySelector('#set-theme button[data-theme="dark"]')?.click();
+    document.querySelector('#set-theme button[data-theme="default"]')?.click();
     await new Promise(r => setTimeout(r, 500));
     return {
       theme: document.documentElement.dataset.theme,
@@ -155,6 +155,27 @@ let proc = null;
     };
   })()`);
   check("default dark: custom tokens cleared, gradient restored", back.theme === 'dark' && back.goldInline === '' && back.goldComputed.includes('gradient'), JSON.stringify(back));
+  // New: sidebar theme toggle, "/hidden" shortcut, library field search.
+  const extras = await evaluate(cdp, `(async () => {
+    const toggle = document.querySelector('#theme-toggle');
+    const toggleVisible = !!toggle;
+    if (toggle) { toggle.click(); await new Promise(r => setTimeout(r, 400)); }
+    const afterToggle = document.documentElement.dataset.theme;
+    const hiddenNav = !!document.querySelector('[data-tab="hidden"], .nav-item[data-tab="hidden"]');
+    const settingsNav = !!document.querySelector('#nav .nav-item[data-tab="settings"]');
+    const settingsFoot = !!document.querySelector('.side-foot-btn[data-tab="settings"]');
+    const q = document.querySelector('#lib-q');
+    let hiddenOpened = false;
+    if (q) {
+      q.value = '/hidden';
+      q.dispatchEvent(new Event('input', { bubbles: true }));
+      await new Promise(r => setTimeout(r, 600));
+      hiddenOpened = document.querySelector('#view-hidden.active') !== null;
+    }
+    return { toggleVisible, afterToggle, hiddenNav, settingsNav, settingsFoot, hiddenOpened };
+  })()`);
+  check("sidebar: theme toggle in default + settings in footer (no hidden entry)", extras.toggleVisible && extras.settingsFoot && !extras.settingsNav && !extras.hiddenNav, JSON.stringify(extras));
+  check("hidden: /hidden in library search opens section", extras.hiddenOpened === true, JSON.stringify(extras));
 
   const rtl = await evaluate(cdp, `(async () => {
     // Preview-mode stub: get_reader_pages returns undefined outside Tauri,
@@ -218,7 +239,7 @@ let proc = null;
       { id: 8, title: 'Finished Series', unread: 0, categoryId: 0 },
     ];
     S.categories = [];
-    S.libQuery = ''; S.libCat = -1; S.onlyUnread = false;
+    S.libQuery = ''; S.libCat = 0; S.onlyUnread = false;
     await renderLibrary();
     const btns = document.querySelectorAll('.continue-btn');
     const finished = document.querySelector('.card[data-id="8"] .continue-btn');

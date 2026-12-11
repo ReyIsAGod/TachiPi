@@ -18,10 +18,17 @@ pub const TABS: [&str; 8] = [
     "library", "recents", "history", "browse", "downloads", "stats", "hidden", "settings",
 ];
 
-/// Tabs that may be hidden from the sidebar. Settings (the way back) and Hidden
-/// (never hideable, matching the old app) always stay.
+/// Tabs that may be hidden from the sidebar. Settings (the way back) can never
+/// be hidden; Hidden never gets a sidebar entry at all (it is opened from the
+/// Library search "/hidden" or by triple-clicking the app name), so it is
+/// excluded from the sidebar order entirely rather than merely un-hideable.
 pub fn hideable(tab: &str) -> bool {
     tab != "settings" && tab != "hidden"
+}
+
+/// Whether a tab gets a sidebar entry. Hidden has none (see `hideable`).
+pub fn in_sidebar(tab: &str) -> bool {
+    tab != "hidden"
 }
 
 /// Parses the persisted sidebar settings into a full order (every tab exactly once)
@@ -32,13 +39,13 @@ pub fn parse_nav_order(order: Option<&str>, hidden: Option<&str>) -> (Vec<String
     if let Some(s) = order {
         for part in s.split(',') {
             let t = part.trim().to_string();
-            if TABS.contains(&t.as_str()) && !ord.contains(&t) {
+            if TABS.contains(&t.as_str()) && in_sidebar(&t) && !ord.contains(&t) {
                 ord.push(t);
             }
         }
     }
     for t in TABS {
-        if !ord.iter().any(|x| x == t) {
+        if in_sidebar(t) && !ord.iter().any(|x| x == t) {
             ord.push(t.to_string());
         }
     }
@@ -63,9 +70,10 @@ pub fn encode_nav_hidden(hidden: &HashSet<String>) -> String {
     TABS.iter().filter(|t| hidden.contains(**t)).copied().collect::<Vec<_>>().join(",")
 }
 
-/// Tabs shown in the sidebar, in sidebar order.
+/// Tabs shown in the sidebar, in sidebar order. Hidden never appears here
+/// (it has no sidebar entry), even if a stale stored order still lists it.
 pub fn visible_tabs(order: &[String], hidden: &HashSet<String>) -> Vec<String> {
-    order.iter().filter(|t| !hidden.contains(*t)).cloned().collect()
+    order.iter().filter(|t| !hidden.contains(*t) && in_sidebar(t)).cloned().collect()
 }
 
 /// First visible tab (Settings is always visible, so this always finds one).
@@ -385,7 +393,8 @@ mod tests {
     #[test]
     fn nav_defaults_when_unset() {
         let (order, hidden) = parse_nav_order(None, None);
-        let expected: Vec<String> = TABS.iter().map(|s| s.to_string()).collect();
+        // Hidden has no sidebar entry, so the default order excludes it.
+        let expected: Vec<String> = TABS.iter().filter(|t| in_sidebar(t)).map(|s| s.to_string()).collect();
         assert_eq!(order, expected);
         assert!(hidden.is_empty());
         assert_eq!(visible_tabs(&order, &hidden), expected);
@@ -399,22 +408,22 @@ mod tests {
             Some("browse, library ,browse,,bogus,settings"),
             Some("settings,downloads,history,bogus, downloads"),
         );
-        assert_eq!(order, vec!["browse", "library", "settings", "recents", "history", "downloads", "stats", "hidden"]);
+        assert_eq!(order, vec!["browse", "library", "settings", "recents", "history", "downloads", "stats"]);
         assert_eq!(hidden, HashSet::from(["downloads".to_string(), "history".to_string()]));
         assert!(!hidden.contains("settings"));
-        assert!(!hidden.contains("hidden")); // Hidden can never be sidebar-hidden either
-        assert_eq!(visible_tabs(&order, &hidden), vec!["browse", "library", "settings", "recents", "stats", "hidden"]);
+        assert!(!hidden.contains("hidden")); // Hidden has no sidebar entry at all
+        assert_eq!(visible_tabs(&order, &hidden), vec!["browse", "library", "settings", "recents", "stats"]);
         // encoding round-trips
         assert_eq!(parse_nav_order(Some(&encode_nav_order(&order)), Some(&encode_nav_hidden(&hidden))), (order.clone(), hidden.clone()));
     }
 
     #[test]
     fn nav_fallback_is_a_visible_tab() {
-        // everything hideable hidden: only Settings and Hidden remain (both un-hideable)
+        // everything hideable hidden: only Settings remains (Hidden has no entry)
         let hidden: HashSet<String> = TABS.iter().copied().filter(|t| hideable(t)).map(|s| s.to_string()).collect();
         let all: Vec<String> = TABS.iter().map(|s| s.to_string()).collect();
-        assert_eq!(visible_tabs(&all, &hidden), vec!["hidden", "settings"]);
-        assert_eq!(first_visible_tab(&all, &hidden), "hidden");
+        assert_eq!(visible_tabs(&all, &hidden), vec!["settings"]);
+        assert_eq!(first_visible_tab(&all, &hidden), "settings");
         // first tab hidden at startup -> start on the next visible one
         let hidden2: HashSet<String> = HashSet::from(["library".to_string()]);
         assert_eq!(first_visible_tab(&all, &hidden2), "recents");

@@ -151,7 +151,7 @@ pub fn canonical_key(source: &str, title: &str) -> (String, String) {
 }
 
 /// A library category (user shelf): every favourite belongs to exactly one
-/// (`manga.category_id`, 0 = the built-in "Uncategorised" shelf) — Tachiyomi semantics.
+/// (`manga.category_id`, 0 = the built-in "Default comics" shelf) — Tachiyomi semantics.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Category {
     pub id: i64,
@@ -250,7 +250,7 @@ impl Db {
         if !has_bookmark {
             c.execute("ALTER TABLE chapter ADD COLUMN bookmark INTEGER DEFAULT 0", [])?;
         }
-        // library categories: manga.category_id (0 = "Uncategorised", the built-in shelf)
+        // library categories: manga.category_id (0 = "Default comics", the built-in shelf)
         let has_category_id: bool = c
             .prepare("PRAGMA table_info(manga)")
             .and_then(|mut s| {
@@ -970,7 +970,7 @@ impl Db {
         Ok(())
     }
 
-    /// Deletes a category. Its series move back to "Uncategorised" (Tachiyomi behaviour);
+    /// Deletes a category. Its series move back to "Default comics" (Tachiyomi behaviour);
     /// nothing is removed from the library.
     pub fn delete_category(&self, id: i64) {
         if let Ok(tx) = self.0.unchecked_transaction() {
@@ -994,14 +994,14 @@ impl Db {
         let _ = self.0.execute("UPDATE category SET sort_order=? WHERE id=?", params![a, other]);
     }
 
-    /// Shelf a series belongs to (0 = "Uncategorised"). Unknown series report 0.
+    /// Shelf a series belongs to (0 = "Default comics"). Unknown series report 0.
     pub fn manga_category(&self, manga_id: i64) -> i64 {
         self.0
             .query_row("SELECT category_id FROM manga WHERE id=?", [manga_id], |r| r.get::<_, i64>(0))
             .unwrap_or(0)
     }
 
-    /// Moves a series to a category (0 = "Uncategorised").
+    /// Moves a series to a category (0 = "Default comics").
     pub fn set_manga_category(&self, manga_id: i64, category_id: i64) {
         let _ = self
             .0
