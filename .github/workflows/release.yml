@@ -78,6 +78,13 @@ jobs:
           set -euo pipefail
           ver="${TAG#v}"
           sed -i "s/^version = \".*\"/version = \"$ver\"/" src-tauri/Cargo.toml
+          # The root-package entry in Cargo.lock must move with it, or every
+          # `--locked` build leg aborts ("cannot update the lock file").
+          awk -v ver="$ver" '
+            /^name = "tachipi"$/ { capture=1 }
+            capture && /^version = / && !done { sub(/"[^"]*"/, "\"" ver "\""); capture=0; done=1 }
+            { print }
+          ' src-tauri/Cargo.lock > src-tauri/Cargo.lock.tmp && mv src-tauri/Cargo.lock.tmp src-tauri/Cargo.lock
           sed -i "s/\"version\": \".*\"/\"version\": \"$ver\"/" src-tauri/tauri.conf.json package.json
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
