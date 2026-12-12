@@ -3769,8 +3769,7 @@ const SETTINGS_SECTIONS = [
   { id: "downloads", label: "Downloads" },
   { id: "hidden", label: "Hidden section" },
   { id: "appearance", label: "Appearance" },
-  { id: "reader", label: "Reader defaults" },
-  { id: "player", label: "Reader/Player" },
+  { id: "reader", label: "Reader/Player defaults" },
   { id: "keybinds", label: "Keybinds" },
   { id: "advanced", label: "Advanced" },
   { id: "about", label: "About" },
@@ -3842,7 +3841,7 @@ function iconForSection(id) {
   const map = {
     sidebar: "browse", server: "extension", lightnovels: "menuBook", anime: "play", browse: "public", sync: "sync",
     downloads: "download", hidden: "visibilityOff", appearance: "palette",
-    updates: "update", reader: "menuBook", player: "play", keybinds: "menuBook", advanced: "extension", about: "info",
+    updates: "update", reader: "menuBook", keybinds: "menuBook", advanced: "extension", about: "info",
   };
   const name = map[id];
   return name ? icon(name, id === "hidden" ? { outline: true } : {}) : "";
@@ -4015,8 +4014,9 @@ function settingsTailHtml(s) {
       <p class="hint">Runs “Update library” automatically while the app is open. The first run is one interval after enabling.</p>
     </div>
 
-    <div class="set-section" data-set-section="reader" id="set-sec-reader"><h2>${icon("menuBook")} Reader defaults</h2>
-      <p class="hint">Changing the reader inside a series is remembered for that series only.</p>
+    <div class="set-section" data-set-section="reader" id="set-sec-reader"><h2>${icon("menuBook")} Reader/Player defaults</h2>
+      <p class="hint">Defaults for reading and playback. Changing the reader inside a series is remembered for that series only; an anime series can override the episode audio below on its series page.</p>
+      <div class="section-title" style="margin-top:14px">${icon("menuBook")} Comics</div>
       <div class="field"><label>Default mode</label>
         <div class="seg" id="set-rmode">
           <button class="${s.mode !== "webtoon" ? "active" : ""}" data-rmode="paged">Paged</button>
@@ -4026,11 +4026,8 @@ function settingsTailHtml(s) {
         <label class="chk"><input type="checkbox" id="set-rtl" ${s.rtl ? "checked" : ""}> Right-to-left (paged)</label>
         <label class="chk"><input type="checkbox" id="set-dual" ${s.dual ? "checked" : ""}> Two pages at a time (paged)</label>
       </div>
-    </div>
-
-    <div class="set-section" data-set-section="player" id="set-sec-player"><h2>${icon("play")} Reader/Player</h2>
-      <p class="hint">Defaults for the manga/novel reader and the anime player. An anime series can override the episode audio below on its series page.</p>
-      <div class="field"><label>Anime episode audio</label>
+      <div class="section-title" style="margin-top:18px">${icon("play")} Anime</div>
+      <div class="field"><label>Episode audio</label>
         <span class="seg" id="set-audiopref">${[["sub", "Sub"], ["dub", "Dub"], ["auto", "Auto"]].map(([v, l2]) => `<button class="btn small${(s.animeAudioPref || S.engine?.audioPref || "sub") === v ? " active" : ""}" data-playerpref="${v}">${l2}</button>`).join("")}</span>
         <span class="faint small" style="margin-left:8px">Which variant plays/downloads by default when a source offers both (e.g. AniWave Sub/Dub). Sub downloads include subtitle files.</span></div>
     </div>

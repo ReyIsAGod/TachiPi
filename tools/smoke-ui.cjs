@@ -831,11 +831,16 @@ let proc = null;
     // #set-sec-anime is just the heading div — the copy is the hint right
     // after it (inside the Extension servers section).
     await renderSettings();
-    // Todo round 14 — global Sub/Dub lives in the new Reader/Player section
-    // (and no longer in the engine card under Extension servers).
-    const rpSec = document.querySelector('#set-sec-player');
+    // Todo round 15 — Reader defaults + Reader/Player merged into ONE
+    // "Reader/Player defaults" section, grouped Comics / Anime; the global
+    // Sub/Dub lives under Anime there (not in the engine card).
+    const rpSec = document.querySelector('#set-sec-reader');
     const rpOk = !!rpSec
-      && /Reader\\/Player/.test(rpSec.querySelector('h2')?.textContent || '')
+      && (rpSec.querySelector('h2')?.textContent || '').includes('Reader/Player defaults')
+      && !document.querySelector('#set-sec-player')
+      && /Comics/.test(rpSec.textContent || '')
+      && /Anime/.test(rpSec.textContent || '')
+      && document.querySelector('#set-rmode') !== null
       && document.querySelector('#set-audiopref button.active[data-playerpref]') !== null
       && !document.querySelector('#set-eng-audiopref');
     const animeHead = document.querySelector('#set-sec-anime');
@@ -849,7 +854,7 @@ let proc = null;
   check("series sort: explicit asc/desc persisted per series, legacy true = Asc, boot toggle never clobbered", todo2.sortStoredAsc === true && todo2.sortStoredDesc === true && todo2.settleAsc === true && todo2.settleLegacy === true && todo2.settleNoClobber === true, JSON.stringify(todo2));
   check("settings: anime description reworded (needs-server, download on request)", todo2.setHasNeeds === true && todo2.setHasOld === false, JSON.stringify(todo2));
   check("anime series page: per-series Sub/Dub toggle (Default/Sub/Dub/Auto + global hint)", todo2.audioCellOk === true, JSON.stringify(todo2));
-  check("settings: Reader/Player section holds the global Sub/Dub default, engine card no longer shows it", todo2.rpOk === true, JSON.stringify(todo2));
+  check("settings: merged Reader/Player defaults (Comics + Anime groups), global Sub/Dub under Anime, engine card clean", todo2.rpOk === true, JSON.stringify(todo2));
   console.log(failures === 0 ? "\nSMOKE TEST ALL PASSED" : `\nSMOKE TEST ${failures} FAILURE(S)`);
   process.exitCode = failures === 0 ? 0 : 1;
 })().catch((e) => {

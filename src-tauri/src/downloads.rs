@@ -167,6 +167,77 @@ fn subtitle_ext(url: &str) -> String {
     "srt".to_string()
 }
 
+/// Fetches one subtitle track's bytes. Sends the episode video's HTTP
+/// headers (Referer/User-Agent/…) — subtitle CDNs gate on them just like
+/// the video does (the old header-less fetch 403'd and the download
+/// silently ended up subtitle-less), and falls back to a synthesized
+/// Referer of the subtitle's own origin when the video carries none.
+/// Retries a few times on transient failures.
+fn fetch_subtitle_bytes(url: &str, headers: &[(String, String)]) -> Result<Vec<u8>> {
+    let mut cmd = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(10)).build()
+        .map_err(|e| anyhow!(e))?
+        .get(url);
+    let mut sent_any = false;
+    for (k, v) in headers {
+        if !k.trim().is_empty() {
+            cmd = cmd.header(k.as_str(), v.as_str());
+            sent_any = true;
+        }
+    }
+    if !sent_any {
+        if let Ok(u) = reqwest::Url::parse(url) {
+            if let Some(origin) = u.origin().ascii_serialization().into() {
+                let origin: String = origin;
+                if origin != "null" {
+                    cmd = cmd.header("Referer", format!("{origin}/"));
+                }
+            }
+        }
+    }
+    let mut last = anyhow!("no attempt");
+    for attempt in 0..3 {
+        let send: Result<Vec<u8>> = match cmd.try_clone() {
+            Some(c) => c.send().and_then(|r| r.error_for_status()).and_then(|r| r.bytes()).map(|b| b.to_vec()).map_err(|e| anyhow!(e)),
+            None => Err(anyhow!("subtitle request could not be cloned")),
+        };
+        match send {
+            Ok(b) if !b.is_empty() => return Ok(b.to_vec()),
+            Ok(_) => last = anyhow!("empty subtitle response"),
+            Err(e) => last = anyhow!(e),
+        }
+        if attempt < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(400 * (attempt as u64 + 1)));
+        }
+    }
+    Err(last)
+}
+
+/// Downloads every subtitle track of `video` as sidecars next to the
+/// episode file in `dir` (`episode.<lang>.<ext>`), best-effort per track:
+/// a track that still fails after retries is skipped (logged in the
+/// returned count) so one dead CDN never fails the finished episode job.
+fn download_subtitle_sidecars(video: &crate::source::VideoEntry, dir: &Path) -> (usize, usize) {
+    let mut ok = 0usize;
+    let mut failed = 0usize;
+    for t in &video.subtitle_tracks {
+        if t.url.trim().is_empty() {
+            continue;
+        }
+        let lang = if t.lang.trim().is_empty() { "sub".to_string() } else { t.lang.trim().to_string() };
+        let ext = subtitle_ext(&t.url);
+        let dest_sub = dir.join(format!("episode.{lang}.{ext}"));
+        match fetch_subtitle_bytes(&t.url, &video.headers) {
+            Ok(bytes) if !bytes.is_empty() => {
+                let _ = std::fs::write(&dest_sub, &bytes);
+                ok += 1;
+            }
+            Ok(_) => failed += 1,
+            Err(_) => failed += 1,
+        }
+    }
+    (ok, failed)
+}
+
 /// Downloads one novel chapter: sanitised HTML → `<mdir>/<dirname>_tmp/chapter.html`, then rename.
 pub fn download_text_chapter(html: &str, mdir: &Path, dirname: &str, prog: &Progress) -> Result<()> {
     prog.total.store(1, AO::SeqCst);
@@ -205,6 +276,10 @@ pub fn download_episode(ffmpeg: &Path, video: &crate::source::VideoEntry, mdir: 
     std::fs::create_dir_all(&tmp)?;
     let out = tmp.join("episode.mkv");
     if out.exists() && out.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+        // Resume path (video already fetched): subtitles were NOT fetched
+        // yet on this pass — fetch them now with the freshly resolved
+        // track URLs/headers so a retried job still ends up with sidecars.
+        let _ = download_subtitle_sidecars(video, &tmp);
         prog.done.store(100, AO::SeqCst);
         let dest = mdir.join(dirname);
         if dest.exists() {
@@ -278,27 +353,10 @@ pub fn download_episode(ffmpeg: &Path, video: &crate::source::VideoEntry, mdir: 
     }
     prog.done.store(100, AO::SeqCst);
     // Subtitle sidecars next to the video (Aniyomi downloads keep subs beside
-    // the episode file so offline mpv picks them up by name/lang).
-    for t in &video.subtitle_tracks {
-        if t.url.trim().is_empty() {
-            continue;
-        }
-        let lang = if t.lang.trim().is_empty() { "sub".to_string() } else { t.lang.trim().to_string() };
-        let ext = subtitle_ext(&t.url);
-        let dest_sub = tmp.join(format!("episode.{lang}.{ext}"));
-        // Short timeout: a dead subtitle CDN must not hang the finished job
-        // (the shared client has a 30s timeout; use 5s here, best-effort).
-        let sub_client = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(5)).build();
-        let fetched = sub_client
-            .as_ref()
-            .map(|c| c.get(&t.url).send().and_then(|r| r.error_for_status()).and_then(|r| r.bytes()))
-            .unwrap_or_else(|_| crate::source::client().get(&t.url).send().and_then(|r| r.error_for_status()).and_then(|r| r.bytes()));
-        if let Ok(bytes) = fetched {
-            if !bytes.is_empty() {
-                let _ = std::fs::write(&dest_sub, &bytes);
-            }
-        }
-    }
+    // the episode file so offline mpv picks them up by name/lang). Sent with
+    // the video's headers + retries — header-less fetches 403 on gated CDNs
+    // and previously left every download subtitle-less.
+    let _ = download_subtitle_sidecars(video, &tmp);
     let dest = mdir.join(dirname);
     if dest.exists() {
         std::fs::remove_dir_all(&dest)?;
@@ -620,6 +678,63 @@ mod tests {
         delete_chapter(&mdir, "", "Ch.2").unwrap();
         assert!(!cbz.exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn subtitle_sidecars_carry_video_headers() {
+        use std::io::{Read, Write};
+        // Gated subtitle CDN stand-in: 403 unless the request carries the
+        // episode video's Referer + User-Agent (the old header-less fetch
+        // got exactly this 403 and silently produced no sidecars).
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let mut s = s;
+                let mut req = Vec::new();
+                let mut buf = [0u8; 2048];
+                loop {
+                    match s.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            req.extend_from_slice(&buf[..n]);
+                            if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let text = String::from_utf8_lossy(&req).to_lowercase();
+                let gated_ok = text.contains("referer: https://embed.example") && text.contains("user-agent: testagent");
+                let (head, body): (&str, &[u8]) = if gated_ok {
+                    ("HTTP/1.1 200 OK\r\nContent-Type: text/vtt\r\nConnection: close\r\n\r\n", b"WEBVTT\n\n00:00.000 --> 00:01.000\nHello\n")
+                } else {
+                    ("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", b"")
+                };
+                let _ = s.write_all(head.as_bytes());
+                let _ = s.write_all(body);
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("tachipi-subs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let video = crate::source::VideoEntry {
+            subtitle_tracks: vec![crate::source::TrackEntry { url: format!("http://{addr}/subs/eng.vtt"), lang: "en".into(), title: String::new() }],
+            headers: vec![
+                ("Referer".into(), "https://embed.example/watch".into()),
+                ("User-Agent".into(), "TestAgent/1.0".into()),
+            ],
+            ..Default::default()
+        };
+        let (ok, failed) = download_subtitle_sidecars(&video, &dir);
+        assert_eq!((ok, failed), (1, 0));
+        let sidecar = dir.join("episode.en.vtt");
+        assert!(sidecar.exists(), "subtitle sidecar must land next to the episode");
+        assert!(std::fs::read_to_string(&sidecar).unwrap().contains("Hello"));
+        // …and offline playback discovery picks it up from the same folder.
+        assert_eq!(local_subtitles(&dir), vec![sidecar]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
