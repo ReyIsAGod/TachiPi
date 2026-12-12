@@ -2600,30 +2600,9 @@ pub async fn player_toggle_fullscreen(state: State<'_, Arc<S>>) -> CmdResult<boo
                 let _ = e;
             }).ok();
         }
-        // Fullscreen chrome: force uosc visible while fullscreen (its
-        // proximity path never fires over the embedded HWND — see
-        // set_uosc_min_visibility) and restore proximity on exit. Flash
-        // too so the surface animates in. Best-effort throughout.
-        if !st.player.ipc_name().is_empty() {
-            let _ = st.player.set_uosc_min_visibility(now);
-            if now {
-                let _ = st.player.flash_uosc_ui();
-            }
-        }
+        // The app's HTML fullscreen bar is the only fullscreen chrome
+        // (uosc removed in round 13) — nothing mpv-side to drive here.
         Ok(now)
-    })
-    .await
-}
-
-/// Probe the running mpv for loaded scripts (uosc verification): returns
-/// `{ scripts: [...], uoscLoaded: bool }`. Used by the player UI to decide
-/// whether the in-mpv fullscreen chrome is available.
-#[tauri::command]
-pub async fn player_info(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Value> {
-    let st = state.inner().clone();
-    run_blocking(move || {
-        let (names, has_uosc) = st.player.probe_scripts()?;
-        Ok(serde_json::json!({ "scripts": names, "uoscLoaded": has_uosc }))
     })
     .await
 }

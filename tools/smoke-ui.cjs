@@ -596,7 +596,6 @@ let proc = null;
       if (cmd === 'get_hoster_videos') return [
         { url: 'https://cdn.example/st-1080.m3u8', title: '1080p', resolution: 1080, preferred: true, timestamps: [] },
       ];
-      if (cmd === 'player_info') return { scripts: ['uosc'], uoscLoaded: true };
       if (cmd === 'player_toggle_fullscreen') return true;
       if (cmd === 'player_pause' || cmd === 'player_seek') return null;
       return orig(cmd, args).catch(() => null);

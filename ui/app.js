@@ -252,7 +252,6 @@ const S = {
   animeBusy: new Set(),
   engine: null,
   player: null,
-  playerInfo: null,
   downloads: { jobs: [], paused: false, dlDir: "" },
   settings: null,
   hiddenUnlocked: false,
@@ -3540,14 +3539,8 @@ function renderPlayerReader(root, rd) {
   $("#pl-fullscreen", root)?.addEventListener("click", () => togglePlayerFullscreen(rd));
   bindFsBar(root, rd);
   if (rd.fullscreen) wakeFsBar();
-  // Verify the in-mpv uosc UI actually loaded (fullscreen chrome); the
-  // result is cached on S.playerInfo and logged for diagnosis.
-  if (inTauri() && !S.playerInfo) {
-    invoke("player_info").then((info) => {
-      S.playerInfo = info;
-      if (info && !info.uoscLoaded) console.warn("[player] uosc not in mpv script-list:", info.scripts);
-    }).catch(() => {});
-  }
+  // No in-mpv UI anymore (round 13: uosc removed) — the HTML bars above
+  // (windowed chrome + fullscreen bar) are the only player controls.
   $("#pl-sub-sel", root)?.addEventListener("change", async (e) => { await invoke("player_set_track", { kind: "sub", trackId: +e.target.value }).catch((err) => toast(String(err), { err: true })); });
   $("#pl-audio-sel", root)?.addEventListener("change", async (e) => { await invoke("player_set_track", { kind: "audio", trackId: +e.target.value }).catch((err) => toast(String(err), { err: true })); });
   // Preserve a scrub/volume mid-gesture across a shape-change re-render
@@ -4979,7 +4972,6 @@ async function bootRefresh() {
     // series during boot already applies it; get_settings later re-settles
     // without clobbering an in-flight toggle.
     if (meta.chapterSorts !== undefined) settleChapterSorts(meta.chapterSorts);
-    S.playerInfo = meta.playerInfo || null;
     renderServerPill();
     renderNav();
   }

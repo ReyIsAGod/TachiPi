@@ -551,13 +551,11 @@ img.cover-broken { display: none !important; }
 .reader-progressbar { height: 3px; background: var(--panel-2); }
 .reader-progressbar > div { height: 100%; background: var(--accent); transition: width .25s; }
 /* Player fullscreen (Todo.md): the app chrome (titlebar, sidebar) and
-   the HTML bar/chrome disappear; the reader goes edge-to-edge and the
-   video takes the ENTIRE screen — mpv's own uosc proximity UI (inside
-   the native window) is the fullscreen control surface: it shows/hides
-   by cursor proximity to the edges. The HTML chrome stays as the
-   windowed-mode controls (uosc-inspired styling below). The native mpv
-   HWND is raised HWND_TOP over the webview, so HTML could never overlay
-   the video clickably — uosc-in-mpv is the correct layer. */
+   the windowed HTML bar/chrome disappear; the reader goes edge-to-edge
+   and the video takes the entire screen. The fs slim bar below (sibling
+   after the stage, never covered by the native video HWND) is the
+   fullscreen control surface — uosc was removed in round 13, the app's
+   own UI is the only one in both modes. */
 body.player-fullscreen #titlebar,
 body.player-fullscreen #sidebar { display: none; }
 body.player-fullscreen #view-reader.player-fullscreen { inset: 0; padding: 0; }
@@ -576,8 +574,8 @@ body.player-fullscreen #view-reader.player-fullscreen { inset: 0; padding: 0; }
    so it always gets its own reserved strip and stays clickable:
    Back, play/pause, seek, time, Exit fullscreen. It collapses to a 3px
    progress sliver a few seconds after the last mouse move; moving the
-   mouse revives it. uosc inside mpv (forced visible via min-visibility
-   while fullscreen) is the rich surface on top of this floor. */
+   mouse revives it. (uosc removed round 13 — this bar plus the windowed
+   chrome are the only player UI.) */
 .player-fs-bar { display: none; }
 #view-reader.player-fullscreen .player-fs-bar { display: flex; align-items: center; gap: 10px; padding: 8px 14px;
   background: var(--bg-2); border-top: 1px solid var(--border); color: var(--text); flex: 0 0 auto; }
@@ -587,7 +585,7 @@ body.player-fullscreen #view-reader.player-fullscreen { inset: 0; padding: 0; }
 .player-fs-bar .fs-seek { flex: 1; min-width: 80px; height: 20px; accent-color: var(--accent); cursor: pointer; }
 .player-fs-bar .fs-vol { color: var(--text); font-weight: 600; flex: 0 0 auto; }
 .player-fs-bar .fs-vol input[type="range"] { width: 90px; height: 18px; accent-color: var(--accent); cursor: pointer; }
-/* uosc-inspired windowed chrome: slim bar, prominent seekbar. */
+/* Windowed player chrome: slim bar, prominent seekbar. */
 .player-chrome { padding: 8px 12px; gap: 8px; }
 .player-chrome #pl-seek { height: 22px; accent-color: var(--accent); cursor: pointer; }
 .player-chrome #pl-vol { height: 18px; accent-color: var(--accent); cursor: pointer; }

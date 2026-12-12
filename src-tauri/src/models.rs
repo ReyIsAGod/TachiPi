@@ -525,8 +525,6 @@ pub struct PlayerDto {
     pub frac: f32,
     pub installed: bool,
     pub log_path: String,
-    /// uosc UI bundle present in the player install (fullscreen chrome).
-    pub uosc_installed: bool,
 }
 
 impl PlayerDto {
@@ -537,7 +535,7 @@ impl PlayerDto {
             PlayerStatus::Ready => ("ready".to_string(), String::new(), 0.0),
             PlayerStatus::Failed(e) => ("failed".to_string(), e, 0.0),
         };
-        Self { state, message, frac, installed: mgr.installed(), log_path: mgr.log_path().to_string_lossy().to_string(), uosc_installed: mgr.uosc_config_dir().is_some() }
+        Self { state, message, frac, installed: mgr.installed(), log_path: mgr.log_path().to_string_lossy().to_string() }
     }
 }
 
