@@ -304,6 +304,86 @@ let proc = null;
     return { pills, mangaCards, novelCards, novelOn, animeCards, kind: S.libKind };
   })()`);
   check("library: kind pills default to Manga and filter the shared grid", kinds.pills.join('|') === 'manga:on|novel:off|anime:off' && kinds.mangaCards === 1 && kinds.novelCards === 1 && kinds.animeCards === 1, JSON.stringify(kinds));
+  // Todo.md #3 regressions: REAL pill clicks (not state poking) must switch
+  // kind + landing shelf, including with per-kind default shelves present —
+  // the production shape (manga@0, novel@1, anime@2) that the fixture above
+  // (all on shelf 0) didn't cover.
+  const pillClicks = await evaluate(cdp, `(async () => {
+    const orig = invoke;
+    const lib = [
+      { id: 1, title: 'Manga One', unread: 1, categoryId: 0, kind: 'manga' },
+      { id: 2, title: 'Novel One', unread: 2, categoryId: 1, kind: 'novel' },
+      { id: 3, title: 'Anime One', unread: 0, categoryId: 2, kind: 'anime' },
+    ];
+    const patched = async (cmd, args) => {
+      if (cmd === 'get_library') return lib;
+      if (cmd === 'get_categories') return [
+        { id: 1, name: 'Default Light Novels' },
+        { id: 2, name: 'Default Anime' },
+      ];
+      return orig(cmd, args);
+    };
+    eval('invoke = patched');
+    S.libQuery = ''; S.libCat = 0; S.onlyUnread = false; S.libKind = 'manga';
+    renderLibrary._kind = 'manga';
+    await renderLibrary();
+    const titles = () => [...document.querySelectorAll('#lib-body .card-title')].map(e => e.textContent);
+    const step = async (kind) => {
+      document.querySelector('[data-lib-kind="' + kind + '"]')?.click();
+      await new Promise(r => setTimeout(r, 500));
+      return { kind: S.libKind, cat: S.libCat, titles: titles(), on: document.querySelector('[data-lib-kind="' + kind + '"]')?.classList.contains('on') };
+    };
+    const toNovel = await step('novel');
+    const toAnime = await step('anime');
+    const toManga = await step('manga');
+    eval('invoke = orig');
+    return { toNovel, toAnime, toManga };
+  })()`);
+  check("library pills: real clicks switch kind+shelf manga->novel->anime->manga",
+    pillClicks.toNovel.kind === 'novel' && pillClicks.toNovel.cat === 1 && pillClicks.toNovel.titles.join('|') === 'Novel One' && pillClicks.toNovel.on === true
+    && pillClicks.toAnime.kind === 'anime' && pillClicks.toAnime.cat === 2 && pillClicks.toAnime.titles.join('|') === 'Anime One' && pillClicks.toAnime.on === true
+    && pillClicks.toManga.kind === 'manga' && pillClicks.toManga.cat === 0 && pillClicks.toManga.titles.join('|') === 'Manga One' && pillClicks.toManga.on === true,
+    JSON.stringify(pillClicks));
+  // Todo.md #2 regression: remove-from-library buttons must invoke the
+  // backend (both variants) and flip the series page to "Add to library".
+  const removeRes = await evaluate(cdp, `(async () => {
+    const orig = invoke;
+    const calls = [];
+    const patched = async (cmd, args) => {
+      calls.push(cmd);
+      if (cmd === 'remove_from_library') return null;
+      if (cmd === 'get_manga') return { manga: { id: 3, title: 'Anime One', favorite: false, kind: 'anime', categoryId: 2, genres: [] }, chapters: [], defaults: { mode: 'paged', rtl: false, dual: true }, novelDefaults: {} };
+      if (cmd === 'get_library') return [];
+      if (cmd === 'get_categories') return [];
+      return orig(cmd, args).catch(() => null);
+    };
+    eval('invoke = patched');
+    S.manga = { id: 3, title: 'Anime One', favorite: true, kind: 'anime', source: 'anime:4383278740715532790', categoryId: 2, genres: [], autoDownload: true };
+    S.chapters = []; S.categories = []; S.bookmarkedOnly = false; S.chapterQuery = '';
+    renderManga();
+    document.querySelector('#m-fav')?.click();
+    await new Promise(r => setTimeout(r, 200));
+    document.querySelector('.menu .item:last-child')?.click();
+    await new Promise(r => setTimeout(r, 200));
+    const boxShown = !!document.querySelector('#m-remove-keep');
+    document.querySelector('#m-remove-del')?.click();
+    await new Promise(r => setTimeout(r, 600));
+    const afterDel = document.body.textContent.includes('Add to library');
+    // Re-open (now not favorite) — go through keep-files path on a fresh favorite page.
+    S.manga = { id: 3, title: 'Anime One', favorite: true, kind: 'anime', source: 'anime:4383278740715532790', categoryId: 2, genres: [], autoDownload: true };
+    renderManga();
+    document.querySelector('#m-fav')?.click();
+    await new Promise(r => setTimeout(r, 200));
+    document.querySelector('.menu .item:last-child')?.click();
+    await new Promise(r => setTimeout(r, 200));
+    document.querySelector('#m-remove-keep')?.click();
+    await new Promise(r => setTimeout(r, 600));
+    const afterKeep = document.body.textContent.includes('Add to library');
+    eval('invoke = orig');
+    return { boxShown, afterDel, afterKeep, removes: calls.filter(c => c === 'remove_from_library').length };
+  })()`);
+  check("manga page: remove (delete + keep files) invokes backend and updates page",
+    removeRes.boxShown === true && removeRes.removes === 2 && removeRes.afterDel === true && removeRes.afterKeep === true, JSON.stringify(removeRes));
   const novel = await evaluate(cdp, `(async () => {
     const orig = invoke;
     const longHtml = '<p>Hello novel world</p>' + '<p>' + ('Lorem ipsum dolor sit amet. '.repeat(30)) + '</p>'.repeat(60);

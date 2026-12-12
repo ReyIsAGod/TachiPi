@@ -131,9 +131,20 @@ impl Aniyomi {
         Self { base: super::suwayomi::norm(base), sid: sid.to_string() }
     }
 
+    /// Does this server answer the anime GraphQL at all? Upstream
+    /// Suwayomi-Server is manga-only (its SourceMutation only knows
+    /// fetchSourceManga/fetchMangaAndChapters), so the probe errors with an
+    /// "Unknown type 'FetchSourceAnimeType'"-style validation message. Any
+    /// *other* failure (server down, timeout) also means "no host answers
+    /// anime calls right now" — callers use this to keep dead `anime:`
+    /// sources out of Browse instead of surfacing that raw error per click.
+    pub fn host_available(base: &str) -> bool {
+        Self::list_server_sources(base).is_ok()
+    }
+
     fn err_no_host(e: anyhow::Error) -> anyhow::Error {
         let msg = e.to_string();
-        if msg.contains("fetchSourceAnime") || msg.contains("fetchAnimeAndEpisodes") || msg.contains("Cannot query") || msg.contains("Unknown") {
+        if msg.contains("fetchSourceAnime") || msg.contains("fetchAnimeAndEpisodes") || msg.contains("FetchSourceAnime") || msg.contains("Cannot query") || msg.contains("Unknown") {
             anyhow!("this Suwayomi server has no anime host yet (upstream is manga-only) — anime APK extensions need a server with AnimeSource support. ({msg})")
         } else {
             e
@@ -320,6 +331,19 @@ mod tests {
         assert_eq!(video.mpv_args.len(), 2);
         assert_eq!(video.mpv_args[0], ("hr-seek".to_string(), "yes".to_string()));
         assert_eq!(crate::source::filter_mpv_args(&video.mpv_args).len(), 1);
+    }
+
+    #[test]
+    fn no_host_error_is_recognized() {
+        // The exact validation error upstream Suwayomi returns for the anime
+        // mutations (see Todo.md #1) must map to the readable no-host text.
+        let e = anyhow!("Validation error (UnknownType) : Unknown type 'FetchSourceAnimeType'");
+        let mapped = Aniyomi::err_no_host(e).to_string();
+        assert!(mapped.contains("no anime host yet"), "{mapped}");
+        assert!(mapped.contains("FetchSourceAnimeType"), "{mapped}");
+        // Unrelated errors (network down etc.) pass through untouched.
+        let e2 = anyhow!("connection refused");
+        assert_eq!(Aniyomi::err_no_host(e2).to_string(), "connection refused");
     }
 
     #[test]

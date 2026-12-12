@@ -10,7 +10,7 @@ use crate::models::*;
 use crate::source::suwayomi::{self};
 use crate::source::{MangaEntry, Source, SourceInfo};
 use crate::state::{self, AppState};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::Deserialize;
 use state::AppState as S;
 use std::collections::{HashMap, HashSet};
@@ -338,16 +338,29 @@ pub async fn set_favorite(state: State<'_, Arc<S>>, id: i64, favorite: bool) -> 
 pub async fn remove_from_library(state: State<'_, Arc<S>>, id: i64, delete_downloads: bool) -> CmdResult<()> {
     let st = state.inner().clone();
     run_blocking(move || {
-        if let Some(m) = st.db().manga(id) {
+        // NOTE: never write `if let Some(m) = st.db().manga(id)` here and call
+        // `st.db()` inside the block: in Rust 2021 the MutexGuard from the
+        // scrutinee lives for the whole `if let` body, and `Db` sits behind a
+        // non-reentrant std Mutex — the inner `st.db()` self-deadlocks, the
+        // remove hangs forever, and with the DB mutex poisoned-held every
+        // later library call (pills included) hangs too. Take the guard in a
+        // plain binding, drop it, then do the rest.
+        let (m, chapter_ids) = {
+            let db = st.db();
+            (db.manga(id), db.chapters(id).into_iter().map(|c| c.id).collect::<Vec<_>>())
+        };
+        if let Some(m) = m {
             if delete_downloads {
                 if let Some(dir) = st.manga_dl_dir(&m) {
                     let _ = std::fs::remove_dir_all(&dir);
                 }
             }
             // Latest change wins everywhere: deleting downloads is a sync event too.
-            for c in st.db().chapters(id) {
-                st.db().sync_mark_downloaded(c.id, false);
+            let db = st.db();
+            for cid in &chapter_ids {
+                db.sync_mark_downloaded(*cid, false);
             }
+            drop(db);
         }
         st.db().set_favorite(id, false);
         Ok(())
@@ -1998,7 +2011,13 @@ fn anime_install_extension_blocking(state: &AppState, pkg: &str) -> Result<()> {
     std::fs::write(&part, &bytes)?;
     std::fs::rename(&part, dir.join("extension.apk"))?;
     let sources_json = serde_json::to_string(&item.sources).unwrap_or_else(|_| "[]".into());
-    db.upsert_anime_extension(&item.pkg, &item.name, &item.lang, &item.version, item.code, &item.apk, item.nsfw != 0, &repo_url, &sources_json);
+    // If the DB write fails, the install did NOT happen: roll back the APK so
+    // no orphan file lingers, and surface the real error (never a false
+    // "installed" toast).
+    if let Err(e) = db.upsert_anime_extension(&item.pkg, &item.name, &item.lang, &item.version, item.code, &item.apk, item.nsfw != 0, &repo_url, &sources_json) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(e).context("recording the installed extension failed");
+    }
     Ok(())
 }
 
@@ -2708,7 +2727,7 @@ mod tests {
             false,
             DEFAULT_ANIME_REPO,
             r#"[{"name":"Jellyfin (1)","lang":"all","id":"1100359934660540567","baseUrl":""}]"#,
-        );
+        ).unwrap();
         let exts = db.anime_extensions();
         assert_eq!(exts.len(), 1);
         assert_eq!(exts[0].4, 17);

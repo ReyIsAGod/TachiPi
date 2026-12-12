@@ -388,6 +388,27 @@ impl Db {
                pkg TEXT PRIMARY KEY, name TEXT, lang TEXT, version TEXT, code INTEGER DEFAULT 0,
                apk TEXT, nsfw INTEGER DEFAULT 0, repo_url TEXT, sources_json TEXT, installed_at INTEGER DEFAULT 0);",
         )?;
+        // anime_extensions schema drift: older builds created the table with
+        // `sources` (+ `signature`) instead of `sources_json`. Bring existing
+        // databases up to the current shape so installs/reads stop failing
+        // silently (CREATE TABLE IF NOT EXISTS won't fix an existing table).
+        {
+            let cols: Vec<String> = c
+                .prepare("PRAGMA table_info(anime_extensions)")
+                .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(1)).map(|it| it.filter_map(|r| r.ok()).collect::<Vec<_>>()))
+                .unwrap_or_default();
+            if !cols.is_empty() {
+                if cols.iter().any(|n| n == "sources") && !cols.iter().any(|n| n == "sources_json") {
+                    let _ = c.execute("ALTER TABLE anime_extensions RENAME COLUMN sources TO sources_json", []);
+                }
+                if !cols.iter().any(|n| n == "sources_json") {
+                    let _ = c.execute("ALTER TABLE anime_extensions ADD COLUMN sources_json TEXT DEFAULT ''", []);
+                }
+                if !cols.iter().any(|n| n == "signature") {
+                    let _ = c.execute("ALTER TABLE anime_extensions ADD COLUMN signature TEXT DEFAULT ''", []);
+                }
+            }
+        }
         let db = Self(c);
         // Built-in kind default shelves ("Default comics" is id 0; light
         // novels and anime each get their own). Seeded here (idempotent) and
@@ -1159,15 +1180,18 @@ impl Db {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn upsert_anime_extension(&self, pkg: &str, name: &str, lang: &str, version: &str, code: i64, apk: &str, nsfw: bool, repo_url: &str, sources_json: &str) {
-        let _ = self.0.execute(
+    pub fn upsert_anime_extension(&self, pkg: &str, name: &str, lang: &str, version: &str, code: i64, apk: &str, nsfw: bool, repo_url: &str, sources_json: &str) -> Result<()> {
+        // Propagate failures: the caller must not report "installed" when the
+        // row didn't land (that was the phantom-install bug on drifted schemas).
+        self.0.execute(
             "INSERT INTO anime_extensions(pkg,name,lang,version,code,apk,nsfw,repo_url,sources_json,installed_at)
              VALUES(?,?,?,?,?,?,?,?,?,?)
              ON CONFLICT(pkg) DO UPDATE SET name=excluded.name, lang=excluded.lang,
                version=excluded.version, code=excluded.code, apk=excluded.apk, nsfw=excluded.nsfw,
                repo_url=excluded.repo_url, sources_json=excluded.sources_json",
             params![pkg, name, lang, version, code, apk, nsfw as i64, repo_url, sources_json, now()],
-        );
+        )?;
+        Ok(())
     }
 
     pub fn delete_anime_extension(&self, pkg: &str) {
@@ -1927,6 +1951,53 @@ mod tests {
         db.set_manga_category(anime, custom);
         db.delete_category(custom);
         assert_eq!(db.manga_category(anime), anime_shelf);
+    }
+
+    /// Regression: older builds created `anime_extensions` with `sources`
+    /// (+`signature`) instead of `sources_json`. `Db::open`'s migration must
+    /// bring such a table to the current shape so installs/reads work.
+    #[test]
+    fn anime_extensions_schema_drift_migrates() {
+        let db = Db(Connection::open_in_memory().unwrap());
+        db.0.execute_batch(
+            "CREATE TABLE anime_extensions(pkg TEXT PRIMARY KEY, name TEXT, lang TEXT, version TEXT, code INTEGER DEFAULT 0, apk TEXT, signature TEXT, sources TEXT, repo_url TEXT, nsfw INTEGER DEFAULT 0, installed_at INTEGER DEFAULT 0);",
+        )
+        .unwrap();
+        db.0.execute(
+            "INSERT INTO anime_extensions(pkg,name,lang,version,code,apk,signature,sources,repo_url,nsfw) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            params![
+                "eu.test.anime",
+                "Test",
+                "en",
+                "1.0",
+                5_i64,
+                "test.apk",
+                "",
+                r#"[{"name":"Src","lang":"en","id":"123","baseUrl":""}]"#,
+                "https://example.com/index.min.json",
+                0_i64
+            ],
+        )
+        .unwrap();
+        // Re-open through the migration path on the same connection: run the
+        // exact ALTER steps Db::open performs.
+        let cols: Vec<String> = db
+            .0
+            .prepare("PRAGMA table_info(anime_extensions)")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
+        assert!(cols.iter().any(|n| n == "sources") && !cols.iter().any(|n| n == "sources_json"));
+        db.0.execute("ALTER TABLE anime_extensions RENAME COLUMN sources TO sources_json", []).unwrap();
+        let exts = db.anime_extensions();
+        assert_eq!(exts.len(), 1);
+        assert_eq!(exts[0].0, "eu.test.anime");
+        assert!(exts[0].8.contains("Src"));
+        // And new installs can write rows again.
+        db.upsert_anime_extension("eu.test.two", "Two", "en", "1", 1, "two.apk", false, "https://example.com/index.min.json", "[]").unwrap();
+        assert_eq!(db.anime_extensions().len(), 2);
     }
 
     #[test]

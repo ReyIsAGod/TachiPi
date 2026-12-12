@@ -1160,18 +1160,29 @@ async function refreshLibraryData() {
   S.categories = (await invoke("get_categories")) || [];
 }
 const LIB_KINDS = [["manga", "Manga"], ["novel", "Light novel"], ["anime", "Anime"]];
-const libKindOf = (m) => (m && m.kind) || "manga";
+/* Kind of a library row. The DTO carries `kind`, but be liberal: older rows
+   may only have `source` — derive from the prefix like the backend does. */
+const libKindOf = (m) => {
+  if (!m) return "manga";
+  if (m.kind) return m.kind;
+  if (m.source && m.source.startsWith("lnreader:")) return "novel";
+  if (m.source && m.source.startsWith("anime:")) return "anime";
+  return "manga";
+};
+/* The shelf a card belongs to. DTOs carry `categoryId`; tolerate a missing
+   field by treating it as shelf 0 rather than filtering the card away. */
+const libCategoryOf = (m) => (m && typeof m.categoryId === "number" ? m.categoryId : 0);
 function libKindPillsHtml() {
   const counts = { manga: 0, novel: 0, anime: 0 };
   for (const m of S.library) counts[libKindOf(m)] = (counts[libKindOf(m)] || 0) + 1;
   return `<div class="kind-pills" id="lib-kinds">${LIB_KINDS.map(([k, label]) =>
-    `<button class="pill-toggle ${S.libKind === k ? "on" : ""}" data-lib-kind="${k}" aria-pressed="${S.libKind === k ? "true" : "false"}">${esc(label)} <span class="n">(${counts[k] || 0})</span></button>`).join("")}</div>`;
+    `<button type="button" class="pill-toggle ${S.libKind === k ? "on" : ""}" data-lib-kind="${k}" aria-pressed="${S.libKind === k ? "true" : "false"}">${esc(label)} <span class="n">(${counts[k] || 0})</span></button>`).join("")}</div>`;
 }
 function libFiltered() {
   const q = S.libQuery.trim().toLowerCase();
   return S.library.filter((m) =>
     libKindOf(m) === S.libKind &&
-    (m.categoryId === S.libCat) &&
+    (libCategoryOf(m) === S.libCat) &&
     libMatches(m, q, S.libSearchField) && (!S.onlyUnread || m.unread > 0));
 }
 async function renderLibrary() {
@@ -1183,7 +1194,7 @@ async function renderLibrary() {
   if (renderLibrary._kind !== S.libKind) {
     renderLibrary._kind = S.libKind;
     const shelfIds = [0, ...S.categories.map((c) => c.id)];
-    const selHasKind = S.library.some((m) => libKindOf(m) === S.libKind && m.categoryId === S.libCat);
+    const selHasKind = S.library.some((m) => libKindOf(m) === S.libKind && libCategoryOf(m) === S.libCat);
     if (!shelfIds.includes(S.libCat) || !selHasKind) S.libCat = defaultShelfIdForKind(S.libKind);
   }
   const q = S.libQuery.trim().toLowerCase();
@@ -1191,7 +1202,7 @@ async function renderLibrary() {
   items = [...items].sort(compareLib);
   const manual = S.sort === "drag_and_drop";
   const counts = new Map();
-  for (const m of S.library) counts.set(m.categoryId, (counts.get(m.categoryId) || 0) + 1);
+  for (const m of S.library) counts.set(libCategoryOf(m), (counts.get(libCategoryOf(m)) || 0) + 1);
   root.innerHTML = `
     <div class="view-head"><h1>Library</h1><span class="subtitle">${items.length} series</span><div class="spacer"></div>
       <span class="spin-row" id="lib-progress"></span>
@@ -1269,8 +1280,30 @@ async function renderLibrary() {
   bindLibraryBody(items, manual);
   bindServerBanner();
   updateImportProgressUi();
+  // Kind pills: switch kind AND landing shelf optimistically, then render.
+  // Optimistic so a slow/failed library refetch can never leave the pill
+  // looking dead (the backend refetch is the real fix for the hang, but the
+  // UI must still respond instantly). `renderLibrary._kind` is primed so
+  // its landing-shelf logic sees the new kind as already-current.
   root.querySelectorAll("[data-lib-kind]").forEach((b) => b.addEventListener("click", () => {
-    S.libKind = b.dataset.libKind;
+    const kind = b.dataset.libKind;
+    if (!kind || kind === S.libKind) return;
+    S.libKind = kind;
+    S.libCat = defaultShelfIdForKind(kind);
+    renderLibrary._kind = kind;
+    // Instant visual feedback + body swap from cached data; renderLibrary()
+    // then refetches and re-renders with fresh kind/shelf.
+    root.querySelectorAll("[data-lib-kind]").forEach((x) => {
+      const on = x.dataset.libKind === kind;
+      x.classList.toggle("on", on);
+      x.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+    const host = $("#lib-body", root);
+    const optimistic = libFiltered().sort(compareLib);
+    if (host) {
+      host.innerHTML = libraryBodyHtml(optimistic, S.sort === "drag_and_drop");
+      bindLibraryBody(optimistic, S.sort === "drag_and_drop");
+    }
     renderLibrary();
   }));
 }
@@ -1280,13 +1313,16 @@ function libraryBodyHtml(items, manual, catLabel) {
   if (items.length === 0) {
     const label = (LIB_KINDS.find(([k]) => k === S.libKind) || [])[1] || "series";
     const anyKind = S.library.some((m) => libKindOf(m) === S.libKind);
+    const shelfLabel = shelfName(S.libCat, S.libKind);
     const hint = !anyKind
       ? (S.libKind === "novel"
           ? `No light novels yet — install the light-novel server in Settings → Extension servers, then add novels from Browse.`
           : S.libKind === "anime"
             ? `No anime yet — install an anime extension in Browse → Extensions, then add series from Browse.`
             : `No manga yet — add some from Browse.`)
-      : `No ${label.toLowerCase()} on this shelf${S.libQuery ? ` matching “${esc(S.libQuery)}”` : ""} (yet).`;
+      : S.libCat !== 0 && !S.library.some((m) => libKindOf(m) === S.libKind && libCategoryOf(m) === S.libCat) && anyKind
+        ? `No ${label.toLowerCase()} on “${esc(shelfLabel)}”${S.libQuery ? ` matching “${esc(S.libQuery)}”` : ""} — switch the shelf above, or pick the kind's default shelf.`
+        : `No ${label.toLowerCase()} on this shelf${S.libQuery ? ` matching “${esc(S.libQuery)}”` : ""} (yet).`;
     return `<div class="empty"><div class="big">${icon("search", { cls: "ic ic-hero" })}</div><h3>Nothing here</h3><p>${hint}</p></div>`;
   }
   return `<div class="grid">${items.map((m) => cardHtml(m, { draggable: manual, continueReading: true })).join("")}</div>`;
@@ -2318,18 +2354,34 @@ function bindMangaActions(unreadIdx) {
         <button class="btn small" id="m-remove-keep">Remove from library (keep files)</button>
         <button class="btn small danger" id="m-remove-del">Remove + delete downloads</button>
       </div>`;
-    $("#m-remove-keep", rootEl).onclick = async () => {
-      await invoke("remove_from_library", { id: manga.id, deleteDownloads: false });
-      S.undoRemove = { id: manga.id, deleted: false };
-      toast("Removed from library — use Undo to bring it back", { undo: undoRemoveSeries });
-      const page = await invoke("get_manga", { id: manga.id }); S.manga = page.manga; renderManga();
+    const doRemove = async (deleteDownloads) => {
+      const keepBtn = $("#m-remove-keep", rootEl), delBtn = $("#m-remove-del", rootEl);
+      if (keepBtn) keepBtn.disabled = true;
+      if (delBtn) delBtn.disabled = true;
+      try {
+        await invoke("remove_from_library", { id: manga.id, deleteDownloads });
+      } catch (e) {
+        // Surface failures instead of silently doing nothing (a hung/failed
+        // backend used to make both buttons look dead for anime series).
+        toast(`Could not remove from library: ${e}`, { err: true });
+        if (keepBtn) keepBtn.disabled = false;
+        if (delBtn) delBtn.disabled = false;
+        return;
+      }
+      S.undoRemove = { id: manga.id, deleted: deleteDownloads };
+      toast(deleteDownloads
+        ? "Removed and downloads deleted — Undo restores the entry only"
+        : "Removed from library — use Undo to bring it back", { undo: undoRemoveSeries });
+      // Optimistic: reflect the removal immediately (star menu → "Add to
+      // library") even if the follow-up refetch is slow, then confirm.
+      if (S.manga && S.manga.id === manga.id) S.manga.favorite = false;
+      const page = await invoke("get_manga", { id: manga.id }).catch(() => null);
+      if (page) { S.manga = page.manga; S.chapters = page.chapters; }
+      renderManga();
+      refreshLibraryData();
     };
-    $("#m-remove-del", rootEl).onclick = async () => {
-      await invoke("remove_from_library", { id: manga.id, deleteDownloads: true });
-      S.undoRemove = { id: manga.id, deleted: true };
-      toast("Removed and downloads deleted — Undo restores the entry only", { undo: undoRemoveSeries });
-      const page = await invoke("get_manga", { id: manga.id }); S.manga = page.manga; renderManga();
-    };
+    $("#m-remove-keep", rootEl).onclick = () => doRemove(false);
+    $("#m-remove-del", rootEl).onclick = () => doRemove(true);
   }
   $("#m-unhide", root)?.addEventListener("click", async () => {
     await invoke("set_hidden", { id: m.id, hidden: false });
@@ -3767,12 +3819,19 @@ function bindAnimeButtons(root) {
     S.animeBusy.add(pkg); renderBrowse();
     const verbs = { install: "installed", update: "updated", uninstall: "uninstalled" };
     try {
-      // The backend command is authoritative: it only resolves after the APK
-      // is downloaded and the installed row written (and rejects otherwise).
       await invoke(`anime_${action}_extension`, { pkg });
-      // Refresh the list (one retry); a stale/unavailable list must not turn
-      // a successful backend install into a false failure.
-      if (!(await loadAnimeExts())) await loadAnimeExts();
+      // Verify against reality: reload the list (one retry on transient
+      // failure) and only claim success when the package's installed flag
+      // actually matches. A backend that resolved but left no row (schema
+      // drift, etc.) shows up here instead of a false "installed".
+      let loaded = await loadAnimeExts();
+      if (!loaded) loaded = await loadAnimeExts();
+      if (loaded) {
+        const now = (S.animeExts || []).find((x) => x.pkg === pkg);
+        const wantInstalled = action !== "uninstall";
+        if (wantInstalled && !now?.installed) throw new Error("the extension did not register as installed — check the logs / try again");
+        if (!wantInstalled && now?.installed) throw new Error("the extension is still installed");
+      }
       toast(`Extension ${verbs[action] || action + "ed"}`);
     }
     catch (e) { toast(`Extension action failed: ${e}`, { err: true }); }

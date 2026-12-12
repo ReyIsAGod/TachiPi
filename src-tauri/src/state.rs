@@ -207,9 +207,17 @@ impl AppState {
         }
         // Installed Aniyomi APK extensions become `anime:<sid>` sources. One
         // SourceInfo per APK source (from the index `sources[]` we recorded at
-        // install time); catalog calls route to the server's anime host when
-        // one exists, else fail with a clear "no anime host" message.
-        {
+        // install time). GATE: an `anime:` source is only usable when the
+        // server actually answers the anime GraphQL (`host_available`) —
+        // upstream Suwayomi-Server is manga-only, so listing these sources
+        // anyway just produced a "no anime host yet (UnknownType
+        // FetchSourceAnimeType)" error on every Browse click. Without a
+        // host the APK stays installed (Extensions tab still shows it); its
+        // sources simply don't appear until an anime-capable server runs.
+        // (Existing library rows/delete-downloads keep working: they resolve
+        // source names via the saved `sources` table, not this list.)
+        let anime_host = self.server_ready() && Aniyomi::host_available(&self.base());
+        if anime_host {
             let db = self.db();
             for (pkg, _name, lang, _ver, _code, _apk, nsfw, _repo, sources_json) in db.anime_extensions() {
                 let lang = if lang.trim().is_empty() { "en".to_string() } else { lang };

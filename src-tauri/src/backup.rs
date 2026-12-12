@@ -245,7 +245,7 @@ pub fn restore_rest(db: &Db, t: &Value, id_map: &HashMap<i64, i64>) {
         for r in rows {
             let pkg = s(r, "pkg");
             if !pkg.trim().is_empty() {
-                db.upsert_anime_extension(&pkg, &s(r, "name"), &s(r, "lang"), &s(r, "version"), i(r, "code"), &s(r, "apk"), i(r, "nsfw") != 0, &s(r, "repo_url"), &s(r, "sources_json"));
+                let _ = db.upsert_anime_extension(&pkg, &s(r, "name"), &s(r, "lang"), &s(r, "version"), i(r, "code"), &s(r, "apk"), i(r, "nsfw") != 0, &s(r, "repo_url"), &s(r, "sources_json"));
             }
         }
     }
