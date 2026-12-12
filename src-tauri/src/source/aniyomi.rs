@@ -182,9 +182,18 @@ impl Aniyomi {
         Self::list_server_sources(base).is_ok()
     }
 
+    /// Only GraphQL *validation* failures (the field/type doesn't exist on
+    /// this server — i.e. upstream manga-only Suwayomi) mean "no anime host".
+    /// Execution errors from a healthy fork ("Anime source … not found",
+    /// extension crashes, …) must pass through verbatim: the previous
+    /// version rewrote every `fetchSourceAnime` error into the no-host
+    /// message, which misdiagnosed an unmigrated install as "upstream".
     fn err_no_host(e: anyhow::Error) -> anyhow::Error {
         let msg = e.to_string();
-        if msg.contains("fetchSourceAnime") || msg.contains("fetchAnimeAndEpisodes") || msg.contains("FetchSourceAnime") || msg.contains("Cannot query") || msg.contains("Unknown") {
+        let validation_only = msg.contains("Cannot query field")
+            || msg.contains("Unknown type")
+            || msg.contains("Validation error");
+        if validation_only {
             anyhow!("this Suwayomi server has no anime host yet (upstream is manga-only) — anime APK extensions need a server with AnimeSource support. ({msg})")
         } else {
             e
@@ -402,6 +411,13 @@ mod tests {
         // Unrelated errors (network down etc.) pass through untouched.
         let e2 = anyhow!("connection refused");
         assert_eq!(Aniyomi::err_no_host(e2).to_string(), "connection refused");
+        // Execution errors from a healthy fork must NOT be rewritten as
+        // "no anime host": the user's exact bug was "Anime source 7055…
+        // not found" being mislabeled as upstream-manga-only.
+        let e3 = anyhow!("Exception while fetching data (/fetchSourceAnime) : Anime source 7055547649318749672 not found");
+        let mapped3 = Aniyomi::err_no_host(e3).to_string();
+        assert!(!mapped3.contains("no anime host yet"), "{mapped3}");
+        assert!(mapped3.contains("not found"), "{mapped3}");
     }
 
     #[test]

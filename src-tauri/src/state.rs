@@ -246,9 +246,18 @@ impl AppState {
             }
         }
         // Anime sources the server itself reports (a forked Suwayomi with an
-        // AnimeSource host): merged in when the anime GraphQL answers.
+        // AnimeSource host): merged in when the anime GraphQL answers. The
+        // server is authoritative for `anime:<sid>` keys: the fork registers
+        // whatever id the APK computes (generateId(name, lang, versionId)),
+        // which can differ from the repo-index id recorded at install time.
+        // Dedupe by package — a server row replaces any local row for the
+        // same pkg, keeping exactly the keys the server will accept.
         if self.server_ready() {
             if let Ok(s) = Aniyomi::list_server_sources(&self.base()) {
+                let server_pkgs: HashSet<&str> = s.iter().map(|i| i.ext_pkg.as_str()).filter(|p| !p.is_empty()).collect();
+                if !server_pkgs.is_empty() {
+                    v.retain(|x| !(x.id.starts_with("anime:") && server_pkgs.contains(x.ext_pkg.as_str())));
+                }
                 for info in s {
                     if !v.iter().any(|x| x.id == info.id) {
                         v.push(info);
@@ -735,6 +744,68 @@ pub fn reconcile_user_stores(state: &AppState) {
     for url in suwayomi::default_stores_to_add(&user_added, &present) {
         let _ = suwayomi::add_store(&base, &url);
     }
+    migrate_anime_extensions(state, &base);
+}
+
+/// One-time (idempotent) migration of pre-fork anime installs to the fork:
+/// installs made before the anime-host server existed live only as local
+/// `anime_extensions` rows, so the fork has no stores/sources for them and
+/// every anime click fails with "source not found". When an anime-capable
+/// fork answers: mirror every *enabled* anime repo into its stores, trigger
+/// a store fetch, then install any locally-known package the server reports
+/// no sources for. Packages whose recorded version is not lib 16 are skipped
+/// (the fork only hosts lib-16 APKs; e.g. official-repo Jellyfin/GoogleDrive).
+/// Best effort throughout — failures are retried on the next launch and
+/// never block startup.
+fn migrate_anime_extensions(state: &AppState, base: &str) {
+    if !state.server_ready() || !Aniyomi::host_available(base) {
+        return;
+    }
+    let local: Vec<(String, String, String)> = {
+        let db = state.db();
+        db.anime_extensions()
+            .into_iter()
+            .map(|(pkg, _n, _l, ver, _c, _a, _ns, _r, _s)| (pkg, ver, String::new()))
+            .collect()
+    };
+    if local.is_empty() {
+        return;
+    }
+    let server_pkgs: HashSet<String> = Aniyomi::list_server_sources(base)
+        .map(|v| v.into_iter().map(|s| s.ext_pkg).filter(|p| !p.is_empty()).collect())
+        .unwrap_or_default();
+    let missing: Vec<String> = local
+        .iter()
+        .filter(|(pkg, ver, _)| !server_pkgs.contains(pkg) && anime_lib_is_supported(ver))
+        .map(|(pkg, _, _)| pkg.clone())
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    // Mirror enabled anime repos, then refresh the fork's store indexes so
+    // the packages exist server-side before installing them.
+    let enabled_repos: Vec<String> = state
+        .db()
+        .anime_repositories()
+        .into_iter()
+        .filter(|(_, e)| *e)
+        .map(|(u, _)| u)
+        .collect();
+    for url in &enabled_repos {
+        let _ = suwayomi::add_store(base, url);
+    }
+    let _ = crate::source::suwayomi::gql(base, "mutation { fetchExtensions(input: {}) { extensions { pkgName } } }", serde_json::json!({}));
+    for pkg in &missing {
+        let _ = suwayomi::extension_action(base, pkg, "install");
+    }
+}
+
+/// Does this recorded extension version target extensions-lib 16 (the only
+/// generation the anime-host fork installs)? Index versions look like
+/// "16.10"; lib-14 APKs (official Jellyfin/GoogleDrive) are correctly
+/// rejected server-side, so skip them quietly here.
+fn anime_lib_is_supported(version: &str) -> bool {
+    version.trim().strip_prefix("16.").is_some() || version.trim() == "16"
 }
 
 // ---------- server watcher ----------

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 /// The TachiPi-fork Suwayomi release this app was built and tested against
 /// (upstream v2.4.2373 `9f8cc818` + Aniyomi anime host F1–F4; its GraphQL API
 /// differs from upstream, so this pin is load-bearing).
-pub const VERSION: &str = "v2.4.2373-tachipi.1";
+pub const VERSION: &str = "v2.4.2373-tachipi.2";
 
 /// Repository publishing the managed server archives.
 pub const RELEASE_REPO: &str = "ReyIsAGod/Suwayomi-Server";
@@ -25,12 +25,13 @@ pub const RELEASE_REPO: &str = "ReyIsAGod/Suwayomi-Server";
 /// fork build has its own digest.
 fn pinned_sha256_for(os: &str, arch: &str) -> Option<&'static str> {
     match (os, arch) {
-        // Built 2026-12-12 from tag v2.4.2373-tachipi.1 (shadow jar + Zulu
+        // Built 2026-12-12 from tag v2.4.2373-tachipi.2 (shadow jar + Zulu
         // JRE 25 + Electron/launcher per upstream bundler.sh layout).
-        ("windows", "x86_64") => Some("ea9c2ad5d3331fd422bfad97889fb46737026815d128355eefdb9dbc78ead5e6"),
-        ("linux", "x86_64") => Some("d980884286db36e038129e94d0654a89022a93af8c781539325d8326785a3ba8"),
-        ("macos", "aarch64") => Some("1dc0e4e3ea0e3883d5fb545254df8b6412818bd41497d7f80308efd54aaf03b2"),
-        ("macos", "x86_64") => Some("66ea99a985678b1ed08788c742e083fdb3f7ab1cab48425d665e139e2aff5262"),
+        // tachipi.2 adds tolerant anime-index decode + stackmap recompute.
+        ("windows", "x86_64") => Some("4f50249683d92ad2d3ff541a7f8a3d3ffc418a3f620dfff5df3658971816a3e7"),
+        ("linux", "x86_64") => Some("20da9a4c29f7b3697ce9161a5ffb2281407ad7be28e164ef371d8325ec906a58"),
+        ("macos", "aarch64") => Some("a59fc6bb3f62210d03af46f13420415eb876a23bbe8b88be8f5b18a132f8c876"),
+        ("macos", "x86_64") => Some("44720e32e3c9e78fbb99ac0de4ea6f7f35062ea811105ac5805fc8f548fb7578"),
         _ => None,
     }
 }
@@ -629,11 +630,11 @@ mod tests {
     }
 
     #[test]
-    fn pinned_sha256_matches_fork_tachipi_1_digests() {
-        assert_eq!(pinned_sha256_for("windows", "x86_64"), Some("ea9c2ad5d3331fd422bfad97889fb46737026815d128355eefdb9dbc78ead5e6"));
-        assert_eq!(pinned_sha256_for("linux", "x86_64"), Some("d980884286db36e038129e94d0654a89022a93af8c781539325d8326785a3ba8"));
-        assert_eq!(pinned_sha256_for("macos", "aarch64"), Some("1dc0e4e3ea0e3883d5fb545254df8b6412818bd41497d7f80308efd54aaf03b2"));
-        assert_eq!(pinned_sha256_for("macos", "x86_64"), Some("66ea99a985678b1ed08788c742e083fdb3f7ab1cab48425d665e139e2aff5262"));
+    fn pinned_sha256_matches_fork_tachipi_2_digests() {
+        assert_eq!(pinned_sha256_for("windows", "x86_64"), Some("4f50249683d92ad2d3ff541a7f8a3d3ffc418a3f620dfff5df3658971816a3e7"));
+        assert_eq!(pinned_sha256_for("linux", "x86_64"), Some("20da9a4c29f7b3697ce9161a5ffb2281407ad7be28e164ef371d8325ec906a58"));
+        assert_eq!(pinned_sha256_for("macos", "aarch64"), Some("a59fc6bb3f62210d03af46f13420415eb876a23bbe8b88be8f5b18a132f8c876"));
+        assert_eq!(pinned_sha256_for("macos", "x86_64"), Some("44720e32e3c9e78fbb99ac0de4ea6f7f35062ea811105ac5805fc8f548fb7578"));
         assert_eq!(pinned_sha256_for("windows", "aarch64"), None);
     }
 
