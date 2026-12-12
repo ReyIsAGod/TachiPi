@@ -1698,7 +1698,7 @@ function sourcesHtml(list, langs, allSources) {
       ${selectBtnHtml("src-lang", [["*", "All languages"], ...langs.map((l) => [l, langLabel(l)])], canonicalLang(S.srcLang) === "english" ? "english" : S.srcLang, { title: "Source language", ariaLabel: "Source language" })}
       ${S.sourcesLoading ? `<span class="spinner"></span>` : ""}
     </div>
-    ${needsAnime ? `<div class="banner warn"><div class="grow"><strong>Anime sources installed — playback needs an anime-capable server.</strong><div class="subtitle">Your installed anime extensions are listed below (tagged “needs server”). Upstream Suwayomi-Server is manga-only today, so they can't browse or play yet; they will start working automatically once a server with AnimeSource support is running. Manga and light-novel sources below work as normal.</div></div></div>` : ""}
+    ${needsAnime ? `<div class="banner warn"><div class="grow"><strong>Anime sources installed — the running server predates anime support.</strong><div class="subtitle">Your manga/light-novel sources below work as normal, and your installed anime extensions are listed too (tagged “needs server”). The currently running Suwayomi build can serve manga but has no AnimeSource host, so anime can't browse or play yet. Update the managed server to the pinned fork build (Settings → Extension server → Update server; your data is kept) and anime starts working automatically.</div></div></div>` : ""}
     ${S.sources.length <= 1 && !S.sourcesLoading && S.server?.state === "running"
       ? `<div class="banner warn"><div class="grow">No extensions installed yet — open the <strong>Extensions</strong> tab and install some.</div></div>` : ""}
     <div class="list">${list.map((s) => {
@@ -1708,10 +1708,10 @@ function sourcesHtml(list, langs, allSources) {
         <button class="icon-btn pin-btn ${pinned ? "on" : ""}" data-pin-src="${esc(s.id)}" title="${pinned ? "Unpin source" : "Pin source (kept at the top; global search can be limited to pinned sources)"}" aria-label="${pinned ? "Unpin" : "Pin"} ${esc(s.name)}">${icon("pin", { outline: !pinned })}</button>
         <span class="tag lang">${esc(s.lang.toUpperCase())}</span>
         <div class="row-main"><span class="row-title" data-src="${esc(s.id)}">${esc(s.name)}</span>
-        ${s.nsfw ? ` <span class="tag nsfw">18+</span>` : ""}${s.needsServer ? ` <span class="tag warn" title="Installed, but this server has no anime host yet — see the note above">needs server</span>` : ""}${pinned ? ` <span class="tag" style="color:var(--gold-text);border:1px solid rgba(212,175,55,.5)">Pinned</span>` : ""}</div>
+        ${s.nsfw ? ` <span class="tag nsfw">18+</span>` : ""}${s.needsServer ? ` <span class="tag warn" title="Installed, but the running server build has no anime host yet — update it in Settings → Extension server (see the note above)">needs server</span>` : ""}${pinned ? ` <span class="tag" style="color:var(--gold-text);border:1px solid rgba(212,175,55,.5)">Pinned</span>` : ""}</div>
         ${s.extPkg ? `<button class="btn small danger" data-uninstall-src="${esc(s.id)}" title="Uninstall this source's extension">Uninstall</button>` : ""}
         ${s.needsServer
-          ? `<button class="btn small" data-needs-server="${esc(s.id)}" title="Installed anime extension — needs a server with AnimeSource support (see above)">Popular</button>`
+          ? `<button class="btn small" data-needs-server="${esc(s.id)}" title="Installed anime extension — update the server in Settings → Extension server to enable anime (see above)">Popular</button>`
           : `<button class="btn small" data-open-src="${esc(s.id)}">Popular</button>`}
       </div>`;
     }).join("") || `<p class="faint" style="padding:14px">No sources match.</p>`}</div>`;
@@ -1728,7 +1728,7 @@ function bindSources(root) {
   // Installed anime sources with no anime host on the server: don't send the
   // user into a listing that will just error — explain in place instead.
   root.querySelectorAll("[data-needs-server]").forEach((el) =>
-    el.addEventListener("click", () => toast("Installed anime extension — it needs a server with AnimeSource support before it can browse or play (see the note at the top of Sources).", { err: true })));
+    el.addEventListener("click", () => toast("Installed anime extension — update the server in Settings → Extension server (data kept) to enable anime playback (see the note at the top of Sources).", { err: true })));
   root.querySelectorAll("[data-pin-src]").forEach((el) =>
     el.addEventListener("click", () => {
       const id = el.dataset.pinSrc;
@@ -2515,8 +2515,8 @@ function renderChapterList() {
           ? "No chapters match."
           : isAnime
             ? (legacyKey
-                ? "No episodes yet — this anime was saved by an older build and this server has no anime host. Episodes will load once a server with AnimeSource support is running."
-                : "No episodes yet — this server has no anime host. Episodes will load once a server with AnimeSource support is running.")
+                ? "No episodes yet — this anime was saved by an older build and the running server has no anime host. Update it in Settings → Extension server and episodes will load."
+                : "No episodes yet — the running server build has no anime host (manga works as normal). Update it in Settings → Extension server and episodes will load.")
             : "No chapters.";
     host.innerHTML = `<p class="faint" style="padding:12px">${msg}</p>`;
     return;
@@ -3722,7 +3722,7 @@ function lnSettingsHtml(ln, s) {
 function engSettingsHtml(en) {
   const st = { notInstalled: "Not installed", installing: en.message || "Installing…", stopped: "Stopped", starting: "Starting…", running: "Running", failed: en.message || "Failed" }[en.state] || en.state || "—";
   const color = en.state === "running" ? "var(--good)" : en.state === "failed" ? "var(--bad)" : ["installing", "starting"].includes(en.state) ? "var(--warn)" : "var(--muted)";
-  const hostTxt = en.animeHost ? "Anime host ready — Aniyomi APK sources can play" : "No anime host on this server (upstream Suwayomi is manga-only) — APK sources will report this until an anime-capable server runs.";
+  const hostTxt = en.animeHost ? "Anime host ready — Aniyomi APK sources can play" : "Running server has no anime host (manga unaffected) — update it below to the pinned fork build to enable anime.";
   return `<div class="field"><label>Anime engine</label><span style="color:${color}">${esc(st)}</span>
       ${en.state === "installing" ? `<div class="progress" style="flex:1;max-width:300px"><div style="width:${Math.round((en.frac || 0) * 100)}%"></div></div>` : ""}</div>
     <div class="field"><label></label>
