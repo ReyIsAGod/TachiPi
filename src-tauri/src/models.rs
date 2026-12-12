@@ -78,6 +78,9 @@ pub struct MangaDto {
     pub season_number: f64,
     /// Novel text-reader settings for this series (novels only).
     pub novel_reader: Option<NovelReaderDto>,
+    /// Per-series anime Sub/Dub override ("sub"|"dub"|"auto"); None = follow
+    /// the global default (Settings → Reader/Player). Anime series only.
+    pub audio_pref: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -118,6 +121,7 @@ impl From<&Manga> for MangaDto {
             kind: crate::source::kind_of(&m.source).to_string(),
             season_number: m.season_number,
             novel_reader: None,
+            audio_pref: None,
         }
     }
 }

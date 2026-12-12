@@ -18,6 +18,7 @@ impl Db {
              CREATE TABLE settings(k TEXT PRIMARY KEY, v TEXT);
              CREATE TABLE manga_reader(manga_id INTEGER PRIMARY KEY REFERENCES manga(id) ON DELETE CASCADE, mode TEXT NOT NULL, rtl INTEGER NOT NULL, dual INTEGER NOT NULL);
              CREATE TABLE novel_reader(manga_id INTEGER PRIMARY KEY REFERENCES manga(id) ON DELETE CASCADE, font_size INTEGER DEFAULT 0, line_height REAL DEFAULT 0, width INTEGER DEFAULT 0);
+             CREATE TABLE manga_audio_pref(manga_id INTEGER PRIMARY KEY REFERENCES manga(id) ON DELETE CASCADE, pref TEXT NOT NULL);
              CREATE TABLE sources(id TEXT PRIMARY KEY, name TEXT NOT NULL, lang TEXT NOT NULL);
              CREATE TABLE tracker_link(manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, service TEXT NOT NULL, remote_id TEXT NOT NULL, remote_title TEXT DEFAULT '', PRIMARY KEY(manga_id, service));
              CREATE TABLE IF NOT EXISTS user_stores(url TEXT PRIMARY KEY, added_at INTEGER DEFAULT 0);
@@ -380,6 +381,9 @@ impl Db {
              CREATE TABLE IF NOT EXISTS novel_reader(
                manga_id INTEGER PRIMARY KEY REFERENCES manga(id) ON DELETE CASCADE,
                font_size INTEGER DEFAULT 0, line_height REAL DEFAULT 0, width INTEGER DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS manga_audio_pref(
+               manga_id INTEGER PRIMARY KEY REFERENCES manga(id) ON DELETE CASCADE,
+               pref TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS anime_repositories(
                url TEXT PRIMARY KEY, enabled INTEGER DEFAULT 1, added_at INTEGER DEFAULT 0);
              CREATE TABLE IF NOT EXISTS anime_repo_cache(
@@ -1745,6 +1749,32 @@ impl Db {
             .execute("UPDATE manga SET auto_download=? WHERE id=?", params![on as i64, manga_id]);
     }
 
+    // ---------- per-series anime audio (Sub/Dub) override ----------
+
+    /// Per-series episode-audio override ("sub" | "dub" | "auto"), or None
+    /// when the series follows the global default. Tolerant of schemas
+    /// without the table (minimal test DBs).
+    pub fn manga_audio_pref(&self, manga_id: i64) -> Option<String> {
+        self.0
+            .query_row("SELECT pref FROM manga_audio_pref WHERE manga_id=?", [manga_id], |r| r.get::<_, String>(0))
+            .optional()
+            .ok()
+            .flatten()
+            .filter(|v| matches!(v.as_str(), "sub" | "dub" | "auto"))
+    }
+
+    pub fn set_manga_audio_pref(&self, manga_id: i64, pref: &str) {
+        let _ = self.0.execute(
+            "INSERT INTO manga_audio_pref(manga_id,pref) VALUES(?,?)
+             ON CONFLICT(manga_id) DO UPDATE SET pref=excluded.pref",
+            params![manga_id, pref],
+        );
+    }
+
+    pub fn clear_manga_audio_pref(&self, manga_id: i64) {
+        let _ = self.0.execute("DELETE FROM manga_audio_pref WHERE manga_id=?", [manga_id]);
+    }
+
     // ---------- sync timestamps (sidecar; see syncdoc.rs) ----------
 
     fn sync_set_ts(&self, entity: &str, field: &str, ts: i64) {
@@ -2016,6 +2046,34 @@ mod tests {
           CREATE TABLE settings(k TEXT PRIMARY KEY, v TEXT);
           CREATE TABLE manga_reader(manga_id INTEGER PRIMARY KEY REFERENCES manga(id) ON DELETE CASCADE, mode TEXT NOT NULL, rtl INTEGER NOT NULL, dual INTEGER NOT NULL);").unwrap();
         db
+    }
+
+    #[test]
+    fn manga_audio_pref_override_roundtrip_and_resolution() {
+        let db = test_db();
+        let (a, b, _) = seed_two_library_series(&db);
+        db.0.execute_batch("CREATE TABLE IF NOT EXISTS manga_audio_pref(manga_id INTEGER PRIMARY KEY REFERENCES manga(id) ON DELETE CASCADE, pref TEXT NOT NULL);").unwrap();
+        // No override yet: follows the global default.
+        assert!(db.manga_audio_pref(a).is_none());
+        db.set_setting("anime_audio_pref", "dub");
+        assert_eq!(crate::state::anime_audio_pref_for(&db, a), "dub");
+        // Per-series override wins over the global default.
+        db.set_manga_audio_pref(a, "sub");
+        assert_eq!(db.manga_audio_pref(a).as_deref(), Some("sub"));
+        assert_eq!(crate::state::anime_audio_pref_for(&db, a), "sub");
+        // Other series are unaffected.
+        assert_eq!(crate::state::anime_audio_pref_for(&db, b), "dub");
+        // Changing the global default does not move an overridden series.
+        db.set_setting("anime_audio_pref", "auto");
+        assert_eq!(crate::state::anime_audio_pref_for(&db, a), "sub");
+        assert_eq!(crate::state::anime_audio_pref_for(&db, b), "auto");
+        // Clearing returns to following the global default.
+        db.clear_manga_audio_pref(a);
+        assert!(db.manga_audio_pref(a).is_none());
+        assert_eq!(crate::state::anime_audio_pref_for(&db, a), "auto");
+        // Garbage stored values never leak through the tolerant read.
+        db.0.execute("INSERT INTO manga_audio_pref(manga_id,pref) VALUES(?,?) ON CONFLICT(manga_id) DO UPDATE SET pref=excluded.pref", params![a, "bogus"]).unwrap();
+        assert!(db.manga_audio_pref(a).is_none());
     }
 
     fn seed_two_library_series(db: &Db) -> (i64, i64, i64) {

@@ -783,6 +783,15 @@ let proc = null;
       const cs = getComputedStyle(inp);
       return cs.appearance === 'none' && cs.borderTopWidth !== '0px' && cs.backgroundColor !== 'rgba(0, 0, 0, 0)';
     })();
+    // Todo round 14 — per-series Sub/Dub toggle on the anime series page:
+    // Default/Sub/Dub/Auto segmented control in a detail cell; Default is
+    // active when no override is set, and the global hint is shown.
+    const audioSeg = document.querySelector('#m-audiopref');
+    const audioCellOk = !!audioSeg
+      && audioSeg.querySelectorAll('button').length === 4
+      && audioSeg.querySelector('button.active[data-mpref=""]') !== null
+      && /Audio/.test(audioSeg.closest('.detail-cell')?.textContent || '')
+      && /global:/.test(audioSeg.closest('.detail-cell')?.textContent || '');
     // Todo round 10 — explicit per-series sort persistence: toggling writes
     // "asc"/"desc" strings (Desc is data, not absence), settleChapterSorts
     // restores them, and a boot-time toggle is never clobbered.
@@ -822,9 +831,16 @@ let proc = null;
     // #set-sec-anime is just the heading div — the copy is the hint right
     // after it (inside the Extension servers section).
     await renderSettings();
+    // Todo round 14 — global Sub/Dub lives in the new Reader/Player section
+    // (and no longer in the engine card under Extension servers).
+    const rpSec = document.querySelector('#set-sec-player');
+    const rpOk = !!rpSec
+      && /Reader\\/Player/.test(rpSec.querySelector('h2')?.textContent || '')
+      && document.querySelector('#set-audiopref button.active[data-playerpref]') !== null
+      && !document.querySelector('#set-eng-audiopref');
     const animeHead = document.querySelector('#set-sec-anime');
     const setHtml = animeHead ? (animeHead.nextElementSibling?.textContent || '') + ' ' + (document.querySelector('#set-sec-server')?.textContent || '') : '';
-    return { needsShown, bannerOk, collapsedOk, noFetchOnOpen, comicsLoaded, comicsShown, animeLoaded, animeShown, legacyOk, ascOk, groupsOk, openMs, chkFirstOk, chkThemed, sortStoredAsc, sortStoredDesc, settleAsc, settleLegacy, settleNoClobber, setHasNeeds: setHtml.includes('needs server'), setHasOld: setHtml.includes('Anime comes from Aniyomi APK extensions installed in Browse') };
+    return { needsShown, bannerOk, collapsedOk, noFetchOnOpen, comicsLoaded, comicsShown, animeLoaded, animeShown, legacyOk, ascOk, groupsOk, openMs, chkFirstOk, chkThemed, sortStoredAsc, sortStoredDesc, settleAsc, settleLegacy, settleNoClobber, setHasNeeds: setHtml.includes('needs server'), setHasOld: setHtml.includes('Anime comes from Aniyomi APK extensions installed in Browse'), audioCellOk, rpOk };
   })()`);
   check("sources tab: installed anime sources shown with needs-server badge + banner", todo2.needsShown === true && todo2.bannerOk === true, JSON.stringify(todo2));
   check("extensions tab: opens collapsed instantly, lazy-loads per group on expand", todo2.collapsedOk === true && todo2.noFetchOnOpen === true && todo2.comicsLoaded === true && todo2.comicsShown === true && todo2.animeLoaded === true && todo2.animeShown === true, JSON.stringify(todo2));
@@ -832,6 +848,8 @@ let proc = null;
   check("series page: auto-download checkbox first in cell + themed box", todo2.chkFirstOk === true && todo2.chkThemed === true, JSON.stringify(todo2));
   check("series sort: explicit asc/desc persisted per series, legacy true = Asc, boot toggle never clobbered", todo2.sortStoredAsc === true && todo2.sortStoredDesc === true && todo2.settleAsc === true && todo2.settleLegacy === true && todo2.settleNoClobber === true, JSON.stringify(todo2));
   check("settings: anime description reworded (needs-server, download on request)", todo2.setHasNeeds === true && todo2.setHasOld === false, JSON.stringify(todo2));
+  check("anime series page: per-series Sub/Dub toggle (Default/Sub/Dub/Auto + global hint)", todo2.audioCellOk === true, JSON.stringify(todo2));
+  check("settings: Reader/Player section holds the global Sub/Dub default, engine card no longer shows it", todo2.rpOk === true, JSON.stringify(todo2));
   console.log(failures === 0 ? "\nSMOKE TEST ALL PASSED" : `\nSMOKE TEST ${failures} FAILURE(S)`);
   process.exitCode = failures === 0 ? 0 : 1;
 })().catch((e) => {

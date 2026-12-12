@@ -2384,6 +2384,7 @@ function renderManga() {
           <div class="detail-cell"><span class="k">Shelf</span>
             ${selectBtnHtml("m-cat", [["0", "Default comics"], ...S.categories.map((c) => [String(c.id), c.name])], String(m.categoryId), { title: "Shelf", ariaLabel: "Shelf" })} <button class="btn small ghost" id="m-cat-manage">Manage…</button></div>
           <div class="detail-cell"><label class="chk chk-first"><input type="checkbox" id="m-autodl" ${m.autoDownload ? "checked" : ""}><span class="k">Auto-download</span> ${isAnime ? "New episodes (uncheck to exclude this series)" : "New chapters (uncheck to exclude this series)"}</label></div>
+          ${isAnime ? `<div class="detail-cell"><span class="k">Audio</span><span class="seg" id="m-audiopref">${[["", "Default"], ["sub", "Sub"], ["dub", "Dub"], ["auto", "Auto"]].map(([v, l2]) => `<button class="btn small${(m.audioPref || "") === v ? " active" : ""}" data-mpref="${v}">${l2}</button>`).join("")}</span><span class="faint small">${m.audioPref ? "" : `(global: ${({ sub: "Sub", dub: "Dub", auto: "Auto" })[S.engine?.audioPref || S.settings?.animeAudioPref || "sub"] || "Sub"})`}</span></div>` : ""}
           <div class="detail-cell">
             <button class="btn small" id="m-migrate">Migrate…</button></div>
         </div>
@@ -2545,6 +2546,15 @@ function bindMangaActions(unreadIdx) {
     await invoke("set_manga_auto_download", { id: m.id, on: e.target.checked });
     toast(e.target.checked ? "Auto-download included for this series" : "Auto-download excluded for this series");
   };
+  // Per-series Sub/Dub override (anime only): "" follows the global default.
+  $("#m-audiopref", root)?.addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-mpref]"); if (!b) return;
+    const v = b.dataset.mpref;
+    await invoke("set_manga_audio_pref", { id: m.id, pref: v }).catch(() => {});
+    m.audioPref = v || null;
+    renderManga();
+    toast(v === "sub" ? "This series plays/downloads Subs" : v === "dub" ? "This series plays/downloads Dubs" : v === "auto" ? "This series: Auto (source default)" : "This series follows the global Sub/Dub default");
+  });
   $("#m-migrate", root).onclick = () => openMigrateModal();
   $("#m-bm-only", root).onclick = (e) => {
     S.bookmarkedOnly = !S.bookmarkedOnly;
@@ -2817,11 +2827,12 @@ async function playHosterVideo(hoster, req, startSecs) {
   if (!S.reader || S.reader.reqId !== req) return;
   const playable = (videos || []).filter((v) => v && v.url);
   if (!playable.length) throw new Error(`Server “${hoster.name}” returned no playable video`);
-  // Mirror the backend Sub/Dub preference (Settings → Anime → Episode audio):
+  // Mirror the backend Sub/Dub resolution: this series' override (series
+  // page) wins over the global default (Settings → Reader/Player).
   // AniWave-style hosters distinguish Sub/Dub only by videoTitle, and the old
   // preferred/resolution order silently picked whichever came first. A video
   // the user explicitly pinned (curVideoUrl, quality menu) still wins.
-  const pref = (S.engine && S.engine.audioPref) || "sub";
+  const pref = (S.manga && S.manga.audioPref) || (S.engine && S.engine.audioPref) || (S.settings && S.settings.animeAudioPref) || "sub";
   const prefHit = (pref === "sub" || pref === "dub")
     ? playable.find((v) => {
         const t = (v.title || "").toLowerCase();
@@ -3759,6 +3770,7 @@ const SETTINGS_SECTIONS = [
   { id: "hidden", label: "Hidden section" },
   { id: "appearance", label: "Appearance" },
   { id: "reader", label: "Reader defaults" },
+  { id: "player", label: "Reader/Player" },
   { id: "keybinds", label: "Keybinds" },
   { id: "advanced", label: "Advanced" },
   { id: "about", label: "About" },
@@ -3830,7 +3842,7 @@ function iconForSection(id) {
   const map = {
     sidebar: "browse", server: "extension", lightnovels: "menuBook", anime: "play", browse: "public", sync: "sync",
     downloads: "download", hidden: "visibilityOff", appearance: "palette",
-    updates: "update", reader: "menuBook", keybinds: "menuBook", advanced: "extension", about: "info",
+    updates: "update", reader: "menuBook", player: "play", keybinds: "menuBook", advanced: "extension", about: "info",
   };
   const name = map[id];
   return name ? icon(name, id === "hidden" ? { outline: true } : {}) : "";
@@ -4015,6 +4027,13 @@ function settingsTailHtml(s) {
         <label class="chk"><input type="checkbox" id="set-dual" ${s.dual ? "checked" : ""}> Two pages at a time (paged)</label>
       </div>
     </div>
+
+    <div class="set-section" data-set-section="player" id="set-sec-player"><h2>${icon("play")} Reader/Player</h2>
+      <p class="hint">Defaults for the manga/novel reader and the anime player. An anime series can override the episode audio below on its series page.</p>
+      <div class="field"><label>Anime episode audio</label>
+        <span class="seg" id="set-audiopref">${[["sub", "Sub"], ["dub", "Dub"], ["auto", "Auto"]].map(([v, l2]) => `<button class="btn small${(s.animeAudioPref || S.engine?.audioPref || "sub") === v ? " active" : ""}" data-playerpref="${v}">${l2}</button>`).join("")}</span>
+        <span class="faint small" style="margin-left:8px">Which variant plays/downloads by default when a source offers both (e.g. AniWave Sub/Dub). Sub downloads include subtitle files.</span></div>
+    </div>
     <div class="set-section" data-set-section="keybinds" id="set-sec-keybinds"><h2>${icon("menuBook")} Keybinds</h2>
       <p class="hint">Click a binding, then press the new key (with Ctrl/Alt/⌘ as needed). Conflicting and reserved keys (e.g. Ctrl+W) are rejected. Escape cancels capture; Clear unbinds (reader chapter keys fall back to automatic advance).</p>
       <div id="keybind-rows">${KEYBIND_ACTIONS.map((a) => `
@@ -4147,7 +4166,6 @@ function engSettingsHtml(en) {
     </div>
     <div class="field"><label>Anime host</label><span class="faint small">${esc(hostTxt)}</span></div>
     <div class="field"><label>WebView extractors</label><label class="chk"><input type="checkbox" id="set-eng-webview" ${en.webviewOn ? "checked" : ""}> Allow sources to use a WebView</label></div>
-    <div class="field"><label>Episode audio</label><span class="seg" id="set-eng-audiopref">${[["sub", "Subs"], ["dub", "Dubs"], ["auto", "Auto"]].map(([v, l2]) => `<button class="btn small${(en.audioPref || "sub") === v ? " active" : ""}" data-audiopref="${v}">${l2}</button>`).join("")}</span><span class="faint small" style="margin-left:8px">Which variant plays/downloads when a source offers both (e.g. AniWave Sub/Dub). Sub downloads include subtitle files.</span></div>
     <div class="field"><label>APKs folder</label><span class="code">${esc(en.apksDir || "")}</span></div>
     <div class="field"><label>Log file</label><span class="code">${esc(en.logPath || "")}</span></div>`;
 }
@@ -4327,14 +4345,6 @@ function bindLnButtons(root) {
     await invoke("set_engine_webview", { on: e.target.checked }).catch(() => {});
     if (S.engine) S.engine.webviewOn = e.target.checked;
     toast(e.target.checked ? "WebView extractors allowed" : "WebView extractors off");
-  });
-  $("#set-eng-audiopref", root)?.addEventListener("click", async (e) => {
-    const b = e.target.closest("[data-audiopref]"); if (!b) return;
-    const v = b.dataset.audiopref;
-    await invoke("set_setting", { key: "anime_audio_pref", value: v }).catch(() => {});
-    if (S.engine) S.engine.audioPref = v;
-    $$("#set-eng-audiopref button", root).forEach((x) => x.classList.toggle("active", x === b));
-    toast(v === "sub" ? "Episodes prefer Subs" : v === "dub" ? "Episodes prefer Dubs" : "Episode audio: Auto (source default)");
   });
   $("#set-novel-font", root)?.addEventListener("change", (e) => invoke("set_setting", { key: "novel_font_size", value: e.target.value }).catch(() => {}));
   $("#set-novel-lh", root)?.addEventListener("change", (e) => invoke("set_setting", { key: "novel_line_height", value: e.target.value }).catch(() => {}));
@@ -4750,6 +4760,17 @@ function updateKeybindTitles() {
 }
 function bindSettingsTail(root, set) {
   bindKeybindSettings(root);
+  // Global anime Sub/Dub default (Settings → Reader/Player). Per-series
+  // overrides on the series page take precedence over this.
+  $("#set-audiopref", root)?.addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-playerpref]"); if (!b) return;
+    const v = b.dataset.playerpref;
+    await invoke("set_setting", { key: "anime_audio_pref", value: v }).catch(() => {});
+    if (S.engine) S.engine.audioPref = v;
+    if (S.settings) S.settings.animeAudioPref = v;
+    $$("#set-audiopref button", root).forEach((x) => x.classList.toggle("active", x === b));
+    toast(v === "sub" ? "Episodes default to Subs" : v === "dub" ? "Episodes default to Dubs" : "Episode audio: Auto (source default)");
+  });
   for (const [svc] of TRACKER_SVCS) {
     const inp = $(`#tok-${svc}`, root);
     if (inp) inp.addEventListener("change", () => set(`tracker_token_${svc}`, inp.value));

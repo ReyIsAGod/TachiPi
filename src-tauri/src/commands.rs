@@ -188,6 +188,9 @@ pub fn manga_dto(state: &AppState, db: &Db, m: &db::Manga) -> MangaDto {
     if d.kind == "novel" {
         d.novel_reader = db.novel_reader(m.id).map(|(font_size, line_height, width)| NovelReaderDto { font_size, line_height, width });
     }
+    if d.kind == "anime" {
+        d.audio_pref = db.manga_audio_pref(m.id);
+    }
     d.source_name = state.source_display_name_with(db, &m.source);
     d
 }
@@ -767,6 +770,22 @@ pub async fn clear_manga_reader(state: State<'_, Arc<S>>, id: i64) -> CmdResult<
     let st = state.inner().clone();
     run_blocking(move || {
         st.db().clear_manga_reader(id);
+        Ok(())
+    })
+    .await
+}
+
+/// Per-series anime Sub/Dub override: "sub" | "dub" | "auto" sets it,
+/// "" (or anything else) clears it back to the global default.
+#[tauri::command]
+pub async fn set_manga_audio_pref(state: State<'_, Arc<S>>, id: i64, pref: String) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        let db = st.db();
+        match pref.trim().to_lowercase().as_str() {
+            "sub" | "dub" | "auto" => db.set_manga_audio_pref(id, pref.trim().to_lowercase().as_str()),
+            _ => db.clear_manga_audio_pref(id),
+        }
         Ok(())
     })
     .await
@@ -2423,7 +2442,7 @@ fn resolve_episode_video(
             }
             continue;
         }
-        let pref = crate::state::anime_audio_pref(&st.db());
+        let pref = crate::state::anime_audio_pref_for(&st.db(), m.id);
         if let Some(v) = crate::source::pick_video_pref(&vids, &pref) {
             return Ok(v.clone());
         }
@@ -2716,6 +2735,7 @@ pub async fn get_settings(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Val
             "novelLineHeight": get("novel_line_height", "0"),
             "novelWidth": get("novel_width", "0"),
             "chapterSorts": get("chapter_sorts", "{}"),
+            "animeAudioPref": crate::state::anime_audio_pref(&db),
         }))
     })
     .await

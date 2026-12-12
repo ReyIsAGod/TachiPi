@@ -543,9 +543,9 @@ pub fn pump_downloads(state: Arc<AppState>) {
         let mut q = state.dl_queue.lock().unwrap();
         let Some(j) = q.iter_mut().find(|j| j.state == "queued") else { return };
         j.state = "running".into();
-        (j.id, j.src.clone(), j.mkey.clone(), j.ckey.clone(), j.mdir.clone(), j.dirname.clone(), j.cbz, j.prog.clone())
+        (j.id, j.src.clone(), j.mkey.clone(), j.ckey.clone(), j.mdir.clone(), j.dirname.clone(), j.cbz, j.prog.clone(), j.chapter_id)
     };
-    let (id, src, mk, ck, dir, name, cbz, prog) = job;
+    let (id, src, mk, ck, dir, name, cbz, prog, chapter_id) = job;
     // progress ticker: push snapshots while this job runs
     {
         let st = state.clone();
@@ -575,7 +575,7 @@ pub fn pump_downloads(state: Arc<AppState>) {
             // Aniyomi flow: hosters → videos, pick preferred/best fresh at
             // queue time (stream URLs expire — never resolved at browse time).
             let ffmpeg = st.player.ffmpeg_binary();
-            let pref = anime_audio_pref(&st.db());
+            let pref = anime_audio_pref_for_chapter(&st.db(), chapter_id);
             let resolved = (|| -> anyhow::Result<crate::source::VideoEntry> {
                 let hosters = src.hosters(&mk, &ck)?;
                 for h in &hosters {
@@ -601,11 +601,31 @@ pub fn pump_downloads(state: Arc<AppState>) {
 
 /// User's anime Sub/Dub preference ("sub" | "dub" | "auto"; default "sub"
 /// for downloads/playback so Sub variants win over Dub when both exist).
+/// This is the global default (Settings → Reader/Player).
 pub fn anime_audio_pref(db: &Db) -> String {
     match db.setting("anime_audio_pref").as_deref() {
         Some("dub") => "dub".into(),
         Some("auto") => "auto".into(),
         _ => "sub".into(),
+    }
+}
+
+/// Effective Sub/Dub preference for one series: its per-series override
+/// (anime series page) wins over the global default.
+pub fn anime_audio_pref_for(db: &Db, manga_id: i64) -> String {
+    db.manga_audio_pref(manga_id).unwrap_or_else(|| anime_audio_pref(db))
+}
+
+/// Effective preference for a chapter's series (download jobs carry the
+/// chapter id, not the series id).
+pub fn anime_audio_pref_for_chapter(db: &Db, chapter_id: i64) -> String {
+    let manga_id = db
+        .0
+        .query_row("SELECT manga_id FROM chapter WHERE id=?", [chapter_id], |r| r.get::<_, i64>(0))
+        .ok();
+    match manga_id {
+        Some(id) => anime_audio_pref_for(db, id),
+        None => anime_audio_pref(db),
     }
 }
 
