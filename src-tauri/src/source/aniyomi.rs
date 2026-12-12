@@ -14,6 +14,43 @@ use super::{jstr, ChapterEntry, HosterEntry, Listing, MangaEntry, Source, TrackE
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 
+/// `genre` arrives as a JSON string list in the planned fork schema, but
+/// tolerate a single `", "`-joined string (the raw `SAnime.genre` shape) so a
+/// host that serializes the model field verbatim still parses.
+fn parse_genres(v: &Value) -> Vec<String> {
+    match v {
+        Value::Array(a) => a.iter().map(jstr).filter(|s| !s.trim().is_empty()).collect(),
+        Value::String(s) => s.split(", ").map(|g| g.trim().to_string()).filter(|g| !g.is_empty()).collect(),
+        _ => vec![],
+    }
+}
+
+/// Append flat server arg pairs to `into`, filtering malformed leftovers.
+/// The client schema is `[k, v, k, v, …]`; `ffmpegVideoArgs` is download-only
+/// and must never be merged into stream args by accident (see `parse_video`).
+fn push_flat_args(into: &mut Vec<(String, String)>, v: &Value) {
+    match v {
+        Value::Array(a) => {
+            let mut it = a.iter();
+            while let (Some(k), Some(val)) = (it.next(), it.next()) {
+                into.push((jstr(k), jstr(val)));
+            }
+        }
+        Value::Object(o) => {
+            for (k, val) in o {
+                into.push((k.clone(), jstr(val)));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_flat_args(v: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    push_flat_args(&mut out, v);
+    out
+}
+
 pub struct Aniyomi {
     pub base: String,
     pub sid: String,
@@ -21,8 +58,11 @@ pub struct Aniyomi {
 
 const ANIME_FIELDS: &str = "id title thumbnailUrl backgroundUrl description author artist genre status seasonNumber";
 const EPISODE_FIELDS: &str = "id name episodeNumber filler scanlator uploadDate previewUrl";
-const HOSTER_FIELDS: &str = "hosterUrl hosterName internalData lazy";
-const VIDEO_FIELDS: &str = "videoUrl videoTitle resolution bitrate preferred headers subtitleTracks { url lang } audioTracks { url lang } timestamps { start end name type } mpvArgs ffmpegStreamArgs";
+const VIDEO_FIELDS: &str = "videoUrl videoTitle resolution bitrate preferred headers subtitleTracks { url lang } audioTracks { url lang } timestamps { start end name type } mpvArgs ffmpegStreamArgs ffmpegVideoArgs";
+/// Hoster selection fields plus the nested eager `videoList` (legacy
+/// `no_hoster_list` hosters arrive with videos pre-populated; lazy hosters
+/// return `videoList: null` and are resolved via `fetchHosterVideos`).
+const HOSTER_FIELDS: &str = "hosterUrl hosterName internalData lazy videoList { videoUrl videoTitle resolution bitrate preferred headers subtitleTracks { url lang } audioTracks { url lang } timestamps { start end name type } mpvArgs ffmpegStreamArgs ffmpegVideoArgs }";
 
 /// `SAnime.status` int → display string (Aniyomi model order).
 pub fn anime_status(n: i64) -> &'static str {
@@ -52,18 +92,12 @@ fn parse_headers(v: &Value) -> Vec<(String, String)> {
 
 fn parse_args(v: &Value) -> Vec<(String, String)> {
     // mpvArgs/ffmpeg args arrive as flat [k, v, k, v, …] lists or {k: v} maps.
-    match v {
-        Value::Array(a) => {
-            let mut out = vec![];
-            let mut it = a.iter();
-            while let (Some(k), Some(val)) = (it.next(), it.next()) {
-                out.push((jstr(k), jstr(val)));
-            }
-            out
-        }
-        Value::Object(o) => o.iter().map(|(k, val)| (k.clone(), jstr(val))).collect(),
-        _ => vec![],
-    }
+    parse_flat_args(v)
+}
+
+fn parse_timestamp_seconds(v: &Value) -> i64 {
+    // GraphQL `Double` timestamps arrive as JSON floats (90.0); tolerate ints.
+    v.as_f64().map(|n| n.round() as i64).unwrap_or(0)
 }
 
 fn parse_tracks(v: &Value) -> Vec<TrackEntry> {
@@ -75,6 +109,12 @@ fn parse_tracks(v: &Value) -> Vec<TrackEntry> {
 }
 
 pub fn parse_video(v: &Value) -> VideoEntry {
+    // `ffmpegStreamArgs` tweak how the stream is *read*; `ffmpegVideoArgs`
+    // are download-output args. The shared `VideoEntry.ffmpeg_args` lane is
+    // used for downloads (allowlist-filtered at use), so append video args
+    // after stream args in that order. Playback never consumes ffmpeg args.
+    let mut ffmpeg_args = parse_args(&v["ffmpegStreamArgs"]);
+    push_flat_args(&mut ffmpeg_args, &v["ffmpegVideoArgs"]);
     VideoEntry {
         url: jstr(&v["videoUrl"]),
         title: jstr(&v["videoTitle"]),
@@ -87,10 +127,10 @@ pub fn parse_video(v: &Value) -> VideoEntry {
             .as_array()
             .into_iter()
             .flatten()
-            .map(|t| TsEntry { start: t["start"].as_i64().unwrap_or(0), end: t["end"].as_i64().unwrap_or(0), name: jstr(&t["name"]), kind: jstr(&t["type"]) })
+            .map(|t| TsEntry { start: parse_timestamp_seconds(&t["start"]), end: parse_timestamp_seconds(&t["end"]), name: jstr(&t["name"]), kind: jstr(&t["type"]) })
             .collect(),
         mpv_args: parse_args(&v["mpvArgs"]),
-        ffmpeg_args: parse_args(&v["ffmpegStreamArgs"]),
+        ffmpeg_args,
     }
 }
 
@@ -119,7 +159,7 @@ pub fn parse_anime(base: &str, a: &Value) -> MangaEntry {
         description: jstr(&a["description"]),
         author: jstr(&a["author"]),
         artist: jstr(&a["artist"]),
-        genres: a["genre"].as_array().into_iter().flatten().map(jstr).collect(),
+        genres: parse_genres(&a["genre"]),
         status: status.to_string(),
         related: vec![],
         season_number: a["seasonNumber"].as_f64().unwrap_or(-1.0),
@@ -182,7 +222,7 @@ impl Aniyomi {
     /// Anime sources a server with an anime host reports. Errors (upstream
     /// Suwayomi has no such query) just yield an empty list via the caller.
     pub fn list_server_sources(base: &str) -> Result<Vec<super::SourceInfo>> {
-        let d = super::suwayomi::gql(base, "{ animeSources { nodes { id name lang supportsLatest contentWarning } } }", json!({}))?;
+        let d = super::suwayomi::gql(base, "{ animeSources { nodes { id name lang supportsLatest contentWarning pkgName } } }", json!({}))?;
         Ok(d["animeSources"]["nodes"]
             .as_array()
             .into_iter()
@@ -195,7 +235,7 @@ impl Aniyomi {
                     lang: if lang == "localsourcelang" { "local".into() } else { lang },
                     latest: s["supportsLatest"].as_bool().unwrap_or(false),
                     nsfw: s["contentWarning"] == "NSFW",
-                    ext_pkg: String::new(),
+                    ext_pkg: jstr(&s["pkgName"]),
                     needs_server: false,
                 }
             })
@@ -326,9 +366,10 @@ mod tests {
             "headers": ["Referer: https://embed.example/", "User-Agent: TachiPi/0.1"],
             "subtitleTracks": [{"url": "https://cdn.example/en.vtt", "lang": "en"}],
             "audioTracks": [],
-            "timestamps": [{"start": 0, "end": 90, "name": "OP", "type": "Opening"}],
+            "timestamps": [{"start": 0.0, "end": 90.0, "name": "OP", "type": "Opening"}],
             "mpvArgs": ["hr-seek", "yes", "script", "/tmp/evil.lua"],
-            "ffmpegStreamArgs": ["-c:s", "srt"]
+            "ffmpegStreamArgs": ["-c:s", "srt"],
+            "ffmpegVideoArgs": ["-movflags", "+faststart"]
         });
         let video = parse_video(&v);
         assert_eq!(video.url, "https://cdn.example/1080.m3u8");
@@ -337,6 +378,12 @@ mod tests {
         assert_eq!(video.headers, vec![("Referer".into(), "https://embed.example/".into()), ("User-Agent".into(), "TachiPi/0.1".into())]);
         assert_eq!(video.subtitle_tracks.len(), 1);
         assert_eq!(video.timestamps[0].kind, "Opening");
+        assert_eq!((video.timestamps[0].start, video.timestamps[0].end), (0, 90));
+        assert_eq!(
+            video.ffmpeg_args,
+            vec![("-c:s".to_string(), "srt".to_string()), ("-movflags".to_string(), "+faststart".to_string())],
+            "stream args first, then download-only video args"
+        );
         // Raw args stay raw here (flattened [k, v, k, v] → 2 pairs);
         // filtering happens at play/download time and drops `script`.
         assert_eq!(video.mpv_args.len(), 2);
@@ -369,6 +416,50 @@ mod tests {
         // Real server ids still parse (incl. surrounding whitespace).
         assert_eq!(Aniyomi::id("4383278740715532790").unwrap(), 4383278740715532790);
         assert_eq!(Aniyomi::id(" 42 ").unwrap(), 42);
+    }
+
+    #[test]
+    fn eager_no_hoster_list_roundtrips_videos() {
+        // Legacy sources return one eager pseudo-hoster whose nested
+        // `videoList` must survive `HOSTER_FIELDS` selection + parsing.
+        assert!(HOSTER_FIELDS.contains("videoList {"), "hoster query must request nested videoList");
+        assert!(HOSTER_FIELDS.contains("ffmpegVideoArgs"), "nested videos must include download args");
+        assert!(VIDEO_FIELDS.contains("ffmpegVideoArgs"));
+        let h = serde_json::json!({
+            "hosterUrl": "",
+            "hosterName": "no_hoster_list",
+            "internalData": "",
+            "lazy": false,
+            "videoList": [{
+                "videoUrl": "https://cdn.example/ep1.mp4",
+                "videoTitle": "Ep 1",
+                "resolution": 720,
+                "preferred": true,
+                "headers": [],
+                "subtitleTracks": [],
+                "audioTracks": [],
+                "timestamps": [],
+                "mpvArgs": [],
+                "ffmpegStreamArgs": [],
+                "ffmpegVideoArgs": []
+            }]
+        });
+        let hoster = parse_hoster(&h);
+        assert_eq!(hoster.name, "no_hoster_list");
+        assert!(!hoster.lazy);
+        let videos = hoster.videos.expect("eager hoster videos");
+        assert_eq!(videos.len(), 1);
+        assert_eq!(videos[0].url, "https://cdn.example/ep1.mp4");
+    }
+
+    #[test]
+    fn string_genre_splits_like_model_field() {
+        let a = serde_json::json!({
+            "id": "7", "title": "Frieren", "thumbnailUrl": "",
+            "status": 1, "genre": "Adventure, Drama", "seasonNumber": 1.0
+        });
+        let e = parse_anime("http://127.0.0.1:4567", &a);
+        assert_eq!(e.genres, vec!["Adventure".to_string(), "Drama".to_string()]);
     }
 
     #[test]

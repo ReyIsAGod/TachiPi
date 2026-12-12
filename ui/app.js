@@ -3648,6 +3648,8 @@ function serverSettingsHtml(srv, s) {
         ${srv.state === "running" ? `<button class="btn small" id="set-srv-stop">Stop</button><button class="btn small" id="set-srv-restart">Restart</button>` : ""}
         ${srv.state === "failed" ? (srv.installed ? `<button class="btn small" id="set-srv-start">Start</button>` : `<button class="btn small primary" id="set-srv-install">Download and set up (about 330 MB)</button>`) : ""}
       </div>
+      <div class="field"><label>Server version</label><span>${esc(srv.installedVersion || srv.pinnedVersion || "—")}${srv.pinnedVersion ? ` <span class="faint">(pinned ${esc(srv.pinnedVersion)})</span>` : ""}</span></div>
+      ${srv.updateAvailable ? `<div class="banner warn"><div class="grow"><strong>A newer server build is pinned.</strong><div class="subtitle">Updating replaces only the server files; your server data is kept.</div></div><button class="btn small primary" id="set-srv-update">Update server</button></div>` : ""}
       <div class="field"><label>Server data</label><span class="code">${esc(srv.dataDir || "")}</span></div>
       <div class="field"><label>Log file</label><span class="code">${esc(srv.logPath || "")}</span></div>`;
   }
@@ -4252,6 +4254,7 @@ function bindSyncButtons(root) {
 }
 function bindServerButtons(root) {
   $("#set-srv-install", root)?.addEventListener("click", async () => { try { await invoke("server_install"); toast("Setting up Suwayomi-Server…"); } catch (e) { toast(String(e), { err: true }); } });
+  $("#set-srv-update", root)?.addEventListener("click", async () => { try { await invoke("server_update"); toast("Updating the extension server (your data is kept)…"); } catch (e) { toast(String(e), { err: true }); } });
   $("#set-srv-start", root)?.addEventListener("click", async () => { try { await invoke("server_start"); } catch (e) { toast(String(e), { err: true }); } });
   $("#set-srv-stop", root)?.addEventListener("click", async () => { try { await invoke("server_stop"); } catch (e) { toast(String(e), { err: true }); } });
   $("#set-srv-restart", root)?.addEventListener("click", async () => { try { await invoke("server_restart"); } catch (e) { toast(String(e), { err: true }); } });

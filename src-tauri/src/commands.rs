@@ -1349,6 +1349,16 @@ pub async fn server_install(state: State<'_, Arc<S>>) -> CmdResult<()> {
 }
 
 #[tauri::command]
+pub async fn server_update(state: State<'_, Arc<S>>) -> CmdResult<()> {
+    let st = state.inner().clone();
+    if !st.srv.installed() {
+        return Err("the extension server is not installed yet — download and set it up first".into());
+    }
+    st.srv.update();
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn server_start(state: State<'_, Arc<S>>) -> CmdResult<()> {
     let st = state.inner().clone();
     if !st.srv.installed() {

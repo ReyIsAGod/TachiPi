@@ -161,6 +161,7 @@ pub fn run() {
             commands::retry_download,
             commands::import_downloaded,
             commands::server_install,
+            commands::server_update,
             commands::server_start,
             commands::server_stop,
             commands::server_restart,

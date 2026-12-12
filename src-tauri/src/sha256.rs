@@ -12,45 +12,112 @@ const K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
+const INITIAL_STATE: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+
+fn compress(state: &mut [u32; 8], chunk: &[u8]) {
+    debug_assert_eq!(chunk.len(), 64);
+    let mut w = [0u32; 64];
+    for i in 0..16 {
+        w[i] = u32::from_be_bytes([chunk[i * 4], chunk[i * 4 + 1], chunk[i * 4 + 2], chunk[i * 4 + 3]]);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+    }
+    let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) = (state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7]);
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = s0.wrapping_add(maj);
+        hh = g; g = f; f = e; e = d.wrapping_add(t1); d = c; c = b; b = a; a = t1.wrapping_add(t2);
+    }
+    for (i, v) in [a, b, c, d, e, f, g, hh].iter().enumerate() {
+        state[i] = state[i].wrapping_add(*v);
+    }
+}
+
 pub fn hex(data: &[u8]) -> String {
-    let mut h: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
-    let bitlen = (data.len() as u64).wrapping_mul(8);
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
+    let mut stream = Sha256Stream::new();
+    stream.update(data);
+    stream.finish_hex()
+}
+
+/// Incremental SHA-256 for large downloads. Only the compression state, a
+/// <64-byte tail, and the total byte count are retained.
+pub struct Sha256Stream {
+    state: [u32; 8],
+    tail: Vec<u8>,
+    total: u64,
+}
+
+impl Sha256Stream {
+    pub fn new() -> Self {
+        Self { state: INITIAL_STATE, tail: Vec::with_capacity(64), total: 0 }
     }
-    msg.extend_from_slice(&bitlen.to_be_bytes());
-    for chunk in msg.chunks_exact(64) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([chunk[i * 4], chunk[i * 4 + 1], chunk[i * 4 + 2], chunk[i * 4 + 3]]);
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total = self.total.wrapping_add(data.len() as u64);
+        if !self.tail.is_empty() {
+            let need = 64 - self.tail.len();
+            let take = need.min(data.len());
+            self.tail.extend_from_slice(&data[..take]);
+            data = &data[take..];
+            if self.tail.len() == 64 {
+                let tail = std::mem::take(&mut self.tail);
+                compress(&mut self.state, &tail);
+            }
         }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        let full = data.len() / 64 * 64;
+        for chunk in data[..full].chunks_exact(64) {
+            compress(&mut self.state, chunk);
         }
-        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) = (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g; g = f; f = e; e = d.wrapping_add(t1); d = c; c = b; b = a; a = t1.wrapping_add(t2);
-        }
-        for (i, v) in [a, b, c, d, e, f, g, hh].iter().enumerate() {
-            h[i] = h[i].wrapping_add(*v);
-        }
+        self.tail.extend_from_slice(&data[full..]);
     }
-    h.iter().map(|v| format!("{v:08x}")).collect()
+
+    pub fn finish_hex(mut self) -> String {
+        let bitlen = self.total.wrapping_mul(8);
+        self.tail.push(0x80);
+        while self.tail.len() != 56 {
+            if self.tail.len() == 64 {
+                let tail = std::mem::take(&mut self.tail);
+                compress(&mut self.state, &tail);
+            }
+            self.tail.push(0);
+        }
+        self.tail.extend_from_slice(&bitlen.to_be_bytes());
+        debug_assert_eq!(self.tail.len(), 64);
+        let tail = std::mem::take(&mut self.tail);
+        compress(&mut self.state, &tail);
+        self.state.iter().map(|v| format!("{v:08x}")).collect()
+    }
+}
+
+impl Default for Sha256Stream {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn streaming_matches_one_shot_across_boundaries() {
+        for len in [0usize, 1, 55, 56, 63, 64, 65, 119, 120, 1_000] {
+            let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let mut stream = Sha256Stream::new();
+            // Deliberately awkward chunk sizes crossing block boundaries.
+            for chunk in data.chunks(7) {
+                stream.update(chunk);
+            }
+            assert_eq!(stream.finish_hex(), hex(&data), "len={len}");
+        }
+    }
+
     #[test]
     fn vectors() {
         assert_eq!(hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");

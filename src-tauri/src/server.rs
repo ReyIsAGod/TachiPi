@@ -11,6 +11,30 @@ use std::time::{Duration, Instant};
 
 /// The Suwayomi release this app was built and tested against (its GraphQL API changes between majors).
 pub const VERSION: &str = "v2.4.2373";
+
+/// Pinned SHA-256 (lowercase hex) of the official release archive for each
+/// supported platform. These are the digests published with Suwayomi-Server
+/// v2.4.2373. The managed download is verified before extraction; an explicit
+/// `TACHIPI_SUWAYOMI_URL` dev override skips verification because a local or
+/// fork build has its own digest. When plan §7.1 points the managed download
+/// at the fork, re-pin these values to the fork release digests.
+fn pinned_sha256_for(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
+        ("windows", "x86_64") => Some("a8f1c7cf45ca3666afc2e8a06c7f4a968e07cee7d668e8be7cf194273a672a15"),
+        ("linux", "x86_64") => Some("29de723470f2e89dc1f0730e7eeb69c6a048a83217b1b2fd8451441d267e2ec2"),
+        ("macos", "aarch64") => Some("5834598a6bba5e385b70a34ffb987ee2dda485ae20c28326ff9d38671e32d964"),
+        ("macos", "x86_64") => Some("c83a4388bcb55a7ebd79d075803c1eba6dc8ebea70e52a3cf88d70b2780fdce4"),
+        _ => None,
+    }
+}
+
+fn pinned_sha256() -> Option<&'static str> {
+    if std::env::var_os("TACHIPI_SUWAYOMI_URL").is_some() {
+        return None;
+    }
+    pinned_sha256_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
 pub const PORT: u16 = 4567;
 /// Marker dropped by the optional installer component ("Set up Suwayomi on first
 /// launch"). Its trimmed contents act as a one-shot request key: the app consumes
@@ -145,6 +169,19 @@ impl ServerManager {
         find_java(&d).is_some() && d.join("bin").join("Suwayomi-Server.jar").exists()
     }
 
+    /// Version recorded by `do_install` in `<install>/.version`, trimmed.
+    /// `None` for a missing/legacy install that predates the marker.
+    pub fn installed_version(&self) -> Option<String> {
+        installed_version_at(&self.install_dir())
+    }
+
+    /// Whether the installed managed server differs from the pinned release
+    /// this build expects. A missing marker counts as a mismatch when files
+    /// are installed, so Settings can offer a clean reinstall.
+    pub fn update_available(&self) -> bool {
+        self.installed() && self.installed_version().as_deref() != Some(VERSION)
+    }
+
     /// Marker paths system-wide installers may drop (per-user path first).
     fn installer_flag_candidates(&self) -> Vec<PathBuf> {
         #[allow(unused_mut)]
@@ -187,14 +224,36 @@ impl ServerManager {
     }
 
     pub fn install(&self) {
-        if matches!(self.status(), Status::Installing { .. } | Status::Starting | Status::Running) {
+        self.install_inner(false);
+    }
+
+    /// Replace only the install directory with the pinned release, then start
+    /// it again. `suwayomi-data` is a sibling directory and is deliberately
+    /// never removed or modified by the install/upgrade path.
+    pub fn update(&self) {
+        self.install_inner(true);
+    }
+
+    fn install_inner(&self, restart_after: bool) {
+        if matches!(self.status(), Status::Installing { .. } | Status::Starting) {
+            return;
+        }
+        if restart_after {
+            self.stop();
+        } else if matches!(self.status(), Status::Running) {
             return;
         }
         set(&self.status, Status::Installing { msg: "Preparing…".into(), frac: 0.0 });
         let (status, root) = (self.status.clone(), self.root.clone());
+        let mgr = self.clone_handle();
         std::thread::spawn(move || {
             match do_install(&root, &status) {
-                Ok(()) => set(&status, Status::Stopped),
+                Ok(()) => {
+                    set(&status, Status::Stopped);
+                    if restart_after {
+                        mgr.start();
+                    }
+                }
                 Err(e) => {
                     let _ = fs::remove_dir_all(root.join("suwayomi"));
                     let _ = fs::remove_dir_all(root.join("extract-tmp"));
@@ -203,6 +262,15 @@ impl ServerManager {
                 }
             }
         });
+    }
+
+    fn clone_handle(&self) -> Self {
+        Self {
+            status: self.status.clone(),
+            child: self.child.clone(),
+            stop_requested: self.stop_requested.clone(),
+            root: self.root.clone(),
+        }
     }
 
     /// Starts the server (or attaches to one that is already answering on the port).
@@ -268,6 +336,12 @@ impl ServerManager {
     }
 }
 
+fn installed_version_at(install: &Path) -> Option<String> {
+    let text = fs::read_to_string(install.join(".version")).ok()?;
+    let version = text.trim().to_string();
+    (!version.is_empty()).then_some(version)
+}
+
 fn log_tail(log: &Path) -> String {
     let t = fs::read_to_string(log).unwrap_or_default();
     let lines: Vec<&str> = t.lines().rev().take(4).collect();
@@ -319,10 +393,13 @@ fn do_install(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
     let _ = fs::remove_dir_all(&tmp);
     let _ = fs::remove_dir_all(&install);
 
-    // download (0% - 80%)
+    // download (0% - 80%), hashing incrementally so the ~330 MB archive is
+    // verified before extraction without ever being held in memory.
     let client = reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(30)).timeout(None).user_agent("TachiPi/0.1").build()?;
     let mut resp = client.get(&url).send()?.error_for_status()?;
     let total = resp.content_length().unwrap_or(0);
+    let want_sha = pinned_sha256();
+    let mut hasher = crate::sha256::Sha256Stream::new();
     {
         let mut f = File::create(&archive)?;
         let mut buf = vec![0u8; 256 * 1024];
@@ -333,6 +410,9 @@ fn do_install(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
                 break;
             }
             f.write_all(&buf[..n])?;
+            if want_sha.is_some() {
+                hasher.update(&buf[..n]);
+            }
             done += n as u64;
             if last.elapsed() > Duration::from_millis(250) {
                 last = Instant::now();
@@ -342,6 +422,12 @@ fn do_install(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
         }
         if total > 0 && done < total {
             return Err(anyhow!("download was cut short"));
+        }
+    }
+    if let Some(want) = want_sha {
+        let got = hasher.finish_hex();
+        if got != want {
+            return Err(anyhow!("downloaded Suwayomi archive failed its SHA-256 check (expected {want}, got {got}) — please try again"));
         }
     }
 
@@ -423,6 +509,28 @@ mod tests {
         assert_eq!(m.status(), Status::Stopped);
         std::thread::sleep(Duration::from_secs(1));
         assert!(!is_up(&m.base_url()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pinned_sha256_matches_upstream_v2_4_2373_digests() {
+        assert_eq!(pinned_sha256_for("windows", "x86_64"), Some("a8f1c7cf45ca3666afc2e8a06c7f4a968e07cee7d668e8be7cf194273a672a15"));
+        assert_eq!(pinned_sha256_for("linux", "x86_64"), Some("29de723470f2e89dc1f0730e7eeb69c6a048a83217b1b2fd8451441d267e2ec2"));
+        assert_eq!(pinned_sha256_for("macos", "aarch64"), Some("5834598a6bba5e385b70a34ffb987ee2dda485ae20c28326ff9d38671e32d964"));
+        assert_eq!(pinned_sha256_for("macos", "x86_64"), Some("c83a4388bcb55a7ebd79d075803c1eba6dc8ebea70e52a3cf88d70b2780fdce4"));
+        assert_eq!(pinned_sha256_for("windows", "aarch64"), None);
+    }
+
+    #[test]
+    fn installed_version_reads_marker_and_detects_mismatch() {
+        let root = std::env::temp_dir().join(format!("tachipi-version-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let install = root.join("suwayomi");
+        fs::create_dir_all(install.join("bin")).unwrap();
+        let m = ServerManager::with_root(root.clone());
+        assert_eq!(m.installed_version(), None);
+        fs::write(install.join(".version"), format!("{VERSION}\n")).unwrap();
+        assert_eq!(m.installed_version().as_deref(), Some(VERSION));
         let _ = fs::remove_dir_all(&root);
     }
 
