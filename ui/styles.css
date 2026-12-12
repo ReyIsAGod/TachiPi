@@ -316,7 +316,11 @@ select option { background: var(--bg-2); color: var(--text); }
 .btn.ghost { background: transparent; border-color: transparent; color: var(--muted); }
 .btn.ghost:hover { background: var(--panel); color: var(--text); }
 .chk { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; color: var(--muted); cursor: pointer; }
-.chk input { accent-color: var(--accent); width: 15px; height: 15px; cursor: pointer; }
+.chk input { accent-color: var(--accent); width: 15px; height: 15px; cursor: pointer; appearance: auto; }
+/* Checkbox-first chip (Todo.md: box before the label text, themed):
+   the native box sits at the start, accent follows the theme accent. */
+.chk.chk-first { flex-direction: row; color: var(--text); }
+.chk.chk-first input { order: -1; flex: 0 0 auto; }
 .seg { display: inline-flex; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 3px; gap: 2px; }
 .seg button { border: none; background: transparent; color: var(--muted); padding: 5px 12px; border-radius: 8px; font-size: 12.5px; font-weight: 600; }
 .seg button.active { background: var(--panel-2); color: var(--text); box-shadow: 0 1px 4px rgba(0,0,0,.25); }
@@ -499,13 +503,13 @@ img.cover-broken { display: none !important; }
   border-bottom: 1px solid var(--border); color: var(--text); flex-wrap: wrap; }
 .reader-bar .btn { background: var(--panel); border-color: var(--border); color: var(--text); }
 .reader-bar .btn:hover { background: var(--panel-2); }
-.reader-bar .btn.on { background: linear-gradient(135deg, rgba(249,231,159,.28), rgba(212,175,55,.16) 55%, rgba(184,134,11,.24)); color: var(--gold-text); border-color: rgba(212,175,55,.55); }
+.reader-bar .btn.on { background: var(--panel-2); color: var(--accent); border-color: var(--border); }
 /* Reader toggles (RTL / two-pages): full-strength text like the rest of the
    bar — `--muted` washed out in light mode — and a checkbox that follows the
    theme accent instead of the dark-token box. */
 .reader-bar .chk { color: var(--text); font-weight: 600; }
-.reader-bar .chk input { accent-color: var(--gold-text); }
-.reader-bar .btn.on .ic { fill: url(#goldGrad); }
+.reader-bar .chk input { accent-color: var(--accent); }
+.reader-bar .btn.on .ic { fill: currentColor; }
 /* Centered group: prev chapter | "Title — Chapter · page" | next chapter. */
 .reader-center { display: flex; align-items: center; gap: 10px; flex: 1; justify-content: center; min-width: 0; }
 .reader-title { font-weight: 700; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -527,7 +531,7 @@ img.cover-broken { display: none !important; }
   align-items: center; justify-content: center; color: var(--muted); }
 .reader-error { color: var(--bad); }
 .reader-progressbar { height: 3px; background: var(--panel-2); }
-.reader-progressbar > div { height: 100%; background: var(--gold); transition: width .25s; }
+.reader-progressbar > div { height: 100%; background: var(--accent); transition: width .25s; }
 /* Player fullscreen (Todo.md): the app chrome (titlebar, sidebar) and
    the HTML bar/chrome disappear; the reader goes edge-to-edge and the
    video takes the ENTIRE screen — mpv's own uosc proximity UI (inside
@@ -549,8 +553,8 @@ body.player-fullscreen #view-reader.player-fullscreen { inset: 0; padding: 0; }
 #view-reader.player-fullscreen .player-host { position: absolute; inset: 0; }
 /* uosc-inspired windowed chrome: slim bar, prominent seekbar. */
 .player-chrome { padding: 8px 12px; gap: 8px; }
-.player-chrome #pl-seek { height: 22px; accent-color: var(--gold-text); cursor: pointer; }
-.player-chrome #pl-vol { height: 18px; accent-color: var(--gold-text); cursor: pointer; }
+.player-chrome #pl-seek { height: 22px; accent-color: var(--accent); cursor: pointer; }
+.player-chrome #pl-vol { height: 18px; accent-color: var(--accent); cursor: pointer; }
 .player-chrome .btn.small { padding: 4px 9px; }
 .reader-bar.player-bar { padding: 8px 12px; }
 /* RTL paged mode: the bar fills from the right edge (reading starts right). */

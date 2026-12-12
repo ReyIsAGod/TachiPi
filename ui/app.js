@@ -265,6 +265,7 @@ const S = {
   bookmarkedOnly: false,
   chapterQuery: "",
   chapterAsc: false, // series-page chapter/episode order (stored newest-first = desc)
+  chapterSorts: {}, // per-series persisted Asc/Desc: { [mangaId]: true(asc) } (Todo.md)
   srcCollapsed: new Set(), // Sources tab kind groups (comics/novels/anime)
   _sortRestored: false,
   reader: null,
@@ -2168,6 +2169,18 @@ async function refreshDownloads() {
 
 /* ---- manga page ---- */
 let lastOpenAt = 0, lastOpenId = null;
+function applySeriesSort(id) {
+  S.chapterAsc = !!(S.chapterSorts && S.chapterSorts[String(id)]);
+}
+function persistSeriesSort() {
+  if (!S.manga) return;
+  try {
+    S.chapterSorts = S.chapterSorts || {};
+    if (S.chapterAsc) S.chapterSorts[String(S.manga.id)] = true;
+    else delete S.chapterSorts[String(S.manga.id)];
+    invoke("set_setting", { key: "chapter_sorts", value: JSON.stringify(S.chapterSorts) }).catch(() => {});
+  } catch {}
+}
 async function openManga(id) {
   const now = Date.now();
   if (id === lastOpenId && now - lastOpenAt < 400) return; // mouseup+click double-fire
@@ -2177,6 +2190,7 @@ async function openManga(id) {
   S.genresExpanded = false;
   S.bookmarkedOnly = false;
   S.chapterQuery = "";
+  applySeriesSort(id);
   S.mangaLoading = true;
   showView("manga");
   const root = $("#view-manga");
@@ -2184,6 +2198,7 @@ async function openManga(id) {
   try {
     const page = await invoke("get_manga", { id });
     S.manga = page.manga; S.chapters = page.chapters; S.defaults = page.defaults; S.novelDefaults = page.novelDefaults;
+    applySeriesSort(id);
   } catch (e) {
     toast(String(e), { err: true });
     root.innerHTML = `<div class="empty"><div class="big">${icon("errorOutline", { outline: true, cls: "ic ic-hero" })}</div><h3>Couldn't load this series</h3><p>${esc(e)}</p><button class="btn" id="m-err-back">${icon("arrowBack")} Back</button></div>`;
@@ -2339,17 +2354,17 @@ function renderManga() {
         <div class="detail-grid">
           ${isManga ? `<div class="detail-cell"><span class="k">Reader</span><span class="v">${esc(readerSummary(m, S.defaults))}</span>
             ${m.reader ? `<button class="btn small ghost" id="m-reader-reset">Reset</button>` : ``}</div>` : ""}
-          <div class="detail-cell"><span class="k">Shelf</span><span class="v">${esc(catName(m.categoryId, m.kind))}</span>
+          <div class="detail-cell"><span class="k">Shelf</span>
             ${selectBtnHtml("m-cat", [["0", "Default comics"], ...S.categories.map((c) => [String(c.id), c.name])], String(m.categoryId), { title: "Shelf", ariaLabel: "Shelf" })} <button class="btn small ghost" id="m-cat-manage">Manage…</button></div>
           <div class="detail-cell"><span class="k">Auto-download</span>
-            <label class="chk"><input type="checkbox" id="m-autodl" ${m.autoDownload ? "checked" : ""}> ${isAnime ? "New episodes (uncheck to exclude this series)" : "New chapters (uncheck to exclude this series)"}</label></div>
-          <div class="detail-cell"><span class="k">Migration</span>
+            <label class="chk chk-first"><input type="checkbox" id="m-autodl" ${m.autoDownload ? "checked" : ""}> ${isAnime ? "New episodes (uncheck to exclude this series)" : "New chapters (uncheck to exclude this series)"}</label></div>
+          <div class="detail-cell">
             <button class="btn small" id="m-migrate">Migrate…</button></div>
         </div>
-    <div class="section-title">${isManga ? `${S.chapters.length} chapters` : ""}
+    <div class="section-title">${S.chapters.length} ${isAnime ? "episodes" : "chapters"}
       <div class="toolbar" style="margin-left:auto;gap:8px">
-        <button class="btn small" id="m-ch-sort" title="Toggle chapter order">${icon(S.chapterAsc ? "arrowUp" : "arrowDown")} ${S.chapterAsc ? "Asc" : "Desc"}</button>
-        ${isManga ? `<div class="search-box"><input type="search" id="m-ch-q" placeholder="Search chapters by number or name…" value="${esc(S.chapterQuery || "")}" style="width:260px"></div>` : ""}
+        <button class="btn small" id="m-ch-sort" title="Toggle ${isAnime ? "episode" : "chapter"} order">${icon(S.chapterAsc ? "arrowUp" : "arrowDown")} ${S.chapterAsc ? "Asc" : "Desc"}</button>
+        <div class="search-box"><input type="search" id="m-ch-q" placeholder="Search ${isAnime ? "episodes" : "chapters"} by number or name…" value="${esc(S.chapterQuery || "")}" style="width:260px"></div>
         <button type="button" class="pill-toggle ${S.bookmarkedOnly ? "on" : ""}" id="m-bm-only" aria-pressed="${S.bookmarkedOnly ? "true" : "false"}"><span class="pill-dot"></span>${icon("bookmark", { outline: !S.bookmarkedOnly })} Bookmarked only (${bookmarkedCount})</button>
       </div>
     </div>
@@ -2513,6 +2528,7 @@ function bindMangaActions(unreadIdx) {
   };
   $("#m-ch-sort", root)?.addEventListener("click", () => {
     S.chapterAsc = !S.chapterAsc;
+    persistSeriesSort();
     renderManga();
   });
   const chQ = $("#m-ch-q", root);
@@ -5137,6 +5153,7 @@ async function boot() {
     if (settings.defaultThemeMode === "light" || settings.defaultThemeMode === "dark") S.defaultThemeMode = settings.defaultThemeMode;
     if (settings.theme === "dark" || settings.theme === "light") S.defaultThemeMode = settings.theme;
     if (settings.customSchemePresets !== undefined) S.settings.customSchemePresets = settings.customSchemePresets;
+    try { S.chapterSorts = JSON.parse(settings.chapterSorts || "{}") || {}; } catch { S.chapterSorts = {}; }
     applyTheme(settings.theme || "default");
     // Belt and braces: also honour the sort remembered via get_settings.
     if (settings.librarySort && !S._sortRestored) {

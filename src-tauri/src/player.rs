@@ -533,7 +533,6 @@ impl PlayerManager {
             .arg("--keep-open=yes")
             .arg("--no-config")
             .arg("--input-terminal=no")
-            .arg("--input-vo-keyboard=no")
             .arg("--input-default-bindings=no")
             .arg(format!("--input-ipc-server={ipc}"));
         // uosc proximity UI (fullscreen): loaded via the portable config
@@ -554,7 +553,14 @@ impl PlayerManager {
             });
         }
         if let Some(cfgdir) = self.uosc_config_dir() {
-            cmd.arg(format!("--config-dir={}", cfgdir.display()));
+            // Directory-form --script is REQUIRED (probe-proven): mpv then
+            // resolves uosc's `require("lib/std")` relative to the script
+            // dir; the file form (and config-dir autoload under
+            // --no-config) silently fails to load ("module 'lib/std' not
+            // found" against the exe dir). --config-dir still supplies
+            // script-opts/uosc.conf.
+            cmd.arg(format!("--config-dir={}", cfgdir.display()))
+                .arg(format!("--script={}", cfgdir.join("scripts").join("uosc").display()));
         }
         cmd.arg("--script-opts=osdbar=no")
             .arg("--osd-bar=no")

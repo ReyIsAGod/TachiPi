@@ -2712,6 +2712,7 @@ pub async fn get_settings(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Val
             "novelFontSize": get("novel_font_size", "0"),
             "novelLineHeight": get("novel_line_height", "0"),
             "novelWidth": get("novel_width", "0"),
+            "chapterSorts": get("chapter_sorts", "{}"),
         }))
     })
     .await
