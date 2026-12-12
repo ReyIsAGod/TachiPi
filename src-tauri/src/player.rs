@@ -30,24 +30,32 @@ pub const UOSC_VERSION: &str = "5.13.0";
 pub const UOSC_SHA256: &str = "4be9da3289285300fa374496c3f1bfd7bb20ac08e890d25bd5a06b28eebe4882";
 pub const UOSC_URL: &str = "https://github.com/tomasklaen/uosc/releases/download/5.13.0/uosc.zip";
 
-/// TachiPi-tuned uosc config (script-opts/uosc.conf). Proximity show/hide
-/// is the point: UI fades in near the bottom/top edges, fully out when the
-/// cursor is away — exactly the requested fullscreen behavior. Timeline
-/// persists while paused so scrubbing stays visible; a minimized progress
-/// line remains in fullscreen when idle.
+/// TachiPi-tuned uosc config (script-opts/uosc.conf). The embedded player
+/// never sets mpv's own `fullscreen` property (the Tauri window goes
+/// fullscreen and the host child HWND follows), so uosc is configured for
+/// the windowed surface it actually renders on: generous proximity zones
+/// plus `*_persistency` so the timeline/controls/top bar stay visible
+/// while paused and flash on file load — the UI must never be purely
+/// cursor-proximity or a mid-screen cursor leaves bare video with no
+/// controls (the "no ui in fullscreen" report). `autohide=yes` lets mpv
+/// hide the cursor together with the UI after inactivity.
 pub const UOSC_CONF: &str = r#"# TachiPi — uosc config (proximity UI for the embedded player)
-# UI appears near the edges, hides mid-screen (cursor proximity).
-proximity_in=60
-proximity_out=160
+proximity_in=80
+proximity_out=200
 animation_duration=120
-# Keep timeline visible while paused (scrubbing), minimized line otherwise.
+# Keep chrome visible while paused (scrubbing); a minimized progress
+# line remains otherwise. (Keys verified against uosc 5.13.0 defaults —
+# unknown keys are ignored with a log warning.)
 timeline_persistency=paused
+controls_persistency=paused
+volume_persistency=paused
+top_bar_persistency=paused
 timeline_size=44
 timeline_step=5
 progress=fullscreen
 progress_size=3
 # Slim controls above the timeline; space pushes fullscreen button right.
-controls=menu,gap,<video,audio>subtitles,<has_many_audio>audio,gap,space,prev,play-pause,next,gap,volume,speed,space,fullscreen
+controls=menu,gap,<video,audio>subtitles,<has_many_audio>audio,gap,space,prev,play-pause,next,gap,speed,space,fullscreen
 controls_size=34
 controls_margin=10
 controls_spacing=4
@@ -56,10 +64,8 @@ top_bar=no-border
 top_bar_size=36
 top_bar_title=yes
 top_bar_controls=right
-# Hide cursor + UI together via mpv cursor-autohide interplay.
-autohide=no
+autohide=yes
 pause_indicator=flash
-ui_scale=1
 adjust_osd_margins=yes
 "#;
 
@@ -158,6 +164,17 @@ impl PlayerManager {
     pub fn uosc_config_dir(&self) -> Option<PathBuf> {
         let d = self.install_dir().join("portable_config");
         if d.join("scripts").join("uosc").join("main.lua").exists() {
+            // Self-heal the tuned conf for installs unpacked before the
+            // persistency/flash options existed: without them a stale
+            // proximity-only conf leaves fullscreen with no visible UI.
+            // Cheap existence+content check on the spawn path; write only
+            // when the on-disk conf differs from the pinned one.
+            let opts = d.join("script-opts").join("uosc.conf");
+            let stale = fs::read_to_string(&opts).map(|c| c != UOSC_CONF).unwrap_or(true);
+            if stale {
+                let _ = fs::create_dir_all(opts.parent().unwrap_or(&d));
+                let _ = fs::write(&opts, UOSC_CONF);
+            }
             Some(d)
         } else {
             None
@@ -530,9 +547,18 @@ impl PlayerManager {
         let log = File::create(self.log_path()).ok();
         let mut cmd = Command::new(&bin);
         cmd.arg("--idle=yes")
-            .arg("--keep-open=yes")
-            .arg("--no-config")
-            .arg("--input-terminal=no")
+            .arg("--keep-open=yes");
+        // --no-config is only for legacy installs without uosc. PROBE-PROVEN
+        // (against the pinned mpv + this install's logs): --no-config makes
+        // mpv silently skip ALL scripts — including the explicit
+        // --config-dir/--script uosc load below — so fullscreen had no UI
+        // at all. With a portable_config present we must NOT pass it: mpv
+        // autoloads scripts/uosc + script-opts from the config dir.
+        let has_uosc_cfg = self.uosc_config_dir().is_some();
+        if !has_uosc_cfg {
+            cmd.arg("--no-config");
+        }
+        cmd.arg("--input-terminal=no")
             .arg("--input-default-bindings=no")
             .arg(format!("--input-ipc-server={ipc}"));
         // uosc proximity UI (fullscreen): loaded via the portable config
@@ -553,12 +579,12 @@ impl PlayerManager {
             });
         }
         if let Some(cfgdir) = self.uosc_config_dir() {
-            // Directory-form --script is REQUIRED (probe-proven): mpv then
-            // resolves uosc's `require("lib/std")` relative to the script
-            // dir; the file form (and config-dir autoload under
-            // --no-config) silently fails to load ("module 'lib/std' not
-            // found" against the exe dir). --config-dir still supplies
-            // script-opts/uosc.conf.
+            // --config-dir alone autoloads scripts/uosc (+ script-opts)
+            // when --no-config is absent (probe-proven; with --no-config
+            // mpv skips every script silently). The explicit directory-form
+            // --script is kept as belt-and-braces: the file form
+            // (scripts/uosc/main.lua) dies on `require("lib/std")` resolving
+            // against the exe dir (probe-proven in round 9).
             cmd.arg(format!("--config-dir={}", cfgdir.display()))
                 .arg(format!("--script={}", cfgdir.join("scripts").join("uosc").display()));
         }
@@ -744,6 +770,84 @@ impl PlayerManager {
     /// standalone-mpv fallback window.
     pub fn toggle_fullscreen(&self) -> Result<()> {
         self.command(&[serde_json::json!("cycle"), serde_json::json!("fullscreen")])
+    }
+
+    /// Ask uosc to flash its chrome (timeline/controls/volume/top bar) so
+    /// the fullscreen surface shows controls without a cursor-edge hover.
+    /// Best-effort: a missing uosc simply errors and the caller falls back
+    /// to the HTML fullscreen affordance.
+    pub fn flash_uosc_ui(&self) -> Result<()> {
+        self.command(&[
+            serde_json::json!("script-message"),
+            serde_json::json!("uosc"),
+            serde_json::json!("flash-elements"),
+            serde_json::json!("timeline,controls,volume,top_bar"),
+        ])
+    }
+
+    /// Probe the running mpv for uosc: uosc publishes `user-data/uosc`
+    /// (probe-verified against the pinned build: `get_property script-list`
+    /// does not exist there, and the `script-list` command rejects our
+    /// params — user-data is the reliable signal). Returns the script
+    /// names we could gather (for diagnostics) + whether uosc answered.
+    pub fn probe_scripts(&self) -> Result<(Vec<String>, bool)> {
+        let ipc = self.ipc_name();
+        if ipc.is_empty() {
+            return Err(anyhow!("player is not running"));
+        }
+        let _guard = self.ipc_writer.lock().map_err(|_| anyhow!("player IPC lock poisoned"))?;
+        let (mut rd, mut wr) = {
+            let deadline = Instant::now() + Duration::from_millis(2500);
+            let mut last_err: Option<anyhow::Error> = None;
+            let mut conn = None;
+            while Instant::now() < deadline {
+                match connect_ipc_duplex(&ipc) {
+                    Ok(c) => { conn = Some(c); break; }
+                    Err(e) => { last_err = Some(e); std::thread::sleep(Duration::from_millis(50)); }
+                }
+            }
+            match conn {
+                Some(c) => c,
+                None => return Err(anyhow!("player IPC connect failed: {}", last_err.map(|e| e.to_string()).as_deref().unwrap_or("pipe not found"))),
+            }
+        };
+        // One fresh connection, two questions answered on it:
+        //  1. get_property user-data/osc/margins — uosc sets this property
+        //     (its Lua does set_property_native) whenever it is loaded and
+        //     rendering; user-data/uosc and script-list do not exist on the
+        //     pinned build (probe-proven).
+        //  2. (best-effort) get_property script-binding — names for the log.
+        let ask = |wr: &mut Box<dyn Write + Send>, rd: &mut Box<dyn Read + Send>, cmd: serde_json::Value| -> Option<serde_json::Value> {
+            let line = serde_json::json!({ "command": cmd }).to_string() + "\n";
+            wr.write_all(line.as_bytes()).ok()?;
+            let mut buf = vec![0u8; 8192];
+            let mut acc = String::new();
+            for _ in 0..60 {
+                match rd.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+                        if acc.contains('\n') { break; }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
+                    Err(_) => break,
+                }
+            }
+            acc.lines().next().and_then(|l| serde_json::from_str(l).ok())
+        };
+        let ud = ask(&mut wr, &mut rd, serde_json::json!(["get_property", "user-data/osc/margins"]));
+        let has_uosc = ud.as_ref().map(|v| v.get("error").and_then(|e| e.as_str()) == Some("success")).unwrap_or(false);
+        let bind = ask(&mut wr, &mut rd, serde_json::json!(["get_property", "script-binding"]));
+        let names: Vec<String> = bind.as_ref()
+            .and_then(|v| v.get("data"))
+            .and_then(|d| d.as_array())
+            .map(|a| a.iter().filter_map(|s| s.as_str().map(|x| x.to_string())).collect())
+            .unwrap_or_default();
+        let mut names = names;
+        if has_uosc && !names.iter().any(|n| n.to_ascii_lowercase().contains("uosc")) {
+            names.push("uosc".to_string());
+        }
+        Ok((names, has_uosc))
     }
 }
 

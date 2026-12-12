@@ -265,7 +265,12 @@ const S = {
   bookmarkedOnly: false,
   chapterQuery: "",
   chapterAsc: false, // series-page chapter/episode order (stored newest-first = desc)
-  chapterSorts: {}, // per-series persisted Asc/Desc: { [mangaId]: true(asc) } (Todo.md)
+  // Per-series persisted Asc/Desc: { [mangaId]: "asc" | "desc" } (Todo.md).
+  // Explicit strings — Desc must be distinguishable from "never toggled",
+  // and the legacy { id: true } form still reads as Asc.
+  chapterSorts: {},
+  _chapterSortsLoaded: false, // true once app_meta/get_settings restored them
+  _chapterSortsDirty: false, // user toggled during boot, before settings settled
   srcCollapsed: new Set(), // Sources tab kind groups (comics/novels/anime)
   _sortRestored: false,
   reader: null,
@@ -2169,17 +2174,39 @@ async function refreshDownloads() {
 
 /* ---- manga page ---- */
 let lastOpenAt = 0, lastOpenId = null;
+function seriesSortAsc(id) {
+  const v = S.chapterSorts && S.chapterSorts[String(id)];
+  return v === "asc" || v === true; // legacy { id: true } = Asc
+}
 function applySeriesSort(id) {
-  S.chapterAsc = !!(S.chapterSorts && S.chapterSorts[String(id)]);
+  S.chapterAsc = seriesSortAsc(id);
 }
 function persistSeriesSort() {
   if (!S.manga) return;
   try {
     S.chapterSorts = S.chapterSorts || {};
-    if (S.chapterAsc) S.chapterSorts[String(S.manga.id)] = true;
-    else delete S.chapterSorts[String(S.manga.id)];
+    S.chapterSorts[String(S.manga.id)] = S.chapterAsc ? "asc" : "desc";
+    S._chapterSortsDirty = true;
     invoke("set_setting", { key: "chapter_sorts", value: JSON.stringify(S.chapterSorts) }).catch(() => {});
   } catch {}
+}
+/* Restore per-series sorts from a settings payload (app_meta at boot or
+   the later get_settings). Never clobbers a toggle the user made while
+   boot was still in flight (dirty flag): the in-memory map already holds
+   the user's intent and has been persisted above. */
+function settleChapterSorts(raw) {
+  if (S._chapterSortsDirty) {
+    // Keep the user's in-memory map; just mark settled so later loads
+    // (Settings re-reads) behave normally.
+    S._chapterSortsLoaded = true;
+    return;
+  }
+  try {
+    const parsed = typeof raw === "string" ? JSON.parse(raw || "{}") : raw;
+    S.chapterSorts = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch { S.chapterSorts = {}; }
+  S._chapterSortsLoaded = true;
+  if (S.manga && S.manga.id != null) applySeriesSort(S.manga.id);
 }
 async function openManga(id) {
   const now = Date.now();
@@ -2199,6 +2226,7 @@ async function openManga(id) {
     const page = await invoke("get_manga", { id });
     S.manga = page.manga; S.chapters = page.chapters; S.defaults = page.defaults; S.novelDefaults = page.novelDefaults;
     applySeriesSort(id);
+    if (S._chapterSortsLoaded) renderManga();
   } catch (e) {
     toast(String(e), { err: true });
     root.innerHTML = `<div class="empty"><div class="big">${icon("errorOutline", { outline: true, cls: "ic ic-hero" })}</div><h3>Couldn't load this series</h3><p>${esc(e)}</p><button class="btn" id="m-err-back">${icon("arrowBack")} Back</button></div>`;
@@ -2356,8 +2384,7 @@ function renderManga() {
             ${m.reader ? `<button class="btn small ghost" id="m-reader-reset">Reset</button>` : ``}</div>` : ""}
           <div class="detail-cell"><span class="k">Shelf</span>
             ${selectBtnHtml("m-cat", [["0", "Default comics"], ...S.categories.map((c) => [String(c.id), c.name])], String(m.categoryId), { title: "Shelf", ariaLabel: "Shelf" })} <button class="btn small ghost" id="m-cat-manage">Manage…</button></div>
-          <div class="detail-cell"><span class="k">Auto-download</span>
-            <label class="chk chk-first"><input type="checkbox" id="m-autodl" ${m.autoDownload ? "checked" : ""}> ${isAnime ? "New episodes (uncheck to exclude this series)" : "New chapters (uncheck to exclude this series)"}</label></div>
+          <div class="detail-cell"><label class="chk chk-first"><input type="checkbox" id="m-autodl" ${m.autoDownload ? "checked" : ""}><span class="k">Auto-download</span> ${isAnime ? "New episodes (uncheck to exclude this series)" : "New chapters (uncheck to exclude this series)"}</label></div>
           <div class="detail-cell">
             <button class="btn small" id="m-migrate">Migrate…</button></div>
         </div>
@@ -2928,6 +2955,7 @@ async function closeReader() {
     // Exit window fullscreen FIRST and await it, before stopping mpv —
     // firing both concurrently raced the episode-switch respawn and
     // surfaced the stale-pipe IPC error on Back.
+    stopFsBar();
     S.reader.fullscreen = false;
     document.body.classList.remove("player-fullscreen");
     const rv = $("#view-reader"); if (rv) rv.classList.remove("player-fullscreen");
@@ -3287,6 +3315,19 @@ function patchPlayerChrome(rd) {
     $(".player-chrome")?.before(b);
   }
   rd._plInSeg = !!activeTs;
+  // Fullscreen slim bar: patch in place too (never a full re-render).
+  const fsSeek = $("#fs-seek");
+  if (fsSeek && document.activeElement !== fsSeek) {
+    if (dur > 0 && +fsSeek.max !== Math.round(dur)) fsSeek.max = Math.max(1, Math.round(dur));
+    fsSeek.value = Math.round(pos);
+  }
+  const fsFill = $("#fs-progress-fill");
+  if (fsFill) fsFill.style.width = `${pct}%`;
+  const fsPP = $("#fs-playpause");
+  if (fsPP && fsPP.dataset.paused !== String(!!ps.paused)) {
+    fsPP.dataset.paused = String(!!ps.paused);
+    fsPP.innerHTML = `${icon(ps.paused ? "play" : "pause")} ${ps.paused ? "Play" : "Pause"}`;
+  }
 }
 let _togglingFs = false;
 async function togglePlayerFullscreen(rd) {
@@ -3303,6 +3344,7 @@ async function togglePlayerFullscreen(rd) {
     document.body.classList.toggle("player-fullscreen", !!on);
     const root = $("#view-reader");
     if (root) root.classList.toggle("player-fullscreen", !!on);
+    if (on) wakeFsBar(); else stopFsBar();
     const btn = $("#pl-fullscreen");
     if (btn) { btn.innerHTML = `${icon(on ? "fullscreenExit" : "fullscreen")} ${on ? "Exit fullscreen" : "Fullscreen"}`; btn.title = "Toggle fullscreen (F)"; }
     requestAnimationFrame(() => syncPlayerLayout());
@@ -3311,6 +3353,58 @@ async function togglePlayerFullscreen(rd) {
     setTimeout(() => syncPlayerLayout(), 350);
   } catch (e) { toast(String(e), { err: true }); }
   finally { _togglingFs = false; }
+}
+/* Fullscreen slim bar (Todo.md: "no ui in fullscreen"): guaranteed HTML
+   affordance that lives below the video stage in flow, so the native mpv
+   HWND (raised HWND_TOP) can never cover it. Auto-dims to a progress
+   sliver after inactivity; any mouse move wakes it. uosc inside mpv is
+   flashed on entering fullscreen by the backend; this bar is the floor. */
+let _fsWakeTimer = null, _fsDimTimer = null, _fsMouseBound = false;
+function wakeFsBar() {
+  const bar = $(".player-fs-bar");
+  if (!bar) return;
+  bar.classList.remove("fs-dim");
+  clearTimeout(_fsDimTimer);
+  _fsDimTimer = setTimeout(() => { const b = $(".player-fs-bar"); if (b) b.classList.add("fs-dim"); }, 3500);
+  if (!_fsMouseBound) {
+    _fsMouseBound = true;
+    document.addEventListener("mousemove", () => {
+      if (S.reader && S.reader.kind === "anime" && S.reader.fullscreen) wakeFsBar();
+    }, { passive: true });
+  }
+}
+function stopFsBar() {
+  clearTimeout(_fsDimTimer);
+  if (_fsWakeTimer) { clearTimeout(_fsWakeTimer); _fsWakeTimer = null; }
+}
+function fsBarHtml(rd, ps, ch, pos, dur, pct) {
+  // String concatenation, NOT a template literal: this is interpolated
+  // inside renderPlayerReader's own nested template branch, where a
+  // backtick would terminate the outer template early.
+  return '<div class="player-fs-bar" id="pl-fs-bar">'
+    + '<div class="fs-bar-row">'
+    + '<button class="btn small" id="fs-back" title="Back (Esc)">' + icon("arrowBack") + ' Back</button>'
+    + '<button class="btn small" id="fs-playpause" data-paused="' + (!!ps.paused) + '" title="Play / pause (Space)">' + icon(ps.paused ? "play" : "pause") + ' ' + (ps.paused ? "Play" : "Pause") + '</button>'
+    + '<input type="range" class="fs-seek" id="fs-seek" min="0" max="' + Math.max(1, Math.round(dur)) + '" value="' + Math.round(pos) + '" aria-label="Seek">'
+    + '<span class="reader-page-ind player-time">' + fmtSecs(pos) + (dur > 0 ? ' / ' + fmtSecs(dur) : '') + '</span>'
+    + '<button class="btn small" id="fs-exit" title="Exit fullscreen (Esc/F)">' + icon("fullscreenExit") + ' Exit fullscreen</button>'
+    + '</div>'
+    + '<div class="fs-progress"><div id="fs-progress-fill" style="width:' + pct + '%"></div></div>'
+    + '</div>';
+}
+function bindFsBar(root, rd) {
+  $("#fs-back", root)?.addEventListener("click", () => closeReader());
+  $("#fs-exit", root)?.addEventListener("click", () => togglePlayerFullscreen(rd));
+  $("#fs-playpause", root)?.addEventListener("click", async () => { await invoke("player_pause").catch((e) => toast(String(e), { err: true })); wakeFsBar(); });
+  const seekEl = $("#fs-seek", root);
+  seekEl?.addEventListener("input", (e) => {
+    rd._plSeekHold = +e.target.value;
+    const dur = Number(seekEl.max || 0);
+    $$(".player-time").forEach((el) => { el.textContent = `${fmtSecs(+e.target.value)}${dur > 0 ? ` / ${fmtSecs(dur)}` : ""}`; });
+    wakeFsBar();
+  });
+  seekEl?.addEventListener("change", async (e) => { rd._plSeekHold = null; await invoke("player_seek", { secs: +e.target.value }).catch(() => {}); wakeFsBar(); });
+  wakeFsBar();
 }
 function renderPlayerReader(root, rd) {
   const m = S.manga || {};
@@ -3392,8 +3486,7 @@ function renderPlayerReader(root, rd) {
                <span class="reader-page-ind player-time">${fmtSecs(pos)}${dur > 0 ? ` / ${fmtSecs(dur)}` : ""}</span>
                <button class="btn small" id="pl-fullscreen" title="Toggle fullscreen (F)">${icon(rd.fullscreen ? "fullscreenExit" : "fullscreen")} ${rd.fullscreen ? "Exit fullscreen" : "Fullscreen"}</button>
              </div>
-             ${installing ? `<div class="reader-loading"><span class="spinner lg"></span><span>${esc(S.player.message || "Installing player…")}</span></div>` : ""}`}
-    </div>`;
+             ${installing ? `<div class="reader-loading"><span class="spinner lg"></span><span>${esc(S.player.message || "Installing player…")}</span></div>` : ""}${fsBarHtml(rd, ps, ch, pos, dur, pct)}`}</div>`;
   $("#rd-back", root).onclick = closeReader;
   $("#rd-prevch", root)?.addEventListener("click", () => gotoChapter(rd.idx + 1, false));
   $("#rd-nextch", root)?.addEventListener("click", () => gotoChapter(rd.idx - 1, false));
@@ -3422,6 +3515,16 @@ function renderPlayerReader(root, rd) {
   volEl?.addEventListener("input", (e) => { rd._plVolHold = +e.target.value; invoke("player_set_volume", { volume: +e.target.value }).catch(() => {}); });
   volEl?.addEventListener("change", async (e) => { rd._plVolHold = null; await invoke("player_set_volume", { volume: +e.target.value }).catch(() => {}); });
   $("#pl-fullscreen", root)?.addEventListener("click", () => togglePlayerFullscreen(rd));
+  bindFsBar(root, rd);
+  if (rd.fullscreen) wakeFsBar();
+  // Verify the in-mpv uosc UI actually loaded (fullscreen chrome); the
+  // result is cached on S.playerInfo and logged for diagnosis.
+  if (inTauri() && !S.playerInfo) {
+    invoke("player_info").then((info) => {
+      S.playerInfo = info;
+      if (info && !info.uoscLoaded) console.warn("[player] uosc not in mpv script-list:", info.scripts);
+    }).catch(() => {});
+  }
   $("#pl-sub-sel", root)?.addEventListener("change", async (e) => { await invoke("player_set_track", { kind: "sub", trackId: +e.target.value }).catch((err) => toast(String(err), { err: true })); });
   $("#pl-audio-sel", root)?.addEventListener("change", async (e) => { await invoke("player_set_track", { kind: "audio", trackId: +e.target.value }).catch((err) => toast(String(err), { err: true })); });
   // Preserve a scrub/volume mid-gesture across a shape-change re-render
@@ -3844,9 +3947,9 @@ function settingsTailHtml(s) {
       <div class="field"><label>Folder</label>
         <input type="text" id="set-dldir" value="${esc(s.dlDir || "")}" style="flex:1;max-width:380px">
         <button class="btn small" id="set-dldir-choose">${icon("folderOpen")} Choose…</button></div>
-      <div class="field"><label class="chk"><input type="checkbox" id="set-cbz" ${s.dlCbz ? "checked" : ""}> Save chapters as .cbz</label></div>
-      <div class="field"><label class="chk"><input type="checkbox" id="set-autodl" ${s.autoDownload ? "checked" : ""}> Auto-download new chapters (all library series, except any excluded on its series page)</label></div>
-      <div class="field"><label class="chk"><input type="checkbox" id="set-autodl-unread" ${s.autoDlUnreadOnly ? "checked" : ""} ${s.autoDownload ? "" : "disabled"}> …unread chapters only</label></div>
+      <div class="field"><label class="chk chk-first"><input type="checkbox" id="set-cbz" ${s.dlCbz ? "checked" : ""}> Save chapters as .cbz</label></div>
+      <div class="field"><label class="chk chk-first"><input type="checkbox" id="set-autodl" ${s.autoDownload ? "checked" : ""}> Auto-download new episodes/chapters (all library series, except any excluded on its series page)</label></div>
+      <div class="field" style="margin-left:26px"><label class="chk chk-first"><input type="checkbox" id="set-autodl-unread" ${s.autoDlUnreadOnly ? "checked" : ""} ${s.autoDownload ? "" : "disabled"}> …unread only</label></div>
     </div>
     <div class="set-section" data-set-section="hidden" id="set-sec-hidden"><h2>${icon("visibilityOff", { outline: true })} Hidden section</h2>
       <p class="hint">Series hidden with Hide move to the locked Hidden tab and vanish from Library, History and Browse — nothing on disk changes. It locks again whenever the app closes.</p>
@@ -4849,6 +4952,11 @@ async function bootRefresh() {
       S.sortAsc = meta.librarySortAscending !== false;
       S._sortRestored = true;
     }
+    // Per-series chapter/episode sort (Todo.md): restore here so opening a
+    // series during boot already applies it; get_settings later re-settles
+    // without clobbering an in-flight toggle.
+    if (meta.chapterSorts !== undefined) settleChapterSorts(meta.chapterSorts);
+    S.playerInfo = meta.playerInfo || null;
     renderServerPill();
     renderNav();
   }
@@ -5153,7 +5261,7 @@ async function boot() {
     if (settings.defaultThemeMode === "light" || settings.defaultThemeMode === "dark") S.defaultThemeMode = settings.defaultThemeMode;
     if (settings.theme === "dark" || settings.theme === "light") S.defaultThemeMode = settings.theme;
     if (settings.customSchemePresets !== undefined) S.settings.customSchemePresets = settings.customSchemePresets;
-    try { S.chapterSorts = JSON.parse(settings.chapterSorts || "{}") || {}; } catch { S.chapterSorts = {}; }
+    settleChapterSorts(settings.chapterSorts);
     applyTheme(settings.theme || "default");
     // Belt and braces: also honour the sort remembered via get_settings.
     if (settings.librarySort && !S._sortRestored) {

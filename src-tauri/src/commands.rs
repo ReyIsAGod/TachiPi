@@ -77,6 +77,7 @@ pub async fn app_meta(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Value> 
         "sidebarCollapsed": state.db().setting("sidebar_collapsed").as_deref() == Some("1"),
         "librarySort": state.db().setting("library_sort"),
         "librarySortAscending": state.db().setting("library_sort_ascending").as_deref() != Some("0"),
+        "chapterSorts": state.db().setting("chapter_sorts").unwrap_or_else(|| "{}".into()),
         "server": srv_dto,
         "lnServer": LnServerDto::from_manager(&state.ln_srv),
         "player": PlayerDto::from_manager(&state.player),
@@ -2599,7 +2600,26 @@ pub async fn player_toggle_fullscreen(state: State<'_, Arc<S>>) -> CmdResult<boo
                 let _ = e;
             }).ok();
         }
+        // Entering fullscreen (embedded or standalone): flash uosc's chrome
+        // so controls are visible immediately instead of only on a
+        // cursor-edge hover (the "no ui in fullscreen" report). Best-effort.
+        if now && !st.player.ipc_name().is_empty() {
+            let _ = st.player.flash_uosc_ui();
+        }
         Ok(now)
+    })
+    .await
+}
+
+/// Probe the running mpv for loaded scripts (uosc verification): returns
+/// `{ scripts: [...], uoscLoaded: bool }`. Used by the player UI to decide
+/// whether the in-mpv fullscreen chrome is available.
+#[tauri::command]
+pub async fn player_info(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Value> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        let (names, has_uosc) = st.player.probe_scripts()?;
+        Ok(serde_json::json!({ "scripts": names, "uoscLoaded": has_uosc }))
     })
     .await
 }

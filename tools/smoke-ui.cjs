@@ -596,6 +596,9 @@ let proc = null;
       if (cmd === 'get_hoster_videos') return [
         { url: 'https://cdn.example/st-1080.m3u8', title: '1080p', resolution: 1080, preferred: true, timestamps: [] },
       ];
+      if (cmd === 'player_info') return { scripts: ['uosc'], uoscLoaded: true };
+      if (cmd === 'player_toggle_fullscreen') return true;
+      if (cmd === 'player_pause' || cmd === 'player_seek') return null;
       return orig(cmd, args).catch(() => null);
     };
     eval('invoke = patched');
@@ -646,8 +649,34 @@ let proc = null;
     S.categories = []; S.bookmarkedOnly = false; S.chapterQuery = '';
     renderManga();
     const fillerOk = document.body.textContent.includes('FILLER') && !!document.querySelector('.ep-preview');
+    // Todo round 10 — (1) fullscreen slim bar: present in the player DOM,
+    // hidden in windowed mode, visible + in-flow (below the stage, never
+    // covered by the native video HWND) once fullscreen is on.
+    const fsBarPresent = !!document.querySelector('.player-fs-bar')
+      && !!document.querySelector('#fs-back') && !!document.querySelector('#fs-exit')
+      && !!document.querySelector('#fs-seek') && !!document.querySelector('#fs-playpause');
+    const fsBarWindowedHidden = fsBarPresent && getComputedStyle(document.querySelector('.player-fs-bar')).display === 'none';
+    // Re-open the player, then enter fullscreen via the real toggle.
+    S.chapters = [{ id: 91, name: 'Episode 1', read: false, lastPage: 0, bookmark: false, progressSecs: 0, durationSecs: 1415 }];
+    S.manga = { id: 9, title: 'Anime Show', kind: 'anime', source: 'anime:1', favorite: true, categoryId: 0, autoDownload: true };
+    S.reader = null; S.playerInfo = null;
+    await openPlayer(0);
+    await new Promise(r => setTimeout(r, 300));
+    document.querySelector('[data-pl-hoster="0"]')?.click();
+    await new Promise(r => setTimeout(r, 300));
+    await togglePlayerFullscreen(S.reader);
+    await new Promise(r => setTimeout(r, 300));
+    const fsBar = document.querySelector('.player-fs-bar');
+    const fsShown = !!fsBar && getComputedStyle(fsBar).display !== 'none'
+      && document.body.classList.contains('player-fullscreen')
+      && !!document.querySelector('#view-reader.player-fullscreen');
+    const fsInFlow = !!fsBar && !!document.querySelector('#player-host')
+      && (fsBar.compareDocumentPosition(document.querySelector('#player-host')) & Node.DOCUMENT_POSITION_PRECEDING) !== 0;
+    const fsExitShown = !!document.querySelector('#fs-exit') && /Exit fullscreen/.test(document.querySelector('#fs-exit').textContent);
+    await togglePlayerFullscreen(S.reader); // exit again for later tests
+    await new Promise(r => setTimeout(r, 200));
     eval('invoke = orig');
-    return { boundsOk, openCalled, pctOk, pctLabelOk, navSameNode: navBefore === navAfter, inPlaceOk, pickerShown, pickerNoPlay, qualityShown, skipShown, fillerOk };
+    return { boundsOk, openCalled, pctOk, pctLabelOk, navSameNode: navBefore === navAfter, inPlaceOk, pickerShown, pickerNoPlay, qualityShown, skipShown, fillerOk, fsBarPresent, fsBarWindowedHidden, fsShown, fsInFlow, fsExitShown };
   })()`);
   check("player: openPlayer passes bounds and renders host", todoFix.openCalled && todoFix.boundsOk, JSON.stringify(todoFix));
   check("aniyomi picker: hoster picker first, then quality + OP skip", todoFix.pickerShown && todoFix.pickerNoPlay && todoFix.qualityShown && todoFix.skipShown, JSON.stringify(todoFix));
@@ -655,6 +684,7 @@ let proc = null;
   check("anime tab: watched % from progressSecs/durationSecs", todoFix.pctOk === true, JSON.stringify(todoFix));
   check("downloads: video jobs show %, manga shows pages", todoFix.pctLabelOk === true, JSON.stringify(todoFix));
   check("downloads tick: nav button node survives (clicks land), rows update in place", todoFix.navSameNode === true && todoFix.inPlaceOk === true, JSON.stringify(todoFix));
+  check("fullscreen: slim bar present, hidden windowed, shown+in-flow in fullscreen with Exit", todoFix.fsBarPresent === true && todoFix.fsBarWindowedHidden === true && todoFix.fsShown === true && todoFix.fsInFlow === true && todoFix.fsExitShown === true, JSON.stringify(todoFix));
   // Todo.md (new) regressions:
   //  #1 installed anime sources visible in Sources, badged needsServer
   //  #2 Extensions tab opens collapsed + lazy-loads per group on expand
@@ -730,10 +760,42 @@ let proc = null;
       && !/Paged \(defaults\)/.test(mangaTxt)
       && document.querySelector('#m-ch-sort') != null
       && /Desc/.test(document.querySelector('#m-ch-sort')?.textContent || '');
-    // Asc toggle flips the label + reverses display order (indices preserved).
+    // Todo round 10 — checkbox FIRST in the auto-download cell (before the
+    // caption + text) with the themed design-system box.
+    const autodlCell = document.querySelector('#m-autodl')?.closest('.detail-cell');
+    const chkFirstOk = !!autodlCell
+      && autodlCell.querySelector(':scope > label.chk-first > input[type="checkbox"]#m-autodl') !== null
+      && /Auto-download/.test(autodlCell.textContent || '');
+    const chkThemed = (() => {
+      const inp = document.querySelector('#m-autodl');
+      if (!inp) return false;
+      const cs = getComputedStyle(inp);
+      return cs.appearance === 'none' && cs.borderTopWidth !== '0px' && cs.backgroundColor !== 'rgba(0, 0, 0, 0)';
+    })();
+    // Todo round 10 — explicit per-series sort persistence: toggling writes
+    // "asc"/"desc" strings (Desc is data, not absence), settleChapterSorts
+    // restores them, and a boot-time toggle is never clobbered.
     const sortBtn = document.querySelector('#m-ch-sort');
     sortBtn?.click();
     const ascOk = /Asc/.test(sortBtn?.textContent || '') || /Asc/.test(document.querySelector('#m-ch-sort')?.textContent || '');
+    const sortStoredAsc = S.chapterSorts && S.chapterSorts['26'] === 'asc';
+    document.querySelector('#m-ch-sort')?.click();
+    const sortStoredDesc = S.chapterSorts && S.chapterSorts['26'] === 'desc';
+    // Restore from a settings payload (legacy true also reads as Asc).
+    // Reset the dirty flag first: this simulates a FRESH boot settling
+    // after app_meta, not the race exercised below.
+    S._chapterSortsDirty = false;
+    settleChapterSorts(JSON.stringify({ '26': 'asc', '7': 'desc' }));
+    const settleAsc = S.chapterAsc === true && S.chapterSorts['26'] === 'asc' && S.chapterSorts['7'] === 'desc';
+    settleChapterSorts(JSON.stringify({ '26': true }));
+    const settleLegacy = S.chapterAsc === true;
+    // Boot race: user toggles (dirty) then a stale settings payload lands —
+    // the user's choice must win.
+    S._chapterSortsDirty = true;
+    S.chapterAsc = true; S.chapterSorts = { '26': 'asc' };
+    settleChapterSorts(JSON.stringify({ '26': 'desc' }));
+    const settleNoClobber = S.chapterAsc === true && S.chapterSorts['26'] === 'asc';
+    S._chapterSortsDirty = false;
     // Sources are grouped collapsibly by kind.
     S.sources = [
       { id: 'mangadex', name: 'MangaDex', lang: 'en', latest: true, nsfw: false, extPkg: '' },
@@ -751,11 +813,13 @@ let proc = null;
     await renderSettings();
     const animeHead = document.querySelector('#set-sec-anime');
     const setHtml = animeHead ? (animeHead.nextElementSibling?.textContent || '') + ' ' + (document.querySelector('#set-sec-server')?.textContent || '') : '';
-    return { needsShown, bannerOk, collapsedOk, noFetchOnOpen, comicsLoaded, comicsShown, animeLoaded, animeShown, legacyOk, ascOk, groupsOk, openMs, setHasNeeds: setHtml.includes('needs server'), setHasOld: setHtml.includes('Anime comes from Aniyomi APK extensions installed in Browse') };
+    return { needsShown, bannerOk, collapsedOk, noFetchOnOpen, comicsLoaded, comicsShown, animeLoaded, animeShown, legacyOk, ascOk, groupsOk, openMs, chkFirstOk, chkThemed, sortStoredAsc, sortStoredDesc, settleAsc, settleLegacy, settleNoClobber, setHasNeeds: setHtml.includes('needs server'), setHasOld: setHtml.includes('Anime comes from Aniyomi APK extensions installed in Browse') };
   })()`);
   check("sources tab: installed anime sources shown with needs-server badge + banner", todo2.needsShown === true && todo2.bannerOk === true, JSON.stringify(todo2));
   check("extensions tab: opens collapsed instantly, lazy-loads per group on expand", todo2.collapsedOk === true && todo2.noFetchOnOpen === true && todo2.comicsLoaded === true && todo2.comicsShown === true && todo2.animeLoaded === true && todo2.animeShown === true, JSON.stringify(todo2));
   check("anime page: first-open empty state + no manga chrome + Asc/Desc sort + grouped sources", todo2.legacyOk === true && todo2.ascOk === true && todo2.groupsOk === true, JSON.stringify(todo2));
+  check("series page: auto-download checkbox first in cell + themed box", todo2.chkFirstOk === true && todo2.chkThemed === true, JSON.stringify(todo2));
+  check("series sort: explicit asc/desc persisted per series, legacy true = Asc, boot toggle never clobbered", todo2.sortStoredAsc === true && todo2.sortStoredDesc === true && todo2.settleAsc === true && todo2.settleLegacy === true && todo2.settleNoClobber === true, JSON.stringify(todo2));
   check("settings: anime description reworded (needs-server, download on request)", todo2.setHasNeeds === true && todo2.setHasOld === false, JSON.stringify(todo2));
   console.log(failures === 0 ? "\nSMOKE TEST ALL PASSED" : `\nSMOKE TEST ${failures} FAILURE(S)`);
   process.exitCode = failures === 0 ? 0 : 1;

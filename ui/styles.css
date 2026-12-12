@@ -316,9 +316,24 @@ select option { background: var(--bg-2); color: var(--text); }
 .btn.ghost { background: transparent; border-color: transparent; color: var(--muted); }
 .btn.ghost:hover { background: var(--panel); color: var(--text); }
 .chk { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; color: var(--muted); cursor: pointer; }
-.chk input { accent-color: var(--accent); width: 15px; height: 15px; cursor: pointer; appearance: auto; }
+/* Themed checkbox (design system): a real custom box drawn from theme
+   tokens instead of the OS-native control — WebView2 ignores the custom
+   scheme's --accent for native boxes, so `accent-color` alone left the
+   box unthemed. The native input stays (opacity 0, focusable) so keyboard
+   and screen-reader behavior is unchanged; the visible box is ::before
+   and the tick is a ::after check drawn in the accent's on-color. */
+.chk input[type="checkbox"] { position: relative; appearance: none; -webkit-appearance: none; width: 17px; height: 17px; flex: 0 0 auto; margin: 0; cursor: pointer;
+  border: 1.5px solid var(--border); border-radius: 5px; background: var(--panel-2); transition: background .12s, border-color .12s; }
+.chk input[type="checkbox"]:hover { border-color: var(--accent); }
+.chk input[type="checkbox"]:checked { background: var(--accent); border-color: var(--accent); }
+.chk input[type="checkbox"]:checked::after { content: ""; position: absolute; left: 4.5px; top: 1.5px; width: 4px; height: 8px;
+  border: solid var(--bg); border-width: 0 2px 2px 0; transform: rotate(42deg); }
+.chk input[type="checkbox"]:indeterminate { background: var(--accent); border-color: var(--accent); }
+.chk input[type="checkbox"]:indeterminate::after { content: ""; position: absolute; left: 3px; right: 3px; top: 7px; height: 2px; background: var(--bg); }
+.chk input[type="checkbox"]:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 2px; }
+.chk input[type="checkbox"]:disabled { opacity: .45; cursor: default; }
 /* Checkbox-first chip (Todo.md: box before the label text, themed):
-   the native box sits at the start, accent follows the theme accent. */
+   the box is the first element in the cell, then the text. */
 .chk.chk-first { flex-direction: row; color: var(--text); }
 .chk.chk-first input { order: -1; flex: 0 0 auto; }
 .seg { display: inline-flex; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 3px; gap: 2px; }
@@ -479,6 +494,10 @@ img.cover-broken { display: none !important; }
 .detail-cell .v { font-size: 12px; font-weight: 600; }
 .detail-cell select { padding: 3px 7px; font-size: 12px; border-radius: 7px; }
 .detail-cell .chk { font-size: 12px; margin: 0; }
+/* Auto-download cell: the themed checkbox is the FIRST element in the
+   cell (before the "Auto-download" caption and its text). */
+.detail-cell .chk.chk-first { gap: 8px; }
+.detail-cell .chk.chk-first input[type="checkbox"] { width: 16px; height: 16px; }
 .detail-cell .btn.small { padding: 2px 8px; font-size: 11.5px; }
 /* Genre/tag chips: many tags collapse behind "Show more". */
 .genre-chips button.more-toggle { color: var(--gold-text); border-color: rgba(212,175,55,.5); background: var(--gold-soft); font-weight: 700; }
@@ -508,7 +527,6 @@ img.cover-broken { display: none !important; }
    bar — `--muted` washed out in light mode — and a checkbox that follows the
    theme accent instead of the dark-token box. */
 .reader-bar .chk { color: var(--text); font-weight: 600; }
-.reader-bar .chk input { accent-color: var(--accent); }
 .reader-bar .btn.on .ic { fill: currentColor; }
 /* Centered group: prev chapter | "Title — Chapter · page" | next chapter. */
 .reader-center { display: flex; align-items: center; gap: 10px; flex: 1; justify-content: center; min-width: 0; }
@@ -551,6 +569,23 @@ body.player-fullscreen #view-reader.player-fullscreen { inset: 0; padding: 0; }
 #view-reader.player-fullscreen .reader-progressbar { display: none; }
 #view-reader.player-fullscreen .player-stage { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
 #view-reader.player-fullscreen .player-host { position: absolute; inset: 0; }
+/* Fullscreen slim bar: the guaranteed-visible HTML affordance. It lives
+   IN FLOW below the stage (never under the native video HWND, which is
+   raised HWND_TOP and would cover any overlay), so it is always
+   clickable in fullscreen: Back, play/pause, seek, time, Exit
+   fullscreen. It collapses to a 3px progress sliver a few seconds after
+   the last mouse move; moving the mouse revives it. uosc inside mpv is
+   the rich fullscreen surface on top of this — this bar is the floor
+   that exists even if uosc failed to load. */
+.player-fs-bar { display: none; }
+#view-reader.player-fullscreen .player-fs-bar { display: flex; align-items: center; gap: 10px; padding: 8px 14px;
+  background: var(--bg-2); border-top: 1px solid var(--border); color: var(--text); flex: 0 0 auto; }
+#view-reader.player-fullscreen .player-fs-bar.fs-dim { padding: 2px 14px; }
+#view-reader.player-fullscreen .player-fs-bar.fs-dim .fs-bar-row { display: none; }
+#view-reader.player-fullscreen .player-fs-bar .fs-bar-row { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; }
+.player-fs-bar .fs-seek { flex: 1; min-width: 80px; height: 20px; accent-color: var(--accent); cursor: pointer; }
+.player-fs-bar .fs-progress { height: 3px; flex: 1; background: var(--panel-2); border-radius: 2px; overflow: hidden; }
+.player-fs-bar .fs-progress > div { height: 100%; background: var(--accent); }
 /* uosc-inspired windowed chrome: slim bar, prominent seekbar. */
 .player-chrome { padding: 8px 12px; gap: 8px; }
 .player-chrome #pl-seek { height: 22px; accent-color: var(--accent); cursor: pointer; }
