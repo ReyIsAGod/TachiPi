@@ -377,14 +377,20 @@ impl PlayerManager {
                 cmd.arg(format!("--{k}={v}"));
             }
         }
+        // NOTE: --sub-add is NOT a valid mpv option (it's an IPC command);
+        // passing it made mpv exit fatally before rendering anything —
+        // every episode with subtitle tracks (streamed or downloaded)
+        // failed to play. The CLI list options are --sub-files-append /
+        // --audio-files-append. A bogus track URL then fails soft (track
+        // skipped) instead of killing playback.
         for u in sub_tracks {
             if !u.trim().is_empty() {
-                cmd.arg(format!("--sub-add={u}"));
+                cmd.arg(format!("--sub-files-append={u}"));
             }
         }
         for u in audio_tracks {
             if !u.trim().is_empty() {
-                cmd.arg(format!("--audio-files={u}"));
+                cmd.arg(format!("--audio-files-append={u}"));
             }
         }
         if start_secs > 0.5 {
