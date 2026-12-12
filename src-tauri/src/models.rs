@@ -361,6 +361,26 @@ pub struct ServerDto {
 
 impl ServerDto {
     pub fn from_manager(mgr: &crate::server::ServerManager, manage: bool) -> Self {
+        // Reconcile with reality for DISPLAY: if the cached status says
+        // Starting but the port already answers GraphQL, the server is up
+        // (installs/browse/playback work) — report Running. (The underlying
+        // Starting state is also healed in ServerManager::start's thread.)
+        if mgr.status() == SrvStatus::Starting && crate::server::is_up(&mgr.base_url()) {
+            let log_path = mgr.log_path().to_string_lossy().to_string();
+            return Self {
+                state: "running".to_string(),
+                message: String::new(),
+                frac: 0.0,
+                installed: mgr.installed(),
+                installed_version: mgr.installed_version().unwrap_or_default(),
+                pinned_version: crate::server::VERSION.to_string(),
+                update_available: mgr.update_available(),
+                manage_server: manage,
+                base_url: mgr.base_url(),
+                data_dir: mgr.data_dir().to_string_lossy().to_string(),
+                log_path,
+            };
+        }
         let (state, message, frac) = match mgr.status() {
             SrvStatus::NotInstalled => ("notInstalled".to_string(), String::new(), 0.0),
             SrvStatus::Installing { msg, frac } => ("installing".to_string(), msg, frac),

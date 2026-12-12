@@ -53,6 +53,35 @@ fn gql_client() -> &'static reqwest::blocking::Client {
     })
 }
 
+/// Map a raw JVM/GraphQL server error to a user-readable message. The fork
+/// surfaces extension-load failures verbatim ("Exception while fetching
+/// data (/updateExtension) : Unsupported anime extension generation 14.0 …",
+/// "Bad type on operand stack", "androidx/preference/PreferenceCategory",
+/// "No such host is known (anichan.net)") — each is really "this extension /
+/// this source site can't run here", which we now say plainly (keeping the
+/// host/package detail). Unknown errors pass through untouched.
+pub fn friendly_server_error(msg: &str) -> String {
+    let low = msg.to_lowercase();
+    let clean = |s: &str| s.trim().trim_matches('"').to_string();
+    if low.contains("unsupported anime extension generation") {
+        let gen = msg.split("generation").nth(1).and_then(|r| r.trim().split_whitespace().next()).unwrap_or("?");
+        return format!("This extension targets an older Aniyomi format (generation {gen}) — the extension server supports the current format (extensions-lib 16) only, so it can't be installed. Look for a newer build of this extension in the repository.");
+    }
+    if low.contains("bad type on operand stack") {
+        return "This extension is incompatible with the extension server (its code uses instructions the server's loader rejects). It can't be installed on this server build — try a newer version of the extension, or update the extension server in Settings → Extension server.".into();
+    }
+    if low.contains("androidx/preference") || low.contains("preferencecategory") {
+        return "This extension needs AndroidX Preference classes that the extension server doesn't provide, so it can't be installed here. Try a newer version of the extension, or update the extension server in Settings → Extension server.".into();
+    }
+    if let Some(host) = msg.split("No such host is known (").nth(1).and_then(|r| r.split(')').next()) {
+        return format!("The source's site ({}) couldn't be reached — it may be down or its domain no longer resolves. Try again later, or pick a different source.", clean(host));
+    }
+    if low.contains("no such host") {
+        return "The source's site couldn't be reached (domain not found) — it may be down. Try again later, or pick a different source.".into();
+    }
+    msg.to_string()
+}
+
 /// Runs a GraphQL query/mutation and returns `data`. GraphQL-level errors become `Err`.
 pub fn gql(base: &str, query: &str, vars: Value) -> Result<Value> {
     let resp: Value = gql_client()
@@ -63,7 +92,8 @@ pub fn gql(base: &str, query: &str, vars: Value) -> Result<Value> {
         .json()?;
     if let Some(errs) = resp.get("errors").and_then(|e| e.as_array()).filter(|e| !e.is_empty()) {
         let msg = errs[0]["message"].as_str().unwrap_or("GraphQL error");
-        return Err(anyhow!(msg.lines().next().unwrap_or(msg).to_string()));
+        let msg = msg.lines().next().unwrap_or(msg);
+        return Err(anyhow!(friendly_server_error(msg)));
     }
     Ok(resp["data"].clone())
 }
@@ -347,6 +377,22 @@ impl Source for Suwayomi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fork_extension_errors_are_friendly() {
+        // The four Todo.md server errors, verbatim -> plain language.
+        let gen = friendly_server_error("Exception while fetching data (/updateExtension) : Unsupported anime extension generation 14.0 for eu.kanade.tachiyomi.animeextension.en.animekhor; this server supports extensions-lib 16 only");
+        assert!(gen.contains("generation 14.0") && gen.contains("extensions-lib 16"), "{gen}");
+        let dns = friendly_server_error("Exception while fetching data (/fetchSourceAnime) : No such host is known (anichan.net)");
+        assert!(dns.contains("anichan.net") && dns.contains("couldn't be reached"), "{dns}");
+        let stack = friendly_server_error("Exception while fetching data (/updateExtension) : Bad type on operand stack");
+        assert!(stack.contains("incompatible"), "{stack}");
+        let pref = friendly_server_error("Exception while fetching data (/updateExtension) : androidx/preference/PreferenceCategory");
+        assert!(pref.contains("Preference"), "{pref}");
+        // Unknown errors pass through untouched (e.g. source-not-found).
+        let other = friendly_server_error("Exception while fetching data (/fetchSourceAnime) : Anime source 7055 not found");
+        assert!(other.contains("not found"), "{other}");
+    }
 
     #[test]
     fn keiyoushi_detection_and_reconcile() {

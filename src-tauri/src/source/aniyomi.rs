@@ -152,16 +152,35 @@ pub fn parse_hoster(v: &Value) -> HosterEntry {
 pub fn parse_anime(base: &str, a: &Value) -> MangaEntry {
     let status = a["status"].as_i64().map(anime_status).unwrap_or("");
     let cover = a["thumbnailUrl"].as_str().filter(|s| !s.is_empty()).map(|u| super::suwayomi::abs_url(base, u));
+    // Related anime: extensions embed a "Related series:" section in the
+    // synopsis (same convention the manga parser understands). The anime
+    // model also has getRelatedAnimeList, but the fork GraphQL exposes no
+    // related field yet — parse the description like manga does, and also
+    // accept explicit `related`/`relatedAnime` fields when a fork adds them.
+    let description = jstr(&a["description"]);
+    let mut related = crate::logic::related_from_description(&description);
+    let explicit = a["related"].as_array().into_iter().flatten().chain(a["relatedAnime"].as_array().into_iter().flatten());
+    for r in explicit {
+        let name = if r.is_string() {
+            jstr(r)
+        } else {
+            let t = jstr(&r["title"]);
+            if t.is_empty() { jstr(&r["name"]) } else { t }
+        };
+        if !name.is_empty() && !related.iter().any(|x| x.eq_ignore_ascii_case(&name)) {
+            related.push(name);
+        }
+    }
     MangaEntry {
         key: jstr(&a["id"]),
         title: jstr(&a["title"]),
         cover,
-        description: jstr(&a["description"]),
+        description,
         author: jstr(&a["author"]),
         artist: jstr(&a["artist"]),
         genres: parse_genres(&a["genre"]),
         status: status.to_string(),
-        related: vec![],
+        related,
         season_number: a["seasonNumber"].as_f64().unwrap_or(-1.0),
     }
 }
@@ -476,6 +495,25 @@ mod tests {
         });
         let e = parse_anime("http://127.0.0.1:4567", &a);
         assert_eq!(e.genres, vec!["Adventure".to_string(), "Drama".to_string()]);
+    }
+
+    #[test]
+    fn anime_related_from_description_and_fields() {
+        // Related embedded in the synopsis (manga convention) must surface —
+        // parse_anime used to hard-code `related: vec![]` for anime.
+        let a = serde_json::json!({
+            "id": "9", "title": "Frieren",
+            "description": "An elf mage journeys on.\nRelated series: Sousou no Frieren, Frieren: Beyond Journey's End"
+        });
+        let e = parse_anime("http://127.0.0.1:4567", &a);
+        assert_eq!(e.related, vec!["Sousou no Frieren", "Frieren: Beyond Journey's End"]);
+        // Explicit related fields (future fork GraphQL) merge + dedupe.
+        let b = serde_json::json!({
+            "id": "9", "title": "Frieren", "description": "Sequel bait.\nRelated series: Frieren II",
+            "relatedAnime": [{"title": "Frieren II"}, {"name": "Frieren III"}, "Frieren II"]
+        });
+        let e2 = parse_anime("http://127.0.0.1:4567", &b);
+        assert_eq!(e2.related, vec!["Frieren II", "Frieren III"]);
     }
 
     #[test]

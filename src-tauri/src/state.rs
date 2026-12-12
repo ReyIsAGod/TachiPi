@@ -426,12 +426,28 @@ pub fn ext_pkg_for_source(id: &str) -> String {
     }
     if let Some(sid) = id.strip_prefix("anime:") {
         if let Ok(db) = Db::open_existing() {
-            for (pkg, _n, _l, _v, _c, _a, _ns, _r, sources_json) in db.anime_extensions() {
-                let parsed: Vec<serde_json::Value> = serde_json::from_str(&sources_json).unwrap_or_default();
-                if parsed.iter().any(|s| s["id"].as_str() == Some(sid)) {
-                    return pkg;
+            let rows = db.anime_extensions();
+            for (pkg, _n, _l, _v, _c, _a, _ns, _r, sources_json) in &rows {
+                let parsed: Vec<serde_json::Value> = serde_json::from_str(sources_json).unwrap_or_default();
+                if parsed.iter().any(|s| s["id"].as_str().map(str::trim) == Some(sid.trim())) {
+                    return pkg.clone();
                 }
             }
+            // The fork computes source ids itself (generateId(name, lang,
+            // versionId)), so a server-reported `anime:<sid>` may not match
+            // the repo-index id recorded at install time — that mismatch
+            // returned "" here and the Sources-tab Uninstall button failed
+            // with "cannot be uninstalled from here". When exactly one
+            // anime APK is installed, it is unambiguously the owner.
+            if rows.len() == 1 {
+                return rows[0].0.clone();
+            }
+            // Fallback-row case: load_sources_blocking emits `anime:<pkg>`
+            // when an installed APK recorded no sources, so a dotted sid is
+            // a package name. Numeric sids are server-generated source ids,
+            // never package names — only match dotted sids against actual
+            // installed packages (handled above); nothing else is safe.
+            let _ = sid;
         }
     }
     String::new()

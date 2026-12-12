@@ -709,12 +709,41 @@ let proc = null;
     S.extCollapsed = prevColl2; S.extLoaded = prevLoaded;
     S.exts = prevExts2; S.lnPlugins = prevLn2; S.animeExts = prevAnime2;
     eval('invoke = orig');
-    // #3: legacy URL key anime with no episodes explains in place.
+    // #3: anime with no episodes yet (first open): plain "No episodes yet"
+    // + a Load episodes button — NOT the old "no anime host" server copy
+    // (that message was the Todo.md bug). Manga-only chrome must also be
+    // absent on the anime page (mark-all / reader / auto-download / search /
+    // count), while the Asc/Desc sort toggle is present.
     S.manga = { id: 26, title: 'One Piece', kind: 'anime', source: 'anime:4383278740715532790', key: '/watch/one-piece-odmau#1642', favorite: true, categoryId: 2, genres: [], autoDownload: true };
-    S.chapters = []; S.categories = []; S.bookmarkedOnly = false; S.chapterQuery = '';
+    S.chapters = []; S.categories = []; S.bookmarkedOnly = false; S.chapterQuery = ''; S.chapterAsc = false;
     renderManga();
     const legacyTxt = document.querySelector('#m-chapters')?.textContent || '';
-    const legacyOk = legacyTxt.includes('No episodes yet') && legacyTxt.includes('older build') && legacyTxt.includes('no anime host');
+    const mangaTxt = document.querySelector('#view-manga')?.textContent || '';
+    const legacyOk = legacyTxt.includes('No episodes yet')
+      && document.querySelector('#m-ch-fetch') != null
+      && !/no anime host/i.test(legacyTxt)
+      && !document.querySelector('#m-markall')
+      && !document.querySelector('#m-ch-q')
+      && !document.querySelector('#m-autodl')
+      && !document.querySelector('#m-reader-reset')
+      && !/Paged \(defaults\)/.test(mangaTxt)
+      && !/\d+ chapters/.test(mangaTxt)
+      && document.querySelector('#m-ch-sort') != null
+      && /Desc/.test(document.querySelector('#m-ch-sort')?.textContent || '');
+    // Asc toggle flips the label + reverses display order (indices preserved).
+    const sortBtn = document.querySelector('#m-ch-sort');
+    sortBtn?.click();
+    const ascOk = /Asc/.test(sortBtn?.textContent || '') || /Asc/.test(document.querySelector('#m-ch-sort')?.textContent || '');
+    // Sources are grouped collapsibly by kind.
+    S.sources = [
+      { id: 'mangadex', name: 'MangaDex', lang: 'en', latest: true, nsfw: false, extPkg: '' },
+      { id: 'lnreader:novel1', name: 'Novel EN', lang: 'en', latest: true, nsfw: false, extPkg: 'novel1' },
+      { id: 'anime:4383278740715532790', name: 'AniWave', lang: 'en', latest: true, nsfw: false, extPkg: 'eu.test.aniwave', needsServer: false },
+    ];
+    const prevSrcColl = S.srcCollapsed; S.srcCollapsed = new Set();
+    const grpHtml = sourcesHtml(S.sources, ['en'], S.sources);
+    const groupsOk = grpHtml.includes('data-src-group="comics"') && grpHtml.includes('data-src-group="novels"') && grpHtml.includes('data-src-group="anime"') && grpHtml.includes('data-src-toggle=');
+    S.srcCollapsed = prevSrcColl;
     // #4: settings copy reworded (short, mentions needs-server + download-on-request).
     // Render settings fresh (previous test left it on browse/manga views).
     // #set-sec-anime is just the heading div — the copy is the hint right
@@ -722,11 +751,11 @@ let proc = null;
     await renderSettings();
     const animeHead = document.querySelector('#set-sec-anime');
     const setHtml = animeHead ? (animeHead.nextElementSibling?.textContent || '') + ' ' + (document.querySelector('#set-sec-server')?.textContent || '') : '';
-    return { needsShown, bannerOk, collapsedOk, noFetchOnOpen, comicsLoaded, comicsShown, animeLoaded, animeShown, legacyOk, openMs, setHasNeeds: setHtml.includes('needs server'), setHasOld: setHtml.includes('Anime comes from Aniyomi APK extensions installed in Browse') };
+    return { needsShown, bannerOk, collapsedOk, noFetchOnOpen, comicsLoaded, comicsShown, animeLoaded, animeShown, legacyOk, ascOk, groupsOk, openMs, setHasNeeds: setHtml.includes('needs server'), setHasOld: setHtml.includes('Anime comes from Aniyomi APK extensions installed in Browse') };
   })()`);
   check("sources tab: installed anime sources shown with needs-server badge + banner", todo2.needsShown === true && todo2.bannerOk === true, JSON.stringify(todo2));
   check("extensions tab: opens collapsed instantly, lazy-loads per group on expand", todo2.collapsedOk === true && todo2.noFetchOnOpen === true && todo2.comicsLoaded === true && todo2.comicsShown === true && todo2.animeLoaded === true && todo2.animeShown === true, JSON.stringify(todo2));
-  check("anime page: legacy-key series with no episodes explains (no bare No chapters)", todo2.legacyOk === true, JSON.stringify(todo2));
+  check("anime page: first-open empty state + no manga chrome + Asc/Desc sort + grouped sources", todo2.legacyOk === true && todo2.ascOk === true && todo2.groupsOk === true, JSON.stringify(todo2));
   check("settings: anime description reworded (needs-server, download on request)", todo2.setHasNeeds === true && todo2.setHasOld === false, JSON.stringify(todo2));
   console.log(failures === 0 ? "\nSMOKE TEST ALL PASSED" : `\nSMOKE TEST ${failures} FAILURE(S)`);
   process.exitCode = failures === 0 ? 0 : 1;

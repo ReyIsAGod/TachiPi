@@ -226,6 +226,11 @@ body.sidebar-collapsed .server-pill { justify-content: center; padding: 8px 0; }
 .view.active { display: block; animation: fadeIn .18s ease; }
 @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } }
 .view-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }
+/* Browse headers stay pinned while the (long) source/extension/listing
+   lists scroll: the Sources↔Extensions tabs and the listing Back button
+   must always be reachable (.view has 22px top padding, hence top:-22px). */
+.browse-head-sticky { position: sticky; top: -22px; z-index: 7; margin: -22px -26px 16px; padding: 22px 26px 10px;
+  background: linear-gradient(180deg, var(--bg) 82%, transparent); }
 .view-head h1 { font-size: 24px; font-weight: 750; letter-spacing: -.3px; }
 .view-head .spacer { flex: 1; }
 .subtitle { color: var(--muted); font-size: 13px; }
@@ -319,10 +324,12 @@ select option { background: var(--bg-2); color: var(--text); }
 /* progress */
 .progress { height: 8px; border-radius: 5px; background: var(--panel-2); overflow: hidden; min-width: 120px; }
 .progress > div { height: 100%; background: var(--gold); border-radius: 5px; transition: width .3s; }
-/* Loading spinner: gold-gradient arc (conic mask) so it reads as gold, not a
-   flat colour. Falls back to a bordered ring where conic masks are missing. */
+/* Loading spinner: WHITE arc everywhere (dark theme: near-white ring;
+   light/custom themes keep the white ring readable via a soft shadow —
+   the spinner must stay white in every theme). */
 .spinner { width: 20px; height: 20px; border-radius: 50%; display: inline-block; flex: 0 0 auto;
-  background: conic-gradient(from 0deg, transparent 0deg, #f9e79f 40deg, #d4af37 120deg, #b8860b 200deg, transparent 280deg);
+  background: conic-gradient(from 0deg, transparent 0deg, #ffffff 40deg, #ffffff 200deg, transparent 280deg);
+  filter: drop-shadow(0 0 1px rgba(0,0,0,.55));
   -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 2px));
           mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 2px));
   animation: spin .9s linear infinite; }

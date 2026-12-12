@@ -49,6 +49,22 @@ pub async fn app_meta(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Value> 
         let db = state.db();
         (db.setting("anime_webview").as_deref() == Some("1"), crate::state::anime_audio_pref(&db))
     };
+    // Engine = the same managed server (reconciled DTO, so a cached
+    // "starting" can't strand it while the port answers). anime_host is
+    // probed by get_engine_status (sync GraphQL), not app_meta. Built
+    // outside json! (block values aren't accepted there).
+    let srv_dto = ServerDto::from_manager(&state.srv, state.manage_server.load(AO::SeqCst));
+    let engine_dto = EngineDto {
+        state: srv_dto.state.clone(),
+        message: srv_dto.message.clone(),
+        frac: srv_dto.frac,
+        installed: srv_dto.installed,
+        anime_host: false,
+        webview_on: engine_webview_on,
+        audio_pref: engine_audio_pref,
+        apks_dir: anime_ext_dir().to_string_lossy().to_string(),
+        log_path: srv_dto.log_path.clone(),
+    };
     Ok(serde_json::json!({
         "version": crate::updates::current_version(),
         "tabs": logic::visible_tabs(&nav_order, &nav_hidden),
@@ -61,20 +77,10 @@ pub async fn app_meta(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Value> 
         "sidebarCollapsed": state.db().setting("sidebar_collapsed").as_deref() == Some("1"),
         "librarySort": state.db().setting("library_sort"),
         "librarySortAscending": state.db().setting("library_sort_ascending").as_deref() != Some("0"),
-        "server": ServerDto::from_manager(&state.srv, state.manage_server.load(AO::SeqCst)),
+        "server": srv_dto,
         "lnServer": LnServerDto::from_manager(&state.ln_srv),
         "player": PlayerDto::from_manager(&state.player),
-        "engine": EngineDto {
-            state: ServerDto::from_manager(&state.srv, state.manage_server.load(AO::SeqCst)).state,
-            message: String::new(),
-            frac: 0.0,
-            installed: state.srv.installed(),
-            anime_host: false,
-            webview_on: engine_webview_on,
-            audio_pref: engine_audio_pref,
-            apks_dir: anime_ext_dir().to_string_lossy().to_string(),
-            log_path: state.srv.log_path().to_string_lossy().to_string(),
-        },
+        "engine": engine_dto,
         "sync": SyncDto::from_manager(&state.sync_m, state.sync_enabled.load(AO::SeqCst), &state::sync_scope_view(&state)),
         "dlDir": state.dl_dir(),
         "downloadsRoot": state.dl_dir(),
@@ -2186,6 +2192,18 @@ fn anime_install_extension_inner(state: &AppState, pkg: &str, is_update: bool) -
     // row is an offline cache written ONLY after server success — a failed
     // server install leaves no row and no local APK (rollback semantics).
     if anime_fork_present(state) {
+        // Pre-flight generation check (fork path only): the fork hosts
+        // extensions-lib 16 exclusively. Installing a lib-14 APK used to
+        // fail deep in the JVM with a raw "Unsupported anime extension
+        // generation 14.0" stack — say so up front instead (index versions
+        // look like "16.10"/"14.15", i.e. generation = major version).
+        {
+            let v = item.version.trim();
+            if !(v == "16" || v.starts_with("16.")) {
+                let gen = v.split('.').next().unwrap_or("?");
+                anyhow::bail!("\"{pkg}\" targets Aniyomi format generation {gen} (version {v}) — the extension server supports extensions-lib 16 only, so this extension can't be installed. Look for a newer build of it in the repository.");
+            }
+        }
         let base = state.base();
         anime_mirror_store(state, &repo_url, true);
         let action = if is_update || db.anime_extensions().iter().any(|(p, ..)| p == pkg) { "update" } else { "install" };
@@ -2196,7 +2214,15 @@ fn anime_install_extension_inner(state: &AppState, pkg: &str, is_update: bool) -
             // while this build has no local row). Server is truth — fall
             // through and record the local cache row instead of erroring.
             Err(e) if e.to_string().contains("already installed") => {}
-            Err(e) => return Err(anyhow::anyhow!("the extension server failed to {action} \"{pkg}\": {e}")),
+            Err(e) => {
+                let detail = e.to_string();
+                // gql() already mapped known fork errors to plain language;
+                // don't double-prefix with a second "failed to install".
+                if detail.starts_with("This extension") || detail.starts_with("The source's site") {
+                    return Err(anyhow::anyhow!("\"{pkg}\": {detail}"));
+                }
+                return Err(anyhow::anyhow!("the extension server failed to {action} \"{pkg}\": {detail}"));
+            }
         }
         let sources_json = serde_json::to_string(&item.sources).unwrap_or_else(|_| "[]".into());
         db.upsert_anime_extension(&item.pkg, &item.name, &item.lang, &item.version, item.code, &item.apk, item.nsfw != 0, &repo_url, &sources_json)
@@ -2328,8 +2354,14 @@ pub async fn uninstall_source(state: State<'_, Arc<S>>, source_id: String) -> Cm
             }
             return Ok(());
         }
-        let pkg = state::ext_pkg_for_source(&source_id);
-        anyhow::ensure!(!pkg.is_empty() && source_id.starts_with("anime:"), "source \"{source_id}\" cannot be uninstalled from here");
+        // Prefer the live sources list: its SourceInfo carries the owning
+        // package even when the server-computed sid differs from the
+        // repo-index id (the `anime:1358…` "cannot be uninstalled" bug).
+        let pkg = {
+            let live = st.sources.lock().unwrap().iter().find(|s| s.id == source_id).map(|s| s.ext_pkg.clone()).unwrap_or_default();
+            if !live.is_empty() { live } else { state::ext_pkg_for_source(&source_id) }
+        };
+        anyhow::ensure!(!pkg.is_empty() && source_id.starts_with("anime:"), "source \"{source_id}\" cannot be uninstalled from here — its extension package could not be determined (try uninstalling it from the Extensions tab)");
         anime_validate_pkg(&pkg)?;
         anime_uninstall_one(&st, &pkg);
         Ok(())
@@ -2523,6 +2555,34 @@ pub async fn player_set_track(state: State<'_, Arc<S>>, kind: String, track_id: 
     run_blocking(move || {
         st.player.set_track(&kind, track_id)?;
         Ok(())
+    })
+    .await
+}
+
+/// Fullscreen for the anime player: toggles the Tauri window's fullscreen
+/// (the embedded mpv host is a child HWND and re-layouts over the enlarged
+/// client area via the frontend's player_layout ResizeObserver) and, for
+/// the standalone-mpv fallback, mpv's own fullscreen. Returns the new
+/// fullscreen state so the button label can update.
+#[tauri::command]
+pub async fn player_toggle_fullscreen(state: State<'_, Arc<S>>) -> CmdResult<bool> {
+    let st = state.inner().clone();
+    let app = st.app.clone();
+    run_blocking(move || {
+        use tauri::Manager;
+        let mut now = false;
+        if let Some(win) = app.get_webview_window("main") {
+            now = win.is_fullscreen().unwrap_or(false);
+            let _ = win.set_fullscreen(!now);
+            now = !now;
+        }
+        // mpv's own fullscreen only applies to its standalone fallback
+        // window (no embedded host); toggling it while embedded would
+        // fullscreen the child HWND — invisible no-op that can desync.
+        if !st.player.ipc_name().is_empty() && st.player.video_host() == 0 {
+            let _ = st.player.toggle_fullscreen();
+        }
+        Ok(now)
     })
     .await
 }

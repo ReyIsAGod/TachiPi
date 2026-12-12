@@ -316,6 +316,10 @@ impl ServerManager {
         let base = self.base_url();
         std::thread::spawn(move || {
             if is_up(&base) {
+                // Attach case: another already-running server owns the port.
+                // MUST flip Starting -> Running here; previously a variant of
+                // this path left the cached status on Starting forever while
+                // the server served fine (Settings showed "Starting…").
                 set(&status, Status::Running);
                 return;
             }

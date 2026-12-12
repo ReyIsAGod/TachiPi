@@ -40,6 +40,15 @@ pub struct PlayerManager {
     stop_requested: Arc<AtomicBool>,
     /// Embedded-video child HWND (as isize; 0 = none). Windows only.
     video_hwnd: Arc<Mutex<isize>>,
+    /// One persistent IPC writer connection to mpv. Opening a fresh pipe
+    /// handle per command raced mpv's single-client accept loop (commands
+    /// intermittently failed / controls felt dead); the writer is kept and
+    /// transparently reconnected when it breaks.
+    ipc_writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
+    /// Playback session counter, bumped on every open/stop. Observers from
+    /// a previous episode must not emit (or save progress) once a new
+    /// episode has started — their events would seek/progress the wrong video.
+    session: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl PlayerManager {
@@ -55,6 +64,8 @@ impl PlayerManager {
             ipc_name: Arc::new(Mutex::new(String::new())),
             stop_requested: Arc::new(AtomicBool::new(false)),
             video_hwnd: Arc::new(Mutex::new(0)),
+            ipc_writer: Arc::new(Mutex::new(None)),
+            session: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         };
         if m.installed() {
             *m.status.lock().unwrap() = Status::Ready;
@@ -133,10 +144,20 @@ impl PlayerManager {
     /// its own window).
     fn stop_child(&self) {
         self.stop_requested.store(true, Ordering::SeqCst);
+        self.session.fetch_add(1, Ordering::SeqCst);
+        // Drop the persistent IPC writer first: it holds the pipe open, and
+        // shutting it down promptly unblocks the observer read loop.
+        *self.ipc_writer.lock().unwrap() = None;
         if let Some(mut c) = self.child.lock().unwrap().take() {
             let _ = c.kill();
             let _ = c.wait();
         }
+    }
+
+    /// Current playback session (see `session` field). Observers capture it
+    /// at spawn and go silent once it changes.
+    pub fn session(&self) -> u64 {
+        self.session.load(Ordering::SeqCst)
     }
 
     pub fn stop_process(&self) {
@@ -445,7 +466,34 @@ impl PlayerManager {
         if ipc.is_empty() {
             return Err(anyhow!("player is not running"));
         }
-        ipc_send(&ipc, cmd)
+        let line = serde_json::json!({ "command": cmd }).to_string() + "\n";
+        let mut guard = self.ipc_writer.lock().map_err(|_| anyhow!("player IPC lock poisoned"))?;
+        // Reuse the persistent connection; (re)connect lazily with a short
+        // retry while mpv is still starting its IPC server.
+        for attempt in 0..2 {
+            if guard.is_none() {
+                match connect_ipc_writer(&ipc) {
+                    Ok(w) => *guard = Some(w),
+                    Err(_) if attempt == 0 => {
+                        std::thread::sleep(Duration::from_millis(150));
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if let Some(w) = guard.as_mut() {
+            if w.write_all(line.as_bytes()).is_ok() && w.flush().is_ok() {
+                    return Ok(());
+                }
+                // Broken pipe (mpv restarted): drop and reconnect once.
+                *guard = None;
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(anyhow!("player IPC connection broken"));
+            }
+        }
+        Err(anyhow!("player IPC connection broken"))
     }
 
     pub fn pause_toggle(&self) -> Result<()> {
@@ -471,7 +519,23 @@ impl PlayerManager {
             "audio" => "aid",
             _ => return Err(anyhow!("unknown track kind")),
         };
-        self.command(&[serde_json::json!("set_property"), serde_json::json!(prop), serde_json::json!(track_id)])
+        // track_id -1 = "None/off" (mpv wants the literal string "no").
+        let value = if track_id < 0 {
+            serde_json::json!("no")
+        } else {
+            serde_json::json!(track_id)
+        };
+        self.command(&[serde_json::json!("set_property"), serde_json::json!(prop), value])
+    }
+
+    /// Toggle mpv's own fullscreen. With embedded (`--wid`) playback this
+    /// asks mpv to fullscreen the *host child window* — which the desktop
+    /// compositor cannot do for a child, so it is a no-op visually; the
+    /// frontend instead fullscreens the Tauri window and re-layouts the
+    /// host (see `player_toggle_fullscreen`). This IPC toggle covers the
+    /// standalone-mpv fallback window.
+    pub fn toggle_fullscreen(&self) -> Result<()> {
+        self.command(&[serde_json::json!("cycle"), serde_json::json!("fullscreen")])
     }
 }
 
@@ -486,25 +550,16 @@ fn ipc_address() -> String {
 }
 
 #[cfg(windows)]
-fn ipc_send(ipc: &str, cmd: &[serde_json::Value]) -> Result<()> {
+fn connect_ipc_writer(ipc: &str) -> Result<Box<dyn Write + Send>> {
     use std::os::windows::fs::OpenOptionsExt;
-    let mut f = fs::OpenOptions::new().write(true).custom_flags(0x4000_0000).open(ipc)?;
-    let line = serde_json::json!({ "command": cmd }).to_string();
-    f.write_all(line.as_bytes())?;
-    f.write_all(b"\n")?;
-    f.flush()?;
-    Ok(())
+    let f = fs::OpenOptions::new().write(true).read(false).custom_flags(0x4000_0000).open(ipc)?;
+    Ok(Box::new(f))
 }
 
 #[cfg(not(windows))]
-fn ipc_send(ipc: &str, cmd: &[serde_json::Value]) -> Result<()> {
+fn connect_ipc_writer(ipc: &str) -> Result<Box<dyn Write + Send>> {
     use std::os::unix::net::UnixStream;
-    let mut s = UnixStream::connect(ipc)?;
-    let line = serde_json::json!({ "command": cmd }).to_string();
-    s.write_all(line.as_bytes())?;
-    s.write_all(b"\n")?;
-    s.flush()?;
-    Ok(())
+    Ok(Box::new(UnixStream::connect(ipc)?))
 }
 
 
@@ -516,10 +571,15 @@ where
 {
     std::thread::spawn(move || {
         let Some(mgr) = mgr.upgrade() else { return };
+        // Session captured at spawn: once a new episode opens (or playback
+        // stops) this observer must go silent — otherwise a late
+        // time-pos/eof from the OLD episode seeks/saves the NEW one.
+        let session = mgr.session();
+        let alive = |m: &PlayerManager| !m.stop_requested.load(Ordering::SeqCst) && m.session() == session;
         let mut stream: Option<Box<dyn Read + Send>> = None;
         let started = Instant::now();
         while started.elapsed() < Duration::from_secs(15) {
-            if mgr.stop_requested.load(Ordering::SeqCst) {
+            if !alive(&mgr) {
                 return;
             }
             match connect_ipc(&mgr.ipc_name()) {
@@ -536,9 +596,17 @@ where
         let _ = mgr.command(&[serde_json::json!("observe_property"), serde_json::json!(3), serde_json::json!("pause")]);
         let _ = mgr.command(&[serde_json::json!("observe_property"), serde_json::json!(4), serde_json::json!("track-list")]);
         let _ = mgr.command(&[serde_json::json!("observe_property"), serde_json::json!(5), serde_json::json!("eof-reached")]);
+        let _ = mgr.command(&[serde_json::json!("observe_property"), serde_json::json!(6), serde_json::json!("volume")]);
+        let _ = mgr.command(&[serde_json::json!("observe_property"), serde_json::json!(7), serde_json::json!("sid")]);
+        let _ = mgr.command(&[serde_json::json!("observe_property"), serde_json::json!(8), serde_json::json!("aid")]);
+        // Initial snapshot: the frontend's first render happens after
+        // player_open, before mpv has necessarily reported anything.
+        let _ = mgr.command(&[serde_json::json!("get_property"), serde_json::json!("track-list")]);
+        let _ = mgr.command(&[serde_json::json!("get_property"), serde_json::json!("volume")]);
+        let _ = mgr.command(&[serde_json::json!("get_property"), serde_json::json!("pause")]);
         let reader = BufReader::new(stream);
         for line in reader.lines() {
-            if mgr.stop_requested.load(Ordering::SeqCst) {
+            if !alive(&mgr) {
                 break;
             }
             let Ok(line) = line else { break };
