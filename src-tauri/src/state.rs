@@ -768,12 +768,18 @@ fn migrate_anime_extensions(state: &AppState, base: &str) {
             .map(|(pkg, _n, _l, ver, _c, _a, _ns, _r, _s)| (pkg, ver, String::new()))
             .collect()
     };
-    if local.is_empty() {
-        return;
-    }
     let server_pkgs: HashSet<String> = Aniyomi::list_server_sources(base)
         .map(|v| v.into_iter().map(|s| s.ext_pkg).filter(|p| !p.is_empty()).collect())
         .unwrap_or_default();
+    // Reverse leg: packages the server already hosts but this build has no
+    // local cache row for (server data survived an app-data reset, or the
+    // rows were removed while the server kept the installs). Record them
+    // through the normal install path (idempotent on the fork) so Browse,
+    // offline listing, and uninstall all see a consistent state.
+    let local_pkgs: HashSet<&str> = local.iter().map(|(p, _, _)| p.as_str()).collect();
+    for pkg in server_pkgs.iter().filter(|p| !local_pkgs.contains(p.as_str())) {
+        let _ = crate::commands::anime_install_extension_blocking(state, pkg);
+    }
     let missing: Vec<String> = local
         .iter()
         .filter(|(pkg, ver, _)| !server_pkgs.contains(pkg) && anime_lib_is_supported(ver))

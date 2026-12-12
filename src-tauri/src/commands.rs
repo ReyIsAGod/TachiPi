@@ -2127,7 +2127,7 @@ fn anime_mirror_store(state: &AppState, url: &str, add: bool) {
     };
 }
 
-fn anime_install_extension_blocking(state: &AppState, pkg: &str) -> Result<()> {
+pub(crate) fn anime_install_extension_blocking(state: &AppState, pkg: &str) -> Result<()> {
     anime_install_extension_inner(state, pkg, false)
 }
 
@@ -2169,8 +2169,15 @@ fn anime_install_extension_inner(state: &AppState, pkg: &str, is_update: bool) -
         let base = state.base();
         anime_mirror_store(state, &repo_url, true);
         let action = if is_update || db.anime_extensions().iter().any(|(p, ..)| p == pkg) { "update" } else { "install" };
-        crate::source::suwayomi::extension_action(&base, pkg, action)
-            .map_err(|e| anyhow::anyhow!("the extension server failed to {action} \"{pkg}\": {e}"))?;
+        match crate::source::suwayomi::extension_action(&base, pkg, action) {
+            Ok(()) => {}
+            // Idempotent install: the fork already has it (e.g. startup
+            // reconcile or a previous app run installed it server-side
+            // while this build has no local row). Server is truth — fall
+            // through and record the local cache row instead of erroring.
+            Err(e) if e.to_string().contains("already installed") => {}
+            Err(e) => return Err(anyhow::anyhow!("the extension server failed to {action} \"{pkg}\": {e}")),
+        }
         let sources_json = serde_json::to_string(&item.sources).unwrap_or_else(|_| "[]".into());
         db.upsert_anime_extension(&item.pkg, &item.name, &item.lang, &item.version, item.code, &item.apk, item.nsfw != 0, &repo_url, &sources_json)
             .context("recording the installed extension failed")?;
