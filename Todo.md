@@ -1,7 +1,7 @@
-﻿Complete each of the following tasks one by one and cross off each completed one. do not type in anything else
+﻿Complete each of the following tasks one by one and cross off each completed one. do not type how or why you fixed it. all you should do in this file is cross of completed tasks.
 
   
-- [x] no ui in fullscreen the uosc shows up when i press space, controls seem to work in fullscreen using keyboard but the ui is still not present(pause) — **Fixed:** uosc visibility = persistency (pause, hence the Space flash) OR proximity from mpv mouse-pos, which never fires over the embedded child HWND — so hover never showed it. Entering fullscreen now sends uosc `set-min-visibility 1` (forces timeline/controls/volume/top_bar visible regardless of cursor), exiting sends `0`; flash kept. Also fixed the HTML slim bar: it was inside `.player-stage`, whose fullscreen host is inset:0 under the native video HWND — moved out to a sibling after the stage so it reserves its own strip and stays clickable. Probe-verified against your installed mpv (message accepted, uosc margins set).
-- [x] 2 seek/ progress bars are there when not in full screen mode, 1 at the top and one at the bottom. keep only the one at the bottom. (this is a change for only anime player. the progress bar for mange and light novels should stay as is) — **Fixed:** removed the top `.reader-progressbar` from the anime player template only (bottom seek slider remains); manga and light-novel readers keep theirs unchanged.
-- [x] Once done test the app. If tests pass, commit changes, do not push or merge — `cargo test --lib`: **77 passed, 0 failed**, 4 ignored; `cargo check --all-targets` clean; `node --check` clean; smoke-ui **ALL PASSED** (incl. fs-bar sibling-after-stage + no-top-progress assertions); uosc set-min-visibility probe-verified. Committed locally, **not pushed**.
-- [x] Run the app — launching the new build; please confirm: fullscreen shows uosc controls persistently (plus the slim bar), windowed anime has only the bottom seek bar, manga/novel progress bars unchanged.
+- [x] only back, pause, seekbar and fullscreen toggle in fullscreen. theres also another progress bar after the fullscreen toggle. remove that one and add the rest like the volume slider, skip forward/backward, next/previous episode from osc.
+- [x] the full uosc ui shows up when paused whether its in fullscreen or otherwise but the ui is not useable
+- [x] Once done test the app. If tests pass, commit changes, do not push or merge
+- [x] Run the app

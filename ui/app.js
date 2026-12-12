@@ -3322,8 +3322,8 @@ function patchPlayerChrome(rd) {
     if (dur > 0 && +fsSeek.max !== Math.round(dur)) fsSeek.max = Math.max(1, Math.round(dur));
     fsSeek.value = Math.round(pos);
   }
-  const fsFill = $("#fs-progress-fill");
-  if (fsFill) fsFill.style.width = `${pct}%`;
+  const fsVol = $("#fs-vol");
+  if (fsVol && document.activeElement !== fsVol && ps.volume != null) fsVol.value = Math.round(Number(ps.volume) || 100);
   const fsPP = $("#fs-playpause");
   if (fsPP && fsPP.dataset.paused !== String(!!ps.paused)) {
     fsPP.dataset.paused = String(!!ps.paused);
@@ -3382,21 +3382,43 @@ function fsBarHtml(rd, ps, ch, pos, dur, pct) {
   // String concatenation, NOT a template literal: this is interpolated
   // inside renderPlayerReader's own nested template branch, where a
   // backtick would terminate the outer template early.
+  // Round 12: Back | prev-ep | −10s | play/pause | +10s | next-ep | seek
+  // | time | volume | Exit fullscreen. No separate progress sliver after
+  // the toggle (the seek slider IS the progress display).
+  const canPrev = rd.idx + 1 < rd.chapters.length;
+  const canNext = rd.idx > 0;
   return '<div class="player-fs-bar" id="pl-fs-bar">'
     + '<div class="fs-bar-row">'
     + '<button class="btn small" id="fs-back" title="Back (Esc)">' + icon("arrowBack") + ' Back</button>'
+    + '<button class="btn small" id="fs-prevch" title="Previous episode" aria-label="Previous episode" ' + (canPrev ? '' : 'disabled') + '>' + icon("skipPrevious") + '</button>'
+    + '<button class="btn small" id="fs-back10" title="Back 10 seconds" aria-label="Back 10 seconds">−10s</button>'
     + '<button class="btn small" id="fs-playpause" data-paused="' + (!!ps.paused) + '" title="Play / pause (Space)">' + icon(ps.paused ? "play" : "pause") + ' ' + (ps.paused ? "Play" : "Pause") + '</button>'
+    + '<button class="btn small" id="fs-fwd10" title="Forward 10 seconds" aria-label="Forward 10 seconds">+10s</button>'
+    + '<button class="btn small" id="fs-nextch" title="Next episode" aria-label="Next episode" ' + (canNext ? '' : 'disabled') + '>' + icon("skipNext") + '</button>'
     + '<input type="range" class="fs-seek" id="fs-seek" min="0" max="' + Math.max(1, Math.round(dur)) + '" value="' + Math.round(pos) + '" aria-label="Seek">'
     + '<span class="reader-page-ind player-time">' + fmtSecs(pos) + (dur > 0 ? ' / ' + fmtSecs(dur) : '') + '</span>'
+    + '<label class="chk fs-vol">Vol <input type="range" id="fs-vol" min="0" max="130" value="' + Math.round(Number(ps.volume ?? 100) || 100) + '" aria-label="Volume"></label>'
     + '<button class="btn small" id="fs-exit" title="Exit fullscreen (Esc/F)">' + icon("fullscreenExit") + ' Exit fullscreen</button>'
     + '</div>'
-    + '<div class="fs-progress"><div id="fs-progress-fill" style="width:' + pct + '%"></div></div>'
     + '</div>';
 }
 function bindFsBar(root, rd) {
   $("#fs-back", root)?.addEventListener("click", () => closeReader());
   $("#fs-exit", root)?.addEventListener("click", () => togglePlayerFullscreen(rd));
   $("#fs-playpause", root)?.addEventListener("click", async () => { await invoke("player_pause").catch((e) => toast(String(e), { err: true })); wakeFsBar(); });
+  $("#fs-prevch", root)?.addEventListener("click", () => { gotoChapter(rd.idx + 1, false); wakeFsBar(); });
+  $("#fs-nextch", root)?.addEventListener("click", () => { gotoChapter(rd.idx - 1, false); wakeFsBar(); });
+  const curFsPos = () => {
+    const s = $("#fs-seek", root);
+    const fromSlider = s && document.activeElement === s ? Number(s.value) : NaN;
+    if (Number.isFinite(fromSlider)) return fromSlider;
+    return Number(rd.playerState?.timePos ?? 0) || 0;
+  };
+  $("#fs-back10", root)?.addEventListener("click", async () => { await invoke("player_seek", { secs: Math.max(0, curFsPos() - 10) }).catch(() => {}); wakeFsBar(); });
+  $("#fs-fwd10", root)?.addEventListener("click", async () => { await invoke("player_seek", { secs: curFsPos() + 10 }).catch(() => {}); wakeFsBar(); });
+  const volEl = $("#fs-vol", root);
+  volEl?.addEventListener("input", (e) => { rd._plVolHold = +e.target.value; invoke("player_set_volume", { volume: +e.target.value }).catch(() => {}); wakeFsBar(); });
+  volEl?.addEventListener("change", async (e) => { rd._plVolHold = null; await invoke("player_set_volume", { volume: +e.target.value }).catch(() => {}); wakeFsBar(); });
   const seekEl = $("#fs-seek", root);
   seekEl?.addEventListener("input", (e) => {
     rd._plSeekHold = +e.target.value;

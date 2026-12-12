@@ -654,7 +654,11 @@ let proc = null;
     // covered by the native video HWND) once fullscreen is on.
     const fsBarPresent = !!document.querySelector('.player-fs-bar')
       && !!document.querySelector('#fs-back') && !!document.querySelector('#fs-exit')
-      && !!document.querySelector('#fs-seek') && !!document.querySelector('#fs-playpause');
+      && !!document.querySelector('#fs-seek') && !!document.querySelector('#fs-playpause')
+      && !!document.querySelector('#fs-vol') && !!document.querySelector('#fs-back10')
+      && !!document.querySelector('#fs-fwd10') && !!document.querySelector('#fs-prevch')
+      && !!document.querySelector('#fs-nextch')
+      && !document.querySelector('#fs-progress-fill') && !document.querySelector('.fs-progress');
     const fsBarWindowedHidden = fsBarPresent && getComputedStyle(document.querySelector('.player-fs-bar')).display === 'none';
     // Re-open the player, then enter fullscreen via the real toggle.
     S.chapters = [{ id: 91, name: 'Episode 1', read: false, lastPage: 0, bookmark: false, progressSecs: 0, durationSecs: 1415 }];
@@ -691,7 +695,7 @@ let proc = null;
   check("anime tab: watched % from progressSecs/durationSecs", todoFix.pctOk === true, JSON.stringify(todoFix));
   check("downloads: video jobs show %, manga shows pages", todoFix.pctLabelOk === true, JSON.stringify(todoFix));
   check("downloads tick: nav button node survives (clicks land), rows update in place", todoFix.navSameNode === true && todoFix.inPlaceOk === true, JSON.stringify(todoFix));
-  check("fullscreen: slim bar present, hidden windowed, shown as sibling-after-stage in fullscreen with Exit", todoFix.fsBarPresent === true && todoFix.fsBarWindowedHidden === true && todoFix.fsShown === true && todoFix.fsInFlow === true && todoFix.fsExitShown === true, JSON.stringify(todoFix));
+  check("fullscreen: slim bar (back/pause/seek/vol/skip/episodes/exit, no progress sliver) hidden windowed, shown as sibling-after-stage", todoFix.fsBarPresent === true && todoFix.fsBarWindowedHidden === true && todoFix.fsShown === true && todoFix.fsInFlow === true && todoFix.fsExitShown === true, JSON.stringify(todoFix));
   check("anime player: no top progress bar in windowed mode (bottom seek only)", todoFix.noTopProgress === true, JSON.stringify(todoFix));
   // Todo.md (new) regressions:
   //  #1 installed anime sources visible in Sources, badged needsServer

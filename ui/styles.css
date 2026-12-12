@@ -585,8 +585,8 @@ body.player-fullscreen #view-reader.player-fullscreen { inset: 0; padding: 0; }
 #view-reader.player-fullscreen .player-fs-bar.fs-dim .fs-bar-row { display: none; }
 #view-reader.player-fullscreen .player-fs-bar .fs-bar-row { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; }
 .player-fs-bar .fs-seek { flex: 1; min-width: 80px; height: 20px; accent-color: var(--accent); cursor: pointer; }
-.player-fs-bar .fs-progress { height: 3px; flex: 1; background: var(--panel-2); border-radius: 2px; overflow: hidden; }
-.player-fs-bar .fs-progress > div { height: 100%; background: var(--accent); }
+.player-fs-bar .fs-vol { color: var(--text); font-weight: 600; flex: 0 0 auto; }
+.player-fs-bar .fs-vol input[type="range"] { width: 90px; height: 18px; accent-color: var(--accent); cursor: pointer; }
 /* uosc-inspired windowed chrome: slim bar, prominent seekbar. */
 .player-chrome { padding: 8px 12px; gap: 8px; }
 .player-chrome #pl-seek { height: 22px; accent-color: var(--accent); cursor: pointer; }

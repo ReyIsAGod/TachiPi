@@ -559,7 +559,15 @@ impl PlayerManager {
             cmd.arg("--no-config");
         }
         cmd.arg("--input-terminal=no")
+            // uosc registers its mouse zones as `force` key-binding groups
+            // (mbtn_left/wheel via mp.set_key_bindings(..., 'force')) —
+            // script bindings that work independently of default bindings.
+            // Defaults stay OFF so plain clicks/wheel never fight the HTML
+            // chrome or the zones; --input-vo-keyboard=yes (the default,
+            // stated explicitly) is what delivers VO-window mouse/keyboard
+            // events to those groups at all.
             .arg("--input-default-bindings=no")
+            .arg("--input-vo-keyboard=yes")
             .arg(format!("--input-ipc-server={ipc}"));
         // uosc proximity UI (fullscreen): loaded via the portable config
         // dir when the installer unpacked it. mpv's built-in OSC is always
@@ -1018,6 +1026,40 @@ const VIDEO_HOST_CLASS: &str = "TachiPiMpvVideoHost";
 
 #[cfg(windows)]
 unsafe extern "system" fn host_window_proc(hwnd: windows::Win32::Foundation::HWND, msg: u32, wparam: windows::Win32::Foundation::WPARAM, lparam: windows::Win32::Foundation::LPARAM) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::HWND as WHWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GW_CHILD, GetWindow, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MBUTTONDOWN, WM_MBUTTONUP,
+        WM_RBUTTONDOWN, WM_RBUTTONUP,
+    };
+    // mpv renders into a child window it creates inside this host (--wid).
+    // Pure DefWindowProc on the host swallows clicks aimed at the video
+    // surface (uosc's mouse zones never fire), so forward pointer/keyboard
+    // messages to mpv's child window when one exists. Child lookup is by
+    // walking GW_CHILD — cheap enough at input-event rates.
+    const FORWARD: &[u32] = &[
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP,
+        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOUSEHWHEEL,
+        WM_KEYDOWN, WM_KEYUP,
+    ];
+    if FORWARD.contains(&msg) {
+        // Find mpv's render child (skip ourselves; the host's only child
+        // in practice is mpv's).
+        let child = unsafe { GetWindow(hwnd, GW_CHILD) };
+        if let Ok(child) = child {
+            if child != WHWND::default() && child != hwnd {
+                // Host and child share the same client origin when mpv
+                // fills the host; forward lparam unchanged.
+                unsafe {
+                    return windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                        child, msg, Some(wparam), Some(lparam));
+                }
+            }
+        }
+    }
+    // (Focus forwarding omitted: the forwarded input messages above are
+    // what uosc's zones need; SetFocus is not in the enabled windows
+    // crate features.)
     unsafe { windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
