@@ -1989,6 +1989,8 @@ pub async fn anime_add_repository(state: State<'_, Arc<S>>, url: String) -> CmdR
     run_blocking(move || {
         anyhow::ensure!(!url.is_empty(), "repository URL is empty");
         st.db().add_anime_repository(&url);
+        // Custom repos count as enabled on add: mirror to the fork (F4).
+        anime_mirror_store(&st, &url, true);
         Ok(())
     })
     .await
@@ -2005,6 +2007,7 @@ pub async fn anime_remove_repository(state: State<'_, Arc<S>>, url: String) -> C
     let st = state.inner().clone();
     run_blocking(move || {
         st.db().remove_anime_repository(&url);
+        anime_mirror_store(&st, &url, false);
         Ok(())
     })
     .await
@@ -2015,6 +2018,9 @@ pub async fn anime_set_repository_enabled(state: State<'_, Arc<S>>, url: String,
     let st = state.inner().clone();
     run_blocking(move || {
         st.db().set_anime_repository_enabled(&url, enabled);
+        // Only ticked catalogs mirror to the fork (F4): enabling adds the
+        // store, disabling removes it; disabled rows stay purely local.
+        anime_mirror_store(&st, &url, enabled);
         Ok(())
     })
     .await
@@ -2028,6 +2034,16 @@ pub async fn anime_list_available_extensions(state: State<'_, Arc<S>>) -> CmdRes
         anime_ensure_catalog_repos(&db);
         let installed_rows = db.anime_extensions();
         let installed: HashMap<String, i64> = installed_rows.iter().map(|(pkg, _n, _l, _v, code, _a, _ns, _r, _s)| (pkg.clone(), *code)).collect();
+        // F4 reconcile: when an anime-capable fork answers, pkgs it reports
+        // sources for count as installed even before the local cache row is
+        // written (server is truth; the row is only an offline cache).
+        let server_installed_pkgs: HashSet<String> = if anime_fork_present(&st) {
+            crate::source::aniyomi::Aniyomi::list_server_sources(&st.base())
+                .map(|v| v.into_iter().map(|s| s.ext_pkg).filter(|p| !p.is_empty()).collect())
+                .unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
         let mut merged: Vec<AnimeExtDto> = vec![];
         let mut seen: HashSet<String> = HashSet::new();
         let repos: Vec<String> = db.anime_repositories().into_iter().filter(|(_, e)| *e).map(|(u, _)| u).collect();
@@ -2048,7 +2064,7 @@ pub async fn anime_list_available_extensions(state: State<'_, Arc<S>>) -> CmdRes
                     nsfw: it.nsfw != 0,
                     repo_url: url.clone(),
                     sources: it.sources.iter().map(|s| s.name.clone()).filter(|s| !s.trim().is_empty()).collect(),
-                    installed: inst_code.is_some(),
+                    installed: inst_code.is_some() || server_installed_pkgs.contains(&it.pkg),
                     has_update: inst_code.map(|c| it.code > *c).unwrap_or(false),
                 });
             }
@@ -2088,7 +2104,38 @@ fn anime_validate_pkg(pkg: &str) -> Result<()> {
     Ok(())
 }
 
+/// Does the configured server answer the fork's anime GraphQL? When it does
+/// (managed fork or a BYO fork), the server is the source of truth for anime
+/// extension installs (F4); upstream Suwayomi answers false and installs keep
+/// the legacy local-download behavior so BYO-upstream badge UX is unchanged.
+fn anime_fork_present(state: &AppState) -> bool {
+    state.server_ready() && crate::source::aniyomi::Aniyomi::host_available(&state.base())
+}
+
+/// Mirror an enabled anime repo into the fork's extension stores (best
+/// effort: local DB remains truth for listing; a dead/unreachable fork must
+/// never block repo management). Only called for enabled catalogs.
+fn anime_mirror_store(state: &AppState, url: &str, add: bool) {
+    if !anime_fork_present(state) {
+        return;
+    }
+    let base = state.base();
+    let _ = if add {
+        crate::source::suwayomi::add_store(&base, url)
+    } else {
+        crate::source::suwayomi::remove_store(&base, url)
+    };
+}
+
 fn anime_install_extension_blocking(state: &AppState, pkg: &str) -> Result<()> {
+    anime_install_extension_inner(state, pkg, false)
+}
+
+fn anime_update_extension_blocking(state: &AppState, pkg: &str) -> Result<()> {
+    anime_install_extension_inner(state, pkg, true)
+}
+
+fn anime_install_extension_inner(state: &AppState, pkg: &str, is_update: bool) -> Result<()> {
     anime_validate_pkg(pkg)?;
     // An APK only becomes a usable source once the engine (extension server)
     // is running — installing while it's stopped must fail loudly instead of
@@ -2113,6 +2160,22 @@ fn anime_install_extension_blocking(state: &AppState, pkg: &str) -> Result<()> {
         }
     }
     let item = found.ok_or_else(|| anyhow::anyhow!("extension \"{pkg}\" not found in any enabled repository"))?;
+
+    // F4 server-as-truth path: when an anime-capable fork answers, it must
+    // download + register the APK itself (updateExtension by pkg). The local
+    // row is an offline cache written ONLY after server success — a failed
+    // server install leaves no row and no local APK (rollback semantics).
+    if anime_fork_present(state) {
+        let base = state.base();
+        anime_mirror_store(state, &repo_url, true);
+        let action = if is_update || db.anime_extensions().iter().any(|(p, ..)| p == pkg) { "update" } else { "install" };
+        crate::source::suwayomi::extension_action(&base, pkg, action)
+            .map_err(|e| anyhow::anyhow!("the extension server failed to {action} \"{pkg}\": {e}"))?;
+        let sources_json = serde_json::to_string(&item.sources).unwrap_or_else(|_| "[]".into());
+        db.upsert_anime_extension(&item.pkg, &item.name, &item.lang, &item.version, item.code, &item.apk, item.nsfw != 0, &repo_url, &sources_json)
+            .context("recording the installed extension failed")?;
+        return Ok(());
+    }
     anyhow::ensure!(!item.apk.trim().is_empty(), "extension \"{pkg}\" has no APK file in the index");
     anyhow::ensure!(!item.apk.contains('/') && !item.apk.contains('\\'), "invalid APK name in index");
     // APKs publish next to the index: Aniyomi's repo puts them in `apk/`
@@ -2182,7 +2245,7 @@ pub async fn anime_install_extension(state: State<'_, Arc<S>>, pkg: String) -> C
 #[tauri::command]
 pub async fn anime_update_extension(state: State<'_, Arc<S>>, pkg: String) -> CmdResult<()> {
     let st = state.inner().clone();
-    run_blocking(move || anime_install_extension_blocking(&st, &pkg)).await
+    run_blocking(move || anime_update_extension_blocking(&st, &pkg)).await
 }
 
 fn engine_dto_blocking(state: &AppState) -> EngineDto {
@@ -2234,11 +2297,23 @@ pub async fn uninstall_source(state: State<'_, Arc<S>>, source_id: String) -> Cm
         let pkg = state::ext_pkg_for_source(&source_id);
         anyhow::ensure!(!pkg.is_empty() && source_id.starts_with("anime:"), "source \"{source_id}\" cannot be uninstalled from here");
         anime_validate_pkg(&pkg)?;
-        let _ = std::fs::remove_dir_all(anime_ext_dir().join(&pkg));
-        st.db().delete_anime_extension(&pkg);
+        anime_uninstall_one(&st, &pkg);
         Ok(())
     })
     .await
+}
+
+#[tauri::command]
+/// Uninstall one anime extension: server first when an anime-capable fork
+/// answers (F4 server-as-truth), then local cache row + APK dir. Server
+/// failures are swallowed here because local removal is the user's intent —
+/// a stopped server must not strand an uninstall.
+fn anime_uninstall_one(state: &AppState, pkg: &str) {
+    if anime_fork_present(state) {
+        let _ = crate::source::suwayomi::extension_action(&state.base(), pkg, "uninstall");
+    }
+    let _ = std::fs::remove_dir_all(anime_ext_dir().join(pkg));
+    state.db().delete_anime_extension(pkg);
 }
 
 #[tauri::command]
@@ -2246,8 +2321,7 @@ pub async fn anime_uninstall_extension(state: State<'_, Arc<S>>, pkg: String) ->
     let st = state.inner().clone();
     run_blocking(move || {
         anime_validate_pkg(&pkg)?;
-        let _ = std::fs::remove_dir_all(anime_ext_dir().join(&pkg));
-        st.db().delete_anime_extension(&pkg);
+        anime_uninstall_one(&st, &pkg);
         Ok(())
     })
     .await
