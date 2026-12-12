@@ -417,6 +417,11 @@ impl Db {
         // Collapse any series that was stored twice under different source keys
         // (Suwayomi hands out a new internal id on each uncached fetch).
         db.dedupe_manga();
+        // Heal legacy anime chapter keys (episode URL instead of the fork's
+        // numeric id): fold non-numeric duplicates into their numeric twin
+        // by (manga_id, name). Runs unconditionally at startup so stale rows
+        // disappear even before the next network refresh (Todo.md).
+        db.heal_legacy_chapter_keys();
         Ok(db)
     }
 
@@ -867,6 +872,46 @@ impl Db {
         }
     }
 
+    /// Startup heal for legacy anime chapter keys: older builds keyed
+    /// episodes by their URL (opaque base64) while current sources return
+    /// the fork's numeric episode id, leaving duplicate row pairs per
+    /// episode. Fold each non-numeric row's read/bookmark/last_page into
+    /// the numeric row with the same (manga_id, name), then delete the
+    /// legacy row. Name-only matching is exact here because both rows
+    /// came from the same source listing for the same series. Idempotent.
+    pub fn heal_legacy_chapter_keys(&self) {
+        // ANIME ROWS ONLY (manga.source LIKE 'anime:%'): manga chapters
+        // legitimately carry string keys and must never be merged/deleted.
+        // Match twins by episode NUMBER (>0; 0/-1 = unset) — identical
+        // across key generations while legacy rows carry full titles so
+        // name matching alone misses them — falling back to exact name.
+        // Fold group state INTO the numeric-keyed rows…
+        let _ = self.0.execute(
+            "UPDATE chapter AS c SET
+               read=(SELECT MAX(read) FROM chapter c2 WHERE c2.manga_id=c.manga_id
+                       AND ((c.number>0 AND c2.number=c.number) OR (c.number<=0 AND c2.name=c.name))),
+               bookmark=(SELECT MAX(bookmark) FROM chapter c2 WHERE c2.manga_id=c.manga_id
+                       AND ((c.number>0 AND c2.number=c.number) OR (c.number<=0 AND c2.name=c.name))),
+               last_page=(SELECT MAX(last_page) FROM chapter c2 WHERE c2.manga_id=c.manga_id
+                       AND ((c.number>0 AND c2.number=c.number) OR (c.number<=0 AND c2.name=c.name)))
+             WHERE c.key NOT GLOB '*[^0-9]*'
+               AND c.manga_id IN (SELECT id FROM manga WHERE source LIKE 'anime:%')
+               AND EXISTS (SELECT 1 FROM chapter c3 WHERE c3.manga_id=c.manga_id
+                       AND ((c.number>0 AND c3.number=c.number) OR (c.number<=0 AND c3.name=c.name))
+                       AND c3.key GLOB '*[^0-9]*')",
+            [],
+        );
+        // …then delete the non-numeric duplicates that have a numeric twin.
+        let _ = self.0.execute(
+            "DELETE FROM chapter WHERE key GLOB '*[^0-9]*'
+               AND manga_id IN (SELECT id FROM manga WHERE source LIKE 'anime:%')
+               AND EXISTS (SELECT 1 FROM chapter c3 WHERE c3.manga_id=chapter.manga_id
+                       AND ((chapter.number>0 AND c3.number=chapter.number) OR (chapter.number<=0 AND c3.name=chapter.name))
+                       AND c3.key NOT GLOB '*[^0-9]*')",
+            [],
+        );
+    }
+
     pub fn save_chapters(&self, manga_id: i64, chs: &[ChapterEntry]) -> Result<()> {
         // Real databases get `first_seen` from `Db::open`'s migration; minimal test
         // schemas may not have it — write without the column in that case.
@@ -879,15 +924,19 @@ impl Db {
         let stamp_meta = self.has_episode_meta_columns();
         let tx = self.0.unchecked_transaction()?;
         let t = now();
-        // Legacy re-key: older builds stored the episode URL as the chapter
+        // Legacy re-key (ANIME ONLY — manga chapters legitimately carry
+        // string keys): older builds stored the episode URL as the chapter
         // key; current sources hand back the server's numeric id. A plain
         // upsert by (manga_id,key) would strand the old rows (read state,
         // bookmarks, downloads) and duplicate every chapter. Adopt an
-        // existing row whose key is non-numeric — matched by name, the
-        // stable human identity — by rewriting its key in place before
-        // the upsert below. Only keys that differ as strings are touched,
-        // and only when the numeric key doesn't already own a row.
-        {
+        // existing row whose key is non-numeric — matched by number, then
+        // name — by rewriting its key in place before the upsert below.
+        let is_anime = self
+            .0
+            .query_row("SELECT source FROM manga WHERE id=?", [manga_id], |r| r.get::<_, String>(0))
+            .map(|s| s.starts_with("anime:"))
+            .unwrap_or(false);
+        if is_anime {
             use std::collections::HashSet;
             let existing: HashSet<(String, String)> = {
                 let mut st = tx.prepare("SELECT key, name FROM chapter WHERE manga_id=?").expect("chapter select");
@@ -895,38 +944,64 @@ impl Db {
                 rows.filter_map(|r| r.ok()).collect()
             };
             let numeric_keys: HashSet<&str> = existing.iter().map(|(k, _)| k.as_str()).filter(|k| k.trim().parse::<i64>().is_ok()).collect();
+            // Legacy rows carry FULL episode titles ("Episode 1: I'm Luffy!…")
+            // while current rows use short names ("Episode 1") — name match
+            // alone misses them. Episode NUMBER is identical across
+            // generations, so match by number first, name as fallback.
+            let existing_full: Vec<(String, String, f64)> = {
+                let mut st = tx.prepare("SELECT key, name, number FROM chapter WHERE manga_id=?").expect("chapter select");
+                let rows = st.query_map([manga_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?))).expect("chapter rows");
+                rows.filter_map(|r| r.ok()).collect()
+            };
             for c in chs {
                 if c.key.trim().parse::<i64>().is_err() || numeric_keys.contains(c.key.as_str()) {
                     continue;
                 }
-                // Legacy row: same episode name, non-numeric key.
-                if let Some((old_key, _)) = existing.iter().find(|(k, n)| *n == c.name && k.trim().parse::<i64>().is_err()) {
+                // number>0 only: 0/-1 means "unset" (manga rows) and must
+                // never act as an identity match.
+                let adopt = existing_full
+                    .iter()
+                    .find(|(k, _, n)| k.trim().parse::<i64>().is_err() && c.number > 0.0 && (*n - c.number).abs() < f64::EPSILON)
+                    .or_else(|| existing_full.iter().find(|(k, n, _)| *n == c.name && k.trim().parse::<i64>().is_err()));
+                if let Some((old_key, _, _)) = adopt {
                     let _ = tx.execute(
                         "UPDATE chapter SET key=? WHERE manga_id=? AND key=?",
                         params![c.key, manga_id, old_key],
                     );
                 }
             }
-            // Merge leftovers: a legacy row whose name now also exists under
-            // a numeric key is a duplicate of the SAME episode (both key
-            // generations got saved side by side). Fold its read/bookmark
-            // into the numeric row, then delete it so the list shows each
-            // episode once.
+            // Merge leftovers: a legacy row for the SAME episode (matched by
+            // number, falling back to name) folds its read/bookmark into the
+            // numeric row, then is deleted so the list shows each episode once.
             for c in chs {
                 if c.key.trim().parse::<i64>().is_err() {
                     continue;
                 }
-                let _ = tx.execute(
-                    "UPDATE chapter SET
-                       read=(SELECT MAX(read) FROM chapter WHERE manga_id=? AND name=?),
-                       bookmark=(SELECT MAX(bookmark) FROM chapter WHERE manga_id=? AND name=?)
-                     WHERE manga_id=? AND key=?",
-                    params![manga_id, c.name, manga_id, c.name, manga_id, c.key],
-                );
-                let _ = tx.execute(
-                    "DELETE FROM chapter WHERE manga_id=? AND name=? AND key<>? AND key NOT GLOB '*[^0-9]*'",
-                    params![manga_id, c.name, c.key],
-                );
+                if c.number > 0.0 {
+                    let _ = tx.execute(
+                        "UPDATE chapter SET
+                           read=(SELECT MAX(read) FROM chapter WHERE manga_id=? AND number=?),
+                           bookmark=(SELECT MAX(bookmark) FROM chapter WHERE manga_id=? AND number=?)
+                         WHERE manga_id=? AND key=?",
+                        params![manga_id, c.number, manga_id, c.number, manga_id, c.key],
+                    );
+                    let _ = tx.execute(
+                        "DELETE FROM chapter WHERE manga_id=? AND number=? AND key<>? AND key NOT GLOB '*[^0-9]*'",
+                        params![manga_id, c.number, c.key],
+                    );
+                } else {
+                    let _ = tx.execute(
+                        "UPDATE chapter SET
+                           read=(SELECT MAX(read) FROM chapter WHERE manga_id=? AND name=?),
+                           bookmark=(SELECT MAX(bookmark) FROM chapter WHERE manga_id=? AND name=?)
+                         WHERE manga_id=? AND key=?",
+                        params![manga_id, c.name, manga_id, c.name, manga_id, c.key],
+                    );
+                    let _ = tx.execute(
+                        "DELETE FROM chapter WHERE manga_id=? AND name=? AND key<>? AND key NOT GLOB '*[^0-9]*'",
+                        params![manga_id, c.name, c.key],
+                    );
+                }
             }
         }
         for (i, c) in chs.iter().enumerate() {
@@ -2301,21 +2376,23 @@ mod tests {
     #[test]
     fn save_chapters_rekeys_legacy_url_keys_and_merges_duplicates() {
         let db = test_db();
-        let (a, _, _) = seed_two_library_series(&db);
-        // Legacy generation: URL keys.
+        // Anime-only heal: seed an anime series explicitly.
+        let a = db.upsert_manga("anime:4383278740715532790", &MangaEntry { key: "2".into(), title: "One Piece".into(), ..Default::default() }).unwrap();
+        // Legacy generation: URL keys AND full episode titles (the real-world
+        // shape — current rows use short names, so name matching alone fails).
         db.save_chapters(a, &[
-            ChapterEntry { key: "bGVnYWN5LTE=".into(), name: "Episode 2".into(), ..Default::default() },
-            ChapterEntry { key: "bGVnYWN5LTA=".into(), name: "Episode 1".into(), ..Default::default() },
+            ChapterEntry { key: "bGVnYWN5LTE=".into(), name: "Episode 2: The Grand Line".into(), number: 2.0, ..Default::default() },
+            ChapterEntry { key: "bGVnYWN5LTA=".into(), name: "Episode 1: I'm Luffy!".into(), number: 1.0, ..Default::default() },
         ]).unwrap();
         let legacy = db.chapters(a);
         assert_eq!(legacy.len(), 2);
         db.set_progress(legacy[0].id, 5, true); // Episode 2 read on the legacy row
         db.set_bookmark(legacy[1].id, true); // Episode 1 bookmarked on the legacy row
 
-        // New generation: numeric server ids (same episode names).
+        // New generation: numeric server ids, short names.
         db.save_chapters(a, &[
-            ChapterEntry { key: "77".into(), name: "Episode 2".into(), ..Default::default() },
-            ChapterEntry { key: "78".into(), name: "Episode 1".into(), ..Default::default() },
+            ChapterEntry { key: "77".into(), name: "Episode 2".into(), number: 2.0, ..Default::default() },
+            ChapterEntry { key: "78".into(), name: "Episode 1".into(), number: 1.0, ..Default::default() },
         ]).unwrap();
         let after = db.chapters(a);
         assert_eq!(after.len(), 2, "each episode exactly once after re-key: {:?}", after.iter().map(|c| (&c.key, &c.name)).collect::<Vec<_>>());
@@ -2325,6 +2402,21 @@ mod tests {
         assert!(ep2.read, "read state adopted from the legacy row");
         assert_eq!(ep1.key, "78");
         assert!(ep1.bookmark, "bookmark adopted from the legacy row");
+
+        // Startup heal path (no network fetch): seed a fresh legacy+numeric
+        // duplicate pair directly, heal, and expect one survivor per episode.
+        db.0.execute(
+            "INSERT INTO chapter(manga_id,key,name,number) VALUES(?,?,?,?)",
+            params![a, "bGVnYWN5LTM=", "Episode 3: Full Title Here", 3.0],
+        ).unwrap();
+        db.0.execute(
+            "INSERT INTO chapter(manga_id,key,name,number) VALUES(?,?,?,?)",
+            params![a, "79", "Episode 3", 3.0],
+        ).unwrap();
+        db.heal_legacy_chapter_keys();
+        let healed = db.chapters(a);
+        assert_eq!(healed.len(), 3, "startup heal collapses duplicates: {:?}", healed.iter().map(|c| (&c.key, &c.name)).collect::<Vec<_>>());
+        assert!(healed.iter().any(|c| c.key == "79" && c.name == "Episode 3"));
     }
 
 }

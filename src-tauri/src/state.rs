@@ -594,6 +594,11 @@ pub fn finish_download(state: &Arc<AppState>, id: u64, r: anyhow::Result<()>) {
                     // Downloaded-marker sync: stamp before releasing the queue lock path below.
                     drop(q);
                     state.db().sync_mark_downloaded(chid, true);
+                    // Emit the removal NOW: the per-job ticker only fires
+                    // while its job is "running", and pump_downloads emits
+                    // nothing when the queue is empty — without this the
+                    // Downloads tab froze on the last tick (99%) forever.
+                    emit_jobs(&state.app, state);
                     pump_downloads(state.clone());
                     return;
                 }

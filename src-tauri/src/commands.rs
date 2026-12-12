@@ -196,11 +196,17 @@ pub fn chapter_dtos(state: &AppState, manga_id: i64, downloaded: &HashSet<i64>) 
                 match j.state.as_str() {
                     "failed" => d.queued = Some("failed".into()),
                     "running" => {
-                        d.progress = Some(format!(
-                            "{}/{}",
-                            j.prog.done.load(AO::SeqCst),
-                            j.prog.total.load(AO::SeqCst)
-                        ));
+                        let done = j.prog.done.load(AO::SeqCst);
+                        let total = j.prog.total.load(AO::SeqCst);
+                        d.progress = Some(if j.src.is_video() {
+                            // Anime episodes count percent (ffmpeg 0–100 with
+                            // total=100), not "99/100".
+                            if total > 0 { format!("{}%", (done * 100 / total.max(1)).min(100)) } else { "Preparing…".into() }
+                        } else if total > 0 {
+                            format!("{done}/{total}")
+                        } else {
+                            "Preparing…".into()
+                        });
                     }
                     _ => d.queued = Some("queued".into()),
                 }

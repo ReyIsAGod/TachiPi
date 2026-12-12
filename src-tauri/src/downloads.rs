@@ -266,7 +266,14 @@ pub fn download_episode(ffmpeg: &Path, video: &crate::source::VideoEntry, mdir: 
         let lang = if t.lang.trim().is_empty() { "sub".to_string() } else { t.lang.trim().to_string() };
         let ext = subtitle_ext(&t.url);
         let dest_sub = tmp.join(format!("episode.{lang}.{ext}"));
-        if let Ok(bytes) = crate::source::client().get(&t.url).send().and_then(|r| r.error_for_status()).and_then(|r| r.bytes()) {
+        // Short timeout: a dead subtitle CDN must not hang the finished job
+        // (the shared client has a 30s timeout; use 5s here, best-effort).
+        let sub_client = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(5)).build();
+        let fetched = sub_client
+            .as_ref()
+            .map(|c| c.get(&t.url).send().and_then(|r| r.error_for_status()).and_then(|r| r.bytes()))
+            .unwrap_or_else(|_| crate::source::client().get(&t.url).send().and_then(|r| r.error_for_status()).and_then(|r| r.bytes()));
+        if let Ok(bytes) = fetched {
             if !bytes.is_empty() {
                 let _ = std::fs::write(&dest_sub, &bytes);
             }
