@@ -8,7 +8,7 @@ use crate::lnserver::{LnServerManager, Status as LnStatus};
 use crate::player::{PlayerManager, Status as PlayerStatus};
 use crate::server::{ServerManager, Status as SrvStatus};
 use crate::sync::{Status as SyncStatus, SyncManager};
-use crate::source::{jellyfin::{Jellyfin, JellyfinConfig}, lnreader::LnReader, mangadex::MangaDex, suwayomi::{self, Suwayomi}, Source, SourceInfo};
+use crate::source::{aniyomi::Aniyomi, lnreader::LnReader, mangadex::MangaDex, suwayomi::{self, Suwayomi}, Source, SourceInfo};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AO};
@@ -179,22 +179,7 @@ impl AppState {
     }
 
     pub fn source(&self, id: &str) -> Option<Arc<dyn Source>> {
-        make_source(id, &self.base(), &self.ln_srv, &self.jellyfin_config())
-    }
-
-    /// Jellyfin config from settings (empty strings when unconfigured).
-    pub fn jellyfin_config(&self) -> JellyfinConfig {
-        let db = self.db();
-        JellyfinConfig {
-            base: db.setting("jellyfin_url").unwrap_or_default(),
-            api_key: db.setting("jellyfin_api_key").unwrap_or_default(),
-            user_id: db.setting("jellyfin_user_id").unwrap_or_default(),
-        }
-    }
-
-    pub fn jellyfin_configured(&self) -> bool {
-        let c = self.jellyfin_config();
-        !c.base.trim().is_empty()
+        make_source(id, &self.base(), &self.ln_srv)
     }
 
     pub fn ln_ready(&self) -> bool {
@@ -202,7 +187,7 @@ impl AppState {
     }
 
     pub fn builtin_sources() -> Vec<SourceInfo> {
-        vec![SourceInfo { id: "mangadex".into(), name: "MangaDex".into(), lang: "en".into(), latest: true, nsfw: false }]
+        vec![SourceInfo { id: "mangadex".into(), name: "MangaDex".into(), lang: "en".into(), latest: true, nsfw: false, ext_pkg: String::new() }]
     }
 
     pub fn load_sources_blocking(&self) -> Vec<SourceInfo> {
@@ -217,12 +202,51 @@ impl AppState {
             let db = self.db();
             for (id, name, _site, lang, _ver, _url, _icon, _repo) in db.ln_plugins() {
                 let lang = if lang.trim().is_empty() { "en".to_string() } else { lang };
-                v.push(SourceInfo { id: format!("lnreader:{id}"), name, lang, latest: true, nsfw: false });
+                v.push(SourceInfo { id: format!("lnreader:{id}"), name, lang, latest: true, nsfw: false, ext_pkg: id });
             }
         }
-        // Jellyfin anime source (configured in Settings → Anime).
-        if self.jellyfin_configured() {
-            v.push(SourceInfo { id: "anime:jellyfin".into(), name: "Jellyfin".into(), lang: "en".into(), latest: true, nsfw: false });
+        // Installed Aniyomi APK extensions become `anime:<sid>` sources. One
+        // SourceInfo per APK source (from the index `sources[]` we recorded at
+        // install time); catalog calls route to the server's anime host when
+        // one exists, else fail with a clear "no anime host" message.
+        {
+            let db = self.db();
+            for (pkg, _name, lang, _ver, _code, _apk, nsfw, _repo, sources_json) in db.anime_extensions() {
+                let lang = if lang.trim().is_empty() { "en".to_string() } else { lang };
+                let parsed: Vec<serde_json::Value> = serde_json::from_str(&sources_json).unwrap_or_default();
+                if parsed.is_empty() {
+                    // No recorded sources (shouldn't happen): surface the APK itself.
+                    v.push(SourceInfo { id: format!("anime:{pkg}"), name: pkg.rsplit('.').next().unwrap_or(&pkg).to_string(), lang, latest: true, nsfw, ext_pkg: pkg.clone() });
+                } else {
+                    for s in &parsed {
+                        let sid = s["id"].as_str().unwrap_or("").trim();
+                        let sname = s["name"].as_str().unwrap_or("").trim();
+                        if sid.is_empty() {
+                            continue;
+                        }
+                        let slang = s["lang"].as_str().filter(|x| !x.trim().is_empty()).unwrap_or(&lang).to_string();
+                        v.push(SourceInfo {
+                            id: format!("anime:{sid}"),
+                            name: if sname.is_empty() { sid.to_string() } else { sname.to_string() },
+                            lang: slang,
+                            latest: true,
+                            nsfw,
+                            ext_pkg: pkg.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        // Anime sources the server itself reports (a forked Suwayomi with an
+        // AnimeSource host): merged in when the anime GraphQL answers.
+        if self.server_ready() {
+            if let Ok(s) = Aniyomi::list_server_sources(&self.base()) {
+                for info in s {
+                    if !v.iter().any(|x| x.id == info.id) {
+                        v.push(info);
+                    }
+                }
+            }
         }
         self.db().save_sources(&v);
         *self.sources.lock().unwrap() = v.clone();
@@ -288,10 +312,10 @@ impl AppState {
             let guard = self.sources.lock().unwrap();
             guard.iter().find(|s| s.id == id).cloned()
         };
-        live.or_else(|| self.db().source_info(id).map(|(name, lang)| SourceInfo { id: id.into(), name, lang, latest: true, nsfw: false }))
+        live.or_else(|| self.db().source_info(id).map(|(name, lang)| SourceInfo { id: id.into(), name, lang, latest: true, nsfw: false, ext_pkg: ext_pkg_for_source(id) }))
             .or_else(|| {
                 if id == "mangadex" {
-                    Some(SourceInfo { id: id.into(), name: "MangaDex".into(), lang: "en".into(), latest: true, nsfw: false })
+                    Some(SourceInfo { id: id.into(), name: "MangaDex".into(), lang: "en".into(), latest: true, nsfw: false, ext_pkg: String::new() })
                 } else {
                     None
                 }
@@ -369,10 +393,31 @@ pub fn snapshot_jobs(state: &AppState) -> Vec<serde_json::Value> {
                 "done": done,
                 "total": total,
                 "frac": if total == 0 { 0.0 } else { done as f64 / total as f64 },
+                "kind": if j.src.is_video() { "video" } else if j.src.is_text() { "text" } else { "pages" },
                 "paused": state.dl_paused.load(AO::SeqCst),
             })
         })
         .collect()
+}
+
+/// Owning extension package for a source id (offline fallback): LN plugin id
+/// for `lnreader:<id>`; the APK pkg whose recorded sources contain an
+/// `anime:<sid>`; "" otherwise.
+pub fn ext_pkg_for_source(id: &str) -> String {
+    if let Some(pid) = id.strip_prefix("lnreader:") {
+        return pid.to_string();
+    }
+    if let Some(sid) = id.strip_prefix("anime:") {
+        if let Ok(db) = Db::open_existing() {
+            for (pkg, _n, _l, _v, _c, _a, _ns, _r, sources_json) in db.anime_extensions() {
+                let parsed: Vec<serde_json::Value> = serde_json::from_str(&sources_json).unwrap_or_default();
+                if parsed.iter().any(|s| s["id"].as_str() == Some(sid)) {
+                    return pkg;
+                }
+            }
+        }
+    }
+    String::new()
 }
 
 /// Display name for a source id: live list first, then the saved sources
@@ -390,7 +435,7 @@ pub fn resolve_source_name(live: &[SourceInfo], db: &Db, id: &str) -> String {
     id.to_string()
 }
 
-pub fn make_source(id: &str, base: &str, ln: &Arc<LnServerManager>, jellyfin: &JellyfinConfig) -> Option<Arc<dyn Source>> {
+pub fn make_source(id: &str, base: &str, ln: &Arc<LnServerManager>) -> Option<Arc<dyn Source>> {
     if id == "mangadex" {
         return Some(Arc::new(MangaDex));
     }
@@ -402,11 +447,14 @@ pub fn make_source(id: &str, base: &str, ln: &Arc<LnServerManager>, jellyfin: &J
         let site = ln_site_for_plugin(ln, plugin_id);
         return Some(LnReader::new(&ln.base_url(), &ln.token(), plugin_id, &site));
     }
-    if id == "anime:jellyfin" {
-        if jellyfin.base.trim().is_empty() {
+    if let Some(sid) = id.strip_prefix("anime:") {
+        // Aniyomi APK extension source, hosted by the Suwayomi server's anime
+        // GraphQL (see source/aniyomi.rs — upstream Suwayomi is manga-only,
+        // so these calls error clearly until an anime-host server exists).
+        if sid.trim().is_empty() {
             return None;
         }
-        return Some(Jellyfin::new(jellyfin.clone()));
+        return Some(Arc::new(Aniyomi::new(base, sid)));
     }
     None
 }
@@ -443,6 +491,7 @@ pub fn emit_jobs(app: &AppHandle, state: &AppState) {
                 "done": done,
                 "total": total,
                 "frac": if total == 0 { 0.0 } else { done as f64 / total as f64 },
+                "kind": if j.src.is_video() { "video" } else if j.src.is_text() { "text" } else { "pages" },
                 "paused": state.dl_paused.load(AO::SeqCst),
             })
         })
@@ -490,8 +539,20 @@ pub fn pump_downloads(state: Arc<AppState>) {
                 Err(e) => Err(e),
             }
         } else if src.is_video() {
+            // Aniyomi flow: hosters → videos, pick preferred/best fresh at
+            // queue time (stream URLs expire — never resolved at browse time).
             let ffmpeg = st.player.ffmpeg_binary();
-            match (ffmpeg, src.episode_stream(&mk, &ck)) {
+            let resolved = (|| -> anyhow::Result<crate::source::VideoEntry> {
+                let hosters = src.hosters(&mk, &ck)?;
+                for h in &hosters {
+                    let vids = src.videos(h)?;
+                    if let Some(v) = crate::source::pick_video(&vids) {
+                        return Ok(v.clone());
+                    }
+                }
+                anyhow::bail!("no playable video for this episode")
+            })();
+            match (ffmpeg, resolved) {
                 (Some(ff), Ok(video)) => downloads::download_episode(&ff, &video, &dir, &name, &prog),
                 (None, _) => Err(anyhow::anyhow!("ffmpeg is not installed — install the anime player from Settings → Anime")),
                 (_, Err(e)) => Err(e),

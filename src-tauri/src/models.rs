@@ -74,6 +74,8 @@ pub struct MangaDto {
     pub reader: Option<ReaderDto>,
     /// Series kind: manga | novel | anime.
     pub kind: String,
+    /// `SAnime.season_number` (Aniyomi); -1 = none / not anime.
+    pub season_number: f64,
     /// Novel text-reader settings for this series (novels only).
     pub novel_reader: Option<NovelReaderDto>,
 }
@@ -114,6 +116,7 @@ impl From<&Manga> for MangaDto {
             auto_download: false,
             reader: None,
             kind: crate::source::kind_of(&m.source).to_string(),
+            season_number: m.season_number,
             novel_reader: None,
         }
     }
@@ -144,6 +147,10 @@ pub struct ChapterDto {
     /// Anime watched position (seconds) / runtime; 0 = unknown.
     pub progress_secs: i64,
     pub duration_secs: i64,
+    /// Aniyomi filler-episode mark.
+    pub filler: bool,
+    /// Aniyomi episode preview thumbnail URL; "" = none.
+    pub preview_url: String,
 }
 
 impl From<&Chapter> for ChapterDto {
@@ -165,6 +172,8 @@ impl From<&Chapter> for ChapterDto {
             progress: None,
             progress_secs: c.progress_secs,
             duration_secs: c.duration_secs,
+            filler: c.filler,
+            preview_url: c.preview_url.clone(),
         }
     }
 }
@@ -224,11 +233,13 @@ pub struct SourceDto {
     pub lang: String,
     pub latest: bool,
     pub nsfw: bool,
+    /// Owning extension package ("" for built-ins): per-source uninstall.
+    pub ext_pkg: String,
 }
 
 impl From<&SourceInfo> for SourceDto {
     fn from(s: &SourceInfo) -> Self {
-        Self { id: s.id.clone(), name: s.name.clone(), lang: s.lang.clone(), latest: s.latest, nsfw: s.nsfw }
+        Self { id: s.id.clone(), name: s.name.clone(), lang: s.lang.clone(), latest: s.latest, nsfw: s.nsfw, ext_pkg: s.ext_pkg.clone() }
     }
 }
 
@@ -520,6 +531,49 @@ pub struct LnPluginDto {
 pub struct LnRepoDto {
     pub url: String,
     pub enabled: bool,
+}
+
+/// One Aniyomi `index.min.json` entry merged across repositories, with the
+/// installed state folded in (mirrors `LnPluginDto`).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnimeExtDto {
+    pub pkg: String,
+    pub name: String,
+    pub lang: String,
+    pub version: String,
+    pub code: i64,
+    pub apk: String,
+    pub nsfw: bool,
+    pub repo_url: String,
+    /// Source names this APK provides (from the index `sources[]`).
+    pub sources: Vec<String>,
+    pub installed: bool,
+    pub has_update: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnimeRepoDto {
+    pub url: String,
+    pub enabled: bool,
+}
+
+/// Anime-host ("engine") status for Settings → Anime: whether the extension
+/// server can host Aniyomi APKs. Upstream Suwayomi is manga-only, so this is
+/// `notInstalled`/`stopped`/`running` for the server plus an `animeHost`
+/// probe (true only when the server answers the anime GraphQL).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineDto {
+    pub state: String,
+    pub message: String,
+    pub frac: f32,
+    pub installed: bool,
+    pub anime_host: bool,
+    pub webview_on: bool,
+    pub apks_dir: String,
+    pub log_path: String,
 }
 
 /// Scope as the Settings page needs it (filled from the settings store).

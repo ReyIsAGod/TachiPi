@@ -2,7 +2,7 @@
 use anyhow::Result;
 use std::sync::OnceLock;
 
-pub mod jellyfin;
+pub mod aniyomi;
 pub mod lnreader;
 pub mod mangadex;
 pub mod suwayomi;
@@ -48,6 +48,8 @@ pub struct MangaEntry {
     /// some extensions use ("Related Series: …"). Titles only — the frontend
     /// searches for them, which works across every source.
     pub related: Vec<String>,
+    /// `SAnime.season_number` (Aniyomi): season grouping hint; -1 = none.
+    pub season_number: f64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -60,6 +62,10 @@ pub struct ChapterEntry {
     /// Paginated-list continuation token (LNReader `parsePage`); empty = last page.
     #[allow(dead_code)]
     pub page: String,
+    /// `SEpisode.fillermark` (Aniyomi): filler episode badge.
+    pub filler: bool,
+    /// `SEpisode.preview_url` (Aniyomi): episode preview thumbnail.
+    pub preview_url: String,
 }
 
 #[derive(Clone, Debug)]
@@ -69,6 +75,10 @@ pub struct SourceInfo {
     pub lang: String,
     pub latest: bool,
     pub nsfw: bool,
+    /// Owning extension package for installable sources (LN plugin id or
+    /// Aniyomi APK pkg); "" for built-ins — drives the per-source uninstall
+    /// button in Browse → Sources.
+    pub ext_pkg: String,
 }
 
 pub type Listing = (Vec<MangaEntry>, bool);
@@ -101,12 +111,48 @@ pub trait Source: Send + Sync {
     }
 
     // ---- video (anime) seam: anime sources override these ----
+    // Mirrors Aniyomi's two-step extraction (lib 16+): an episode page lists
+    // hosters, each hoster resolves to playable videos. Legacy single-stream
+    // sources only override `episode_stream()`; the default `hosters()` wraps
+    // it as one eager `no_hoster_list` pseudo-hoster, like Aniyomi does.
     fn is_video(&self) -> bool {
         false
     }
     fn episode_stream(&self, _manga_key: &str, _chapter_key: &str) -> Result<VideoEntry> {
         Err(anyhow::anyhow!("not a video source"))
     }
+    fn hosters(&self, manga_key: &str, chapter_key: &str) -> Result<Vec<HosterEntry>> {
+        let v = self.episode_stream(manga_key, chapter_key)?;
+        Ok(vec![HosterEntry {
+            url: String::new(),
+            name: "no_hoster_list".into(),
+            internal_data: String::new(),
+            lazy: false,
+            videos: Some(vec![v]),
+        }])
+    }
+    /// Resolve one hoster's videos. `hoster.videos` already populated (eager
+    /// hosters / `no_hoster_list`) short-circuits here.
+    fn videos(&self, hoster: &HosterEntry) -> Result<Vec<VideoEntry>> {
+        match &hoster.videos {
+            Some(v) => Ok(v.clone()),
+            None => Err(anyhow::anyhow!("hoster \"{}\" has no resolved videos", hoster.name)),
+        }
+    }
+}
+
+/// One embed/server for an episode (Aniyomi `Hoster`). `lazy` hosters are
+/// placeholders: the user picks one, then `videos()` resolves them on demand.
+/// `internal_data` is opaque extension state that round-trips back unchanged;
+/// stream URLs are never persisted (they expire), so hosters/videos are
+/// re-resolved at play/download time.
+#[derive(Clone, Debug, Default)]
+pub struct HosterEntry {
+    pub url: String,
+    pub name: String,
+    pub internal_data: String,
+    pub lazy: bool,
+    pub videos: Option<Vec<VideoEntry>>,
 }
 
 /// One playable stream for an episode (Aniyomi `Video`): URL + required
@@ -116,9 +162,83 @@ pub trait Source: Send + Sync {
 pub struct VideoEntry {
     pub url: String,
     pub title: String,
+    /// Height px (Aniyomi `Video.resolution`); 0 = unknown.
+    pub resolution: i64,
     pub headers: Vec<(String, String)>,
+    /// Extension-preferred stream (Aniyomi `Video.preferred`): picked first
+    /// for playback/downloads, then highest resolution.
+    pub preferred: bool,
     pub subtitle_tracks: Vec<TrackEntry>,
     pub audio_tracks: Vec<TrackEntry>,
+    /// OP/ED/recap markers (Aniyomi `TimeStamp`): drives Skip buttons.
+    pub timestamps: Vec<TsEntry>,
+    /// Extension-supplied mpv options — always allowlist-filtered before use.
+    pub mpv_args: Vec<(String, String)>,
+    /// Extension-supplied ffmpeg options — always allowlist-filtered before use.
+    pub ffmpeg_args: Vec<(String, String)>,
+}
+
+/// One skip marker inside a video (Aniyomi `TimeStamp`): seconds + kind
+/// ("Opening" | "Ending" | "Recap" | "MixedOp" | "Other").
+#[derive(Clone, Debug, Default)]
+pub struct TsEntry {
+    pub start: i64,
+    pub end: i64,
+    pub name: String,
+    pub kind: String,
+}
+
+/// Picks the stream to play/download from one hoster's videos: Aniyomi order
+/// is `preferred` first, then highest resolution, then list order. Videos
+/// with an empty URL (unresolved embed pages) are skipped.
+pub fn pick_video(videos: &[VideoEntry]) -> Option<&VideoEntry> {
+    let playable: Vec<&VideoEntry> = videos.iter().filter(|v| !v.url.is_empty()).collect();
+    playable.iter().find(|v| v.preferred).copied().or_else(|| {
+        playable
+            .iter()
+            .max_by_key(|v| v.resolution)
+            .copied()
+            .or_else(|| playable.first().copied())
+    })
+}
+
+/// Filters extension-supplied mpv `key=value` pairs to a safe allowlist.
+/// Aniyomi applies `mpvArgs` as-is; we must not — they can run scripts, open
+/// IPC servers, or write files. Dropped keys are logged by callers if wanted.
+pub fn filter_mpv_args(args: &[(String, String)]) -> Vec<(String, String)> {
+    const DENY_EXACT: &[&str] = &[
+        "script", "scripts", "input-ipc-server", "config", "include", "o", "demuxer-lavf-allow-mime-type",
+    ];
+    args.iter()
+        .filter(|(k, _)| {
+            let k = k.trim().trim_start_matches('-').to_lowercase();
+            !(DENY_EXACT.contains(&k.as_str())
+                || k.starts_with("script")
+                || k.starts_with("screenshot")
+                || k.starts_with("dump-")
+                || k.contains("input-ipc")
+                || k.contains("output"))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Filters extension-supplied ffmpeg `(flag, value)` pairs. Only stream-selection
+/// and codec-copy flags survive; anything that overrides the output path,
+/// spawns filters/scripts, or writes side files is dropped.
+pub fn filter_ffmpeg_args(args: &[(String, String)]) -> Vec<(String, String)> {
+    const DENY: &[&str] = &[
+        "-i", "-y", "-n", "-o", "-output", "-f", "-vf", "-af", "-filter_complex", "-filter:v", "-filter:a",
+        "-filter", "-c:v", "-c:a", "-c", "-codec", "-map", "-shortest", "-progress", "-loglevel", "-v",
+        "-autorotate", "-displaymatrix",
+    ];
+    args.iter()
+        .filter(|(k, _)| {
+            let k = k.trim().to_lowercase();
+            !DENY.contains(&k.as_str()) && !k.starts_with("-filter")
+        })
+        .cloned()
+        .collect()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -175,5 +295,57 @@ mod tests {
     fn dates_roundtrip() {
         assert_eq!(parse_iso("2021-03-01T12:00:00+00:00"), 1614600000);
         assert_eq!(parse_iso("2024-02-29T00:00:00Z"), 1709164800);
+    }
+
+    #[test]
+    fn mpv_args_are_denylisted() {
+        let args: Vec<(String, String)> = [
+            ("script", "/tmp/evil.lua"),
+            ("input-ipc-server", "/tmp/sock"),
+            ("screenshot-directory", "/tmp/shots"),
+            ("dump-video", "/tmp/out.raw"),
+            ("o", "/tmp/out.mkv"),
+            ("config", "yes"),
+            ("include", "/etc/passwd"),
+            ("hr-seek", "yes"),
+            ("alang", "jpn"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let kept: Vec<String> = filter_mpv_args(&args).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(kept, vec!["hr-seek".to_string(), "alang".to_string()]);
+    }
+
+    #[test]
+    fn ffmpeg_args_are_denylisted() {
+        let args: Vec<(String, String)> = [
+            ("-vf", "scale=1280:720"),
+            ("-i", "http://evil/x"),
+            ("-y", ""),
+            ("-map", "0:v"),
+            ("-c:s", "srt"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let kept: Vec<String> = filter_ffmpeg_args(&args).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(kept, vec!["-c:s".to_string()]);
+    }
+
+    #[test]
+    fn pick_video_prefers_flag_then_resolution() {
+        let vid = |url: &str, res: i64, pref: bool| VideoEntry {
+            url: url.into(),
+            resolution: res,
+            preferred: pref,
+            ..Default::default()
+        };
+        let list = vec![vid("a", 720, false), vid("b", 1080, false), vid("c", 360, true), vid("", 2160, true)];
+        assert_eq!(pick_video(&list).map(|v| v.url.as_str()), Some("c")); // preferred playable wins
+        let list2 = vec![vid("a", 720, false), vid("b", 1080, false)];
+        assert_eq!(pick_video(&list2).map(|v| v.url.as_str()), Some("b")); // highest resolution
+        assert!(pick_video(&[vid("", 1080, true)]).is_none()); // empty URL never playable
+        assert!(pick_video(&[]).is_none());
     }
 }

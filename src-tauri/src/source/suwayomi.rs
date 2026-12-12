@@ -32,6 +32,16 @@ pub fn norm(base: &str) -> String {
     base.trim().trim_end_matches('/').to_string()
 }
 
+/// Resolve a possibly-relative server URL against the base (shared with the
+/// Aniyomi client, whose anime endpoints use the same relative paths).
+pub fn abs_url(base: &str, u: &str) -> String {
+    if u.starts_with("http") {
+        u.to_string()
+    } else {
+        format!("{}{}", norm(base), u)
+    }
+}
+
 fn gql_client() -> &'static reqwest::blocking::Client {
     static C: OnceLock<reqwest::blocking::Client> = OnceLock::new();
     C.get_or_init(|| {
@@ -75,6 +85,7 @@ pub fn list_sources(base: &str) -> Result<Vec<SourceInfo>> {
                 lang: if lang == "localsourcelang" { "local".into() } else { lang },
                 latest: s["supportsLatest"].as_bool().unwrap_or(false),
                 nsfw: s["contentWarning"] == "NSFW",
+                ext_pkg: String::new(),
             }
         })
         .collect())
@@ -207,7 +218,7 @@ impl Suwayomi {
     }
 
     fn abs(&self, u: &str) -> String {
-        if u.starts_with("http") { u.to_string() } else { format!("{}{}", self.base, u) }
+        abs_url(&self.base, u)
     }
 
     fn parse(&self, m: &Value) -> MangaEntry {
@@ -225,6 +236,7 @@ impl Suwayomi {
             artist: jstr(&m["artist"]),
             genres: m["genre"].as_array().into_iter().flatten().map(jstr).collect(),
             status: if status == "Unknown" { String::new() } else { status },
+            season_number: -1.0,
         }
     }
 
@@ -312,6 +324,8 @@ impl Source for Suwayomi {
                         scanlator: jstr(&c["scanlator"]),
                         date: jstr(&c["uploadDate"]).parse::<i64>().unwrap_or(0) / 1000,
                         page: String::new(),
+                        filler: false,
+                        preview_url: String::new(),
                     },
                 )
             })

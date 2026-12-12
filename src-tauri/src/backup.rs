@@ -52,6 +52,9 @@ fn tables(db: &Db) -> Result<Value> {
         "ln_repositories": dump_table(db, "SELECT * FROM ln_repositories ORDER BY added_at, url")?,
         "ln_plugins": dump_table(db, "SELECT * FROM ln_plugins ORDER BY id")?,
         "ln_repo_cache": dump_table(db, "SELECT * FROM ln_repo_cache ORDER BY url")?,
+        "anime_repositories": dump_table(db, "SELECT * FROM anime_repositories ORDER BY added_at, url")?,
+        "anime_extensions": dump_table(db, "SELECT * FROM anime_extensions ORDER BY pkg")?,
+        "anime_repo_cache": dump_table(db, "SELECT * FROM anime_repo_cache ORDER BY url")?,
         "tracker_link": dump_table(db, "SELECT * FROM tracker_link ORDER BY manga_id, service")?,
         "sources": dump_table(db, "SELECT * FROM sources ORDER BY id")?,
         "settings": dump_table(db, "SELECT * FROM settings ORDER BY k")?,
@@ -149,15 +152,15 @@ fn restore_tables(db: &Db, t: &Value) -> Result<Counts> {
             let id = match live {
                 Some(id) => {
                     let _ = db.0.execute(
-                        "UPDATE manga SET key=?, title=?, cover=?, description=?, author=?, artist=?, genres=?, status=?, favorite=?, added_at=?, category_id=?, auto_download=? WHERE id=?",
-                        rusqlite::params![key, title, cover, s(r, "description"), s(r, "author"), s(r, "artist"), s(r, "genres"), s(r, "status"), i(r, "favorite"), i(r, "added_at"), cat, i(r, "auto_download"), id],
+                        "UPDATE manga SET key=?, title=?, cover=?, description=?, author=?, artist=?, genres=?, status=?, favorite=?, added_at=?, category_id=?, auto_download=?, season_number=? WHERE id=?",
+                        rusqlite::params![key, title, cover, s(r, "description"), s(r, "author"), s(r, "artist"), s(r, "genres"), s(r, "status"), i(r, "favorite"), i(r, "added_at"), cat, i(r, "auto_download"), f(r, "season_number"), id],
                     );
                     id
                 }
                 None => {
                     let new_id = db.0.query_row(
-                        "INSERT INTO manga(source,key,title,cover,description,author,artist,genres,status,favorite,added_at,category_id,auto_download) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
-                        rusqlite::params![src, key, title, cover, s(r, "description"), s(r, "author"), s(r, "artist"), s(r, "genres"), s(r, "status"), i(r, "favorite"), i(r, "added_at"), cat, i(r, "auto_download")],
+                        "INSERT INTO manga(source,key,title,cover,description,author,artist,genres,status,favorite,added_at,category_id,auto_download,season_number) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
+                        rusqlite::params![src, key, title, cover, s(r, "description"), s(r, "author"), s(r, "artist"), s(r, "genres"), s(r, "status"), i(r, "favorite"), i(r, "added_at"), cat, i(r, "auto_download"), f(r, "season_number")],
                         |row| row.get::<_, i64>(0),
                     )?;
                     by_key.insert((src.clone(), key.clone()), new_id);
@@ -177,13 +180,14 @@ fn restore_tables(db: &Db, t: &Value) -> Result<Counts> {
             if exists {
                 let _ = db.0.execute(
                     "UPDATE chapter SET name=?, number=?, scanlator=?, date=?, ord=?,
-                     read=MAX(read,?), last_page=MAX(last_page,?), read_at=MAX(read_at,?), bookmark=MAX(bookmark,?) WHERE manga_id=? AND key=?",
-                    rusqlite::params![s(r, "name"), f(r, "number"), s(r, "scanlator"), i(r, "date"), i(r, "ord"), i(r, "read"), i(r, "last_page"), i(r, "read_at"), i(r, "bookmark"), live_manga, ckey],
+                     read=MAX(read,?), last_page=MAX(last_page,?), read_at=MAX(read_at,?), bookmark=MAX(bookmark,?),
+                     progress_secs=MAX(progress_secs,?), duration_secs=MAX(duration_secs,?), filler=?, preview_url=? WHERE manga_id=? AND key=?",
+                    rusqlite::params![s(r, "name"), f(r, "number"), s(r, "scanlator"), i(r, "date"), i(r, "ord"), i(r, "read"), i(r, "last_page"), i(r, "read_at"), i(r, "bookmark"), i(r, "progress_secs"), i(r, "duration_secs"), i(r, "filler"), s(r, "preview_url"), live_manga, ckey],
                 );
             } else {
                 db.0.execute(
-                    "INSERT INTO chapter(manga_id,key,name,number,scanlator,date,ord,read,last_page,read_at,bookmark) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                    rusqlite::params![live_manga, ckey, s(r, "name"), f(r, "number"), s(r, "scanlator"), i(r, "date"), i(r, "ord"), i(r, "read"), i(r, "last_page"), i(r, "read_at"), i(r, "bookmark")],
+                    "INSERT INTO chapter(manga_id,key,name,number,scanlator,date,ord,read,last_page,read_at,bookmark,progress_secs,duration_secs,filler,preview_url) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    rusqlite::params![live_manga, ckey, s(r, "name"), f(r, "number"), s(r, "scanlator"), i(r, "date"), i(r, "ord"), i(r, "read"), i(r, "last_page"), i(r, "read_at"), i(r, "bookmark"), i(r, "progress_secs"), i(r, "duration_secs"), i(r, "filler"), s(r, "preview_url")],
                 )?;
                 counts.chapters += 1;
             }
@@ -220,6 +224,36 @@ pub fn restore_rest(db: &Db, t: &Value, id_map: &HashMap<i64, i64>) {
             let url = s(r, "url");
             if !url.trim().is_empty() {
                 db.set_ln_repo_cache(&url, &s(r, "json"));
+            }
+        }
+    }
+    // Anime repositories/extensions/cache ride along the same way (APK files
+    // are NOT embedded: they re-download from their stored repo/index on
+    // demand, exactly like LN plugin bundles).
+    if let Some(rows) = t["anime_repositories"].as_array() {
+        for r in rows {
+            let url = s(r, "url");
+            if !url.trim().is_empty() {
+                let _ = db.0.execute(
+                    "INSERT INTO anime_repositories(url,enabled,added_at) VALUES(?,?,?) ON CONFLICT(url) DO UPDATE SET enabled=excluded.enabled",
+                    rusqlite::params![url, i(r, "enabled"), i(r, "added_at")],
+                );
+            }
+        }
+    }
+    if let Some(rows) = t["anime_extensions"].as_array() {
+        for r in rows {
+            let pkg = s(r, "pkg");
+            if !pkg.trim().is_empty() {
+                db.upsert_anime_extension(&pkg, &s(r, "name"), &s(r, "lang"), &s(r, "version"), i(r, "code"), &s(r, "apk"), i(r, "nsfw") != 0, &s(r, "repo_url"), &s(r, "sources_json"));
+            }
+        }
+    }
+    if let Some(rows) = t["anime_repo_cache"].as_array() {
+        for r in rows {
+            let url = s(r, "url");
+            if !url.trim().is_empty() {
+                db.set_anime_repo_cache(&url, &s(r, "json"));
             }
         }
     }

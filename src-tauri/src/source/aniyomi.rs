@@ -1,0 +1,339 @@
+//! Client for a Suwayomi-Server anime host (Aniyomi `AnimeSource` APKs).
+//!
+//! Upstream Suwayomi-Server is manga-only today: its GraphQL has no
+//! Anime/Episode/Hoster/Video types and its AndroidCompat loader only
+//! instantiates `CatalogueSource`, so real Aniyomi APKs cannot run yet
+//! (see `anime.md` §5.3/P7). This client targets the anime GraphQL surface
+//! the fork/upstream needs to add — `fetchSourceAnime`,
+//! `fetchAnimeAndEpisodes`, `fetchEpisodeHosters`, `fetchHosterVideos` —
+//! mirroring `suwayomi.rs` so it works unchanged once such a host exists.
+//! Until then every call fails with a clear "no anime host" error instead
+//! of a raw GraphQL type error.
+
+use super::{jstr, ChapterEntry, HosterEntry, Listing, MangaEntry, Source, TrackEntry, TsEntry, VideoEntry};
+use anyhow::{anyhow, Result};
+use serde_json::{json, Value};
+
+pub struct Aniyomi {
+    pub base: String,
+    pub sid: String,
+}
+
+const ANIME_FIELDS: &str = "id title thumbnailUrl backgroundUrl description author artist genre status seasonNumber";
+const EPISODE_FIELDS: &str = "id name episodeNumber filler scanlator uploadDate previewUrl";
+const HOSTER_FIELDS: &str = "hosterUrl hosterName internalData lazy";
+const VIDEO_FIELDS: &str = "videoUrl videoTitle resolution bitrate preferred headers subtitleTracks { url lang } audioTracks { url lang } timestamps { start end name type } mpvArgs ffmpegStreamArgs";
+
+/// `SAnime.status` int → display string (Aniyomi model order).
+pub fn anime_status(n: i64) -> &'static str {
+    match n {
+        1 => "Ongoing",
+        2 => "Completed",
+        3 => "Licensed",
+        4 => "Publishing finished",
+        5 => "Cancelled",
+        6 => "On hiatus",
+        7 => "Upcoming",
+        _ => "",
+    }
+}
+
+fn parse_headers(v: &Value) -> Vec<(String, String)> {
+    // Headers arrive as a list of "Key: value" strings (OkHttp Headers joined).
+    match v {
+        Value::Array(a) => a
+            .iter()
+            .filter_map(|h| jstr(h).split_once(':').map(|(k, val)| (k.trim().to_string(), val.trim().to_string())))
+            .collect(),
+        Value::Object(o) => o.iter().map(|(k, val)| (k.clone(), jstr(val))).collect(),
+        _ => vec![],
+    }
+}
+
+fn parse_args(v: &Value) -> Vec<(String, String)> {
+    // mpvArgs/ffmpeg args arrive as flat [k, v, k, v, …] lists or {k: v} maps.
+    match v {
+        Value::Array(a) => {
+            let mut out = vec![];
+            let mut it = a.iter();
+            while let (Some(k), Some(val)) = (it.next(), it.next()) {
+                out.push((jstr(k), jstr(val)));
+            }
+            out
+        }
+        Value::Object(o) => o.iter().map(|(k, val)| (k.clone(), jstr(val))).collect(),
+        _ => vec![],
+    }
+}
+
+fn parse_tracks(v: &Value) -> Vec<TrackEntry> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .map(|t| TrackEntry { url: jstr(&t["url"]), lang: jstr(&t["lang"]), title: jstr(&t["title"]) })
+        .collect()
+}
+
+pub fn parse_video(v: &Value) -> VideoEntry {
+    VideoEntry {
+        url: jstr(&v["videoUrl"]),
+        title: jstr(&v["videoTitle"]),
+        resolution: v["resolution"].as_i64().unwrap_or(0),
+        headers: parse_headers(&v["headers"]),
+        preferred: v["preferred"].as_bool().unwrap_or(false),
+        subtitle_tracks: parse_tracks(&v["subtitleTracks"]),
+        audio_tracks: parse_tracks(&v["audioTracks"]),
+        timestamps: v["timestamps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|t| TsEntry { start: t["start"].as_i64().unwrap_or(0), end: t["end"].as_i64().unwrap_or(0), name: jstr(&t["name"]), kind: jstr(&t["type"]) })
+            .collect(),
+        mpv_args: parse_args(&v["mpvArgs"]),
+        ffmpeg_args: parse_args(&v["ffmpegStreamArgs"]),
+    }
+}
+
+pub fn parse_hoster(v: &Value) -> HosterEntry {
+    let videos = if v["videoList"].is_array() {
+        Some(v["videoList"].as_array().into_iter().flatten().map(parse_video).collect())
+    } else {
+        None
+    };
+    HosterEntry {
+        url: jstr(&v["hosterUrl"]),
+        name: jstr(&v["hosterName"]),
+        internal_data: jstr(&v["internalData"]),
+        lazy: v["lazy"].as_bool().unwrap_or(false),
+        videos,
+    }
+}
+
+pub fn parse_anime(base: &str, a: &Value) -> MangaEntry {
+    let status = a["status"].as_i64().map(anime_status).unwrap_or("");
+    let cover = a["thumbnailUrl"].as_str().filter(|s| !s.is_empty()).map(|u| super::suwayomi::abs_url(base, u));
+    MangaEntry {
+        key: jstr(&a["id"]),
+        title: jstr(&a["title"]),
+        cover,
+        description: jstr(&a["description"]),
+        author: jstr(&a["author"]),
+        artist: jstr(&a["artist"]),
+        genres: a["genre"].as_array().into_iter().flatten().map(jstr).collect(),
+        status: status.to_string(),
+        related: vec![],
+        season_number: a["seasonNumber"].as_f64().unwrap_or(-1.0),
+    }
+}
+
+impl Aniyomi {
+    pub fn new(base: &str, sid: &str) -> Self {
+        Self { base: super::suwayomi::norm(base), sid: sid.to_string() }
+    }
+
+    fn err_no_host(e: anyhow::Error) -> anyhow::Error {
+        let msg = e.to_string();
+        if msg.contains("fetchSourceAnime") || msg.contains("fetchAnimeAndEpisodes") || msg.contains("Cannot query") || msg.contains("Unknown") {
+            anyhow!("this Suwayomi server has no anime host yet (upstream is manga-only) — anime APK extensions need a server with AnimeSource support. ({msg})")
+        } else {
+            e
+        }
+    }
+
+    fn list(&self, kind: &str, page: u32, query: Option<&str>) -> Result<Listing> {
+        let d = super::suwayomi::gql(
+            &self.base,
+            &format!("mutation($s: LongString!, $t: FetchSourceAnimeType!, $p: Int!, $q: String) {{ fetchSourceAnime(input: {{ source: $s, type: $t, page: $p, query: $q }}) {{ hasNextPage animes {{ {ANIME_FIELDS} }} }} }}"),
+            json!({ "s": self.sid, "t": kind, "p": page.max(1), "q": query }),
+        )
+        .map_err(Self::err_no_host)?;
+        let r = &d["fetchSourceAnime"];
+        Ok((
+            r["animes"].as_array().into_iter().flatten().map(|a| parse_anime(&self.base, a)).collect(),
+            r["hasNextPage"].as_bool().unwrap_or(false),
+        ))
+    }
+
+    fn id(key: &str) -> Result<i64> {
+        key.parse::<i64>().map_err(|_| anyhow!("bad id {key}"))
+    }
+
+    /// Anime sources a server with an anime host reports. Errors (upstream
+    /// Suwayomi has no such query) just yield an empty list via the caller.
+    pub fn list_server_sources(base: &str) -> Result<Vec<super::SourceInfo>> {
+        let d = super::suwayomi::gql(base, "{ animeSources { nodes { id name lang supportsLatest contentWarning } } }", json!({}))?;
+        Ok(d["animeSources"]["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|s| {
+                let lang = jstr(&s["lang"]);
+                super::SourceInfo {
+                    id: format!("anime:{}", jstr(&s["id"])),
+                    name: jstr(&s["name"]),
+                    lang: if lang == "localsourcelang" { "local".into() } else { lang },
+                    latest: s["supportsLatest"].as_bool().unwrap_or(false),
+                    nsfw: s["contentWarning"] == "NSFW",
+                    ext_pkg: String::new(),
+                }
+            })
+            .collect())
+    }
+}
+
+
+impl Source for Aniyomi {
+    fn popular(&self, page: u32) -> Result<Listing> {
+        self.list("POPULAR", page, None)
+    }
+    fn latest(&self, page: u32) -> Result<Listing> {
+        self.list("LATEST", page, None)
+    }
+    fn search(&self, q: &str, page: u32) -> Result<Listing> {
+        self.list("SEARCH", page, Some(q))
+    }
+    fn details(&self, key: &str) -> Result<MangaEntry> {
+        let d = super::suwayomi::gql(
+            &self.base,
+            &format!("mutation($id: Int!) {{ fetchAnimeAndEpisodes(input: {{ id: $id, fetchAnime: true, fetchEpisodes: false }}) {{ anime {{ {ANIME_FIELDS} }} }} }}"),
+            json!({ "id": Self::id(key)? }),
+        )
+        .map_err(Self::err_no_host)?;
+        Ok(parse_anime(&self.base, &d["fetchAnimeAndEpisodes"]["anime"]))
+    }
+    fn resolve_by_title(&self, title: &str) -> Result<Option<MangaEntry>> {
+        let (items, _) = self.list("SEARCH", 1, Some(title))?;
+        let want = crate::downloads::valid_filename(title.trim()).to_lowercase();
+        for e in items {
+            if crate::downloads::valid_filename(&e.title).to_lowercase() == want {
+                return Ok(Some(e));
+            }
+        }
+        Ok(None)
+    }
+    fn chapters(&self, key: &str) -> Result<Vec<ChapterEntry>> {
+        let d = super::suwayomi::gql(
+            &self.base,
+            &format!("mutation($id: Int!) {{ fetchAnimeAndEpisodes(input: {{ id: $id, fetchAnime: false, fetchEpisodes: true }}) {{ episodes {{ {EPISODE_FIELDS} sourceOrder }} }} }}"),
+            json!({ "id": Self::id(key)? }),
+        )
+        .map_err(Self::err_no_host)?;
+        let mut out: Vec<(i64, ChapterEntry)> = d["fetchAnimeAndEpisodes"]["episodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|e| {
+                (
+                    e["sourceOrder"].as_i64().unwrap_or(0),
+                    ChapterEntry {
+                        key: jstr(&e["id"]),
+                        name: jstr(&e["name"]),
+                        number: e["episodeNumber"].as_f64().unwrap_or(-1.0),
+                        scanlator: jstr(&e["scanlator"]),
+                        date: e["uploadDate"].as_i64().unwrap_or(0) / 1000,
+                        page: String::new(),
+                        filler: e["filler"].as_bool().unwrap_or(false),
+                        preview_url: jstr(&e["previewUrl"]),
+                    },
+                )
+            })
+            .collect();
+        out.sort_by(|a, b| b.0.cmp(&a.0)); // highest source order = newest first
+        Ok(out.into_iter().map(|x| x.1).collect())
+    }
+    fn pages(&self, _manga_key: &str, _chapter_key: &str) -> Result<Vec<String>> {
+        Err(anyhow!("video source — use hosters/videos"))
+    }
+    fn is_video(&self) -> bool {
+        true
+    }
+    fn hosters(&self, _manga_key: &str, chapter_key: &str) -> Result<Vec<HosterEntry>> {
+        let d = super::suwayomi::gql(
+            &self.base,
+            &format!("mutation($e: Int!) {{ fetchEpisodeHosters(input: {{ episodeId: $e }}) {{ hosters {{ {HOSTER_FIELDS} }} }} }}"),
+            json!({ "e": Self::id(chapter_key)? }),
+        )
+        .map_err(Self::err_no_host)?;
+        Ok(d["fetchEpisodeHosters"]["hosters"].as_array().into_iter().flatten().map(parse_hoster).collect())
+    }
+    fn videos(&self, hoster: &HosterEntry) -> Result<Vec<VideoEntry>> {
+        if let Some(v) = &hoster.videos {
+            return Ok(v.clone());
+        }
+        let d = super::suwayomi::gql(
+            &self.base,
+            &format!("mutation($s: LongString!, $u: String!, $d: String!) {{ fetchHosterVideos(input: {{ source: $s, hosterUrl: $u, internalData: $d }}) {{ videos {{ {VIDEO_FIELDS} }} }} }}"),
+            json!({ "s": self.sid, "u": hoster.url, "d": hoster.internal_data }),
+        )
+        .map_err(Self::err_no_host)?;
+        Ok(d["fetchHosterVideos"]["videos"].as_array().into_iter().flatten().map(parse_video).collect())
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anime_status_ints() {
+        assert_eq!(anime_status(1), "Ongoing");
+        assert_eq!(anime_status(2), "Completed");
+        assert_eq!(anime_status(99), "");
+    }
+
+    #[test]
+    fn canned_hoster_video_mapping() {
+        let h = serde_json::json!({
+            "hosterUrl": "https://embed.example/e/1",
+            "hosterName": "VidCloud",
+            "internalData": "opaque-123",
+            "lazy": true
+        });
+        let hoster = parse_hoster(&h);
+        assert_eq!(hoster.name, "VidCloud");
+        assert_eq!(hoster.internal_data, "opaque-123");
+        assert!(hoster.lazy);
+        assert!(hoster.videos.is_none());
+
+        let v = serde_json::json!({
+            "videoUrl": "https://cdn.example/1080.m3u8",
+            "videoTitle": "1080p",
+            "resolution": 1080,
+            "preferred": true,
+            "headers": ["Referer: https://embed.example/", "User-Agent: TachiPi/0.1"],
+            "subtitleTracks": [{"url": "https://cdn.example/en.vtt", "lang": "en"}],
+            "audioTracks": [],
+            "timestamps": [{"start": 0, "end": 90, "name": "OP", "type": "Opening"}],
+            "mpvArgs": ["hr-seek", "yes", "script", "/tmp/evil.lua"],
+            "ffmpegStreamArgs": ["-c:s", "srt"]
+        });
+        let video = parse_video(&v);
+        assert_eq!(video.url, "https://cdn.example/1080.m3u8");
+        assert_eq!(video.resolution, 1080);
+        assert!(video.preferred);
+        assert_eq!(video.headers, vec![("Referer".into(), "https://embed.example/".into()), ("User-Agent".into(), "TachiPi/0.1".into())]);
+        assert_eq!(video.subtitle_tracks.len(), 1);
+        assert_eq!(video.timestamps[0].kind, "Opening");
+        // Raw args stay raw here (flattened [k, v, k, v] → 2 pairs);
+        // filtering happens at play/download time and drops `script`.
+        assert_eq!(video.mpv_args.len(), 2);
+        assert_eq!(video.mpv_args[0], ("hr-seek".to_string(), "yes".to_string()));
+        assert_eq!(crate::source::filter_mpv_args(&video.mpv_args).len(), 1);
+    }
+
+    #[test]
+    fn anime_entry_mapping() {
+        let a = serde_json::json!({
+            "id": "42", "title": "Frieren", "thumbnailUrl": "/api/v1/anime/42/thumbnail",
+            "status": 1, "genre": ["Adventure", "Drama"], "seasonNumber": 1.0
+        });
+        let e = parse_anime("http://127.0.0.1:4567", &a);
+        assert_eq!(e.key, "42");
+        assert_eq!(e.status, "Ongoing");
+        assert_eq!(e.genres, vec!["Adventure".to_string(), "Drama".to_string()]);
+        assert_eq!(e.cover.as_deref(), Some("http://127.0.0.1:4567/api/v1/anime/42/thumbnail"));
+        assert_eq!(e.season_number, 1.0);
+    }
+}
+

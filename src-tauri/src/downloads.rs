@@ -137,6 +137,16 @@ pub fn local_video(path: &Path) -> Option<PathBuf> {
         .map(|n| path.join(n))
 }
 
+fn subtitle_ext(url: &str) -> String {
+    let path = url.split('?').next().unwrap_or(url).to_lowercase();
+    for e in ["ass", "srt", "vtt", "ssa"] {
+        if path.ends_with(&format!(".{e}")) {
+            return e.to_string();
+        }
+    }
+    "srt".to_string()
+}
+
 /// Downloads one novel chapter: sanitised HTML → `<mdir>/<dirname>_tmp/chapter.html`, then rename.
 pub fn download_text_chapter(html: &str, mdir: &Path, dirname: &str, prog: &Progress) -> Result<()> {
     prog.total.store(1, AO::SeqCst);
@@ -188,6 +198,14 @@ pub fn download_episode(ffmpeg: &Path, video: &crate::source::VideoEntry, mdir: 
     for (k, v) in &video.headers {
         cmd.arg("-headers").arg(format!("{k}: {v}\r\n"));
     }
+    // Extension-supplied ffmpeg args (Aniyomi `ffmpegStreamArgs`), filtered:
+    // never let them override the input/output path or inject filters.
+    for (k, v) in crate::source::filter_ffmpeg_args(&video.ffmpeg_args) {
+        cmd.arg(&k);
+        if !v.is_empty() {
+            cmd.arg(&v);
+        }
+    }
     cmd.arg("-c").arg("copy").arg("-progress").arg("pipe:2").arg(&out);
     cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
     #[cfg(windows)]
@@ -222,7 +240,21 @@ pub fn download_episode(ffmpeg: &Path, video: &crate::source::VideoEntry, mdir: 
         return Err(anyhow!("cancelled"));
     }
     prog.done.store(100, AO::SeqCst);
-    let _ = out.parent();
+    // Subtitle sidecars next to the video (Aniyomi downloads keep subs beside
+    // the episode file so offline mpv picks them up by name/lang).
+    for t in &video.subtitle_tracks {
+        if t.url.trim().is_empty() {
+            continue;
+        }
+        let lang = if t.lang.trim().is_empty() { "sub".to_string() } else { t.lang.trim().to_string() };
+        let ext = subtitle_ext(&t.url);
+        let dest_sub = tmp.join(format!("episode.{lang}.{ext}"));
+        if let Ok(bytes) = crate::source::client().get(&t.url).send().and_then(|r| r.error_for_status()).and_then(|r| r.bytes()) {
+            if !bytes.is_empty() {
+                let _ = std::fs::write(&dest_sub, &bytes);
+            }
+        }
+    }
     let dest = mdir.join(dirname);
     if dest.exists() {
         std::fs::remove_dir_all(&dest)?;

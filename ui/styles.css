@@ -261,10 +261,14 @@ strong { font-weight: 650; }
 .novel-text blockquote { border-left: 3px solid var(--border); margin: 1em 0; padding-left: 14px; color: var(--muted); }
 .novel-text table { border-collapse: collapse; margin: 1em auto; }
 .novel-text td, .novel-text th { border: 1px solid var(--border); padding: 6px 10px; }
-/* Anime player host + chrome */
+/* Anime player host + chrome: follows the theme tokens like every other
+   reader (no hard-coded blacks — the video content itself stays as-is). */
 .player-stage { display: flex; flex-direction: column; }
-.player-host { flex: 1; min-height: 0; background: #000; }
-.player-chrome { display: flex; align-items: center; gap: 10px; padding: 10px 14px; background: #0a0a0a; border-top: 1px solid #222; color: #f5f5f5; flex-wrap: wrap; }
+.player-host { flex: 1; min-height: 0; background: var(--bg); }
+.player-chrome { display: flex; align-items: center; gap: 10px; padding: 10px 14px; background: var(--bg-2); border-top: 1px solid var(--border); color: var(--text); flex-wrap: wrap; }
+/* Aniyomi hoster/quality pickers + episode preview thumbnails */
+.player-picker { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 14px; background: var(--bg-2); border-top: 1px solid var(--border); }
+.ep-preview { width: 72px; height: 40px; object-fit: cover; border-radius: 6px; margin-left: 8px; vertical-align: middle; }
 input[type="text"], input[type="password"], input[type="search"], input[type="number"], select, textarea {
   background: var(--panel); border: 1px solid var(--border); color: var(--text); border-radius: 10px;
   padding: 8px 12px; font-size: 13.5px; outline: none; transition: border-color .15s, box-shadow .15s; }
@@ -470,25 +474,37 @@ img.cover-broken { display: none !important; }
 /* Disabled buttons don't show tooltips — wrap carries the title instead. */
 .btn-wrap-disabled { display: inline-flex; cursor: not-allowed; }
 .chapter-row.read .row-title { color: var(--faint); font-weight: 500; }
-.chapter-row .row-title { cursor: pointer; }
+.chapter-row { cursor: pointer; }
+.chapter-row:focus-visible { outline: 2px solid var(--accent-2); outline-offset: -2px; }
 .section-title { font-size: 16px; font-weight: 700; margin: 20px 0 10px; display: flex; align-items: center; gap: 10px; }
 
 
 /* ---------- reader ---------- */
-#view-reader { padding: 0; overflow: hidden; background: #000; }
-[data-theme="light"] #view-reader { background: #111; }
-.reader-bar { display: flex; align-items: center; gap: 10px; padding: 10px 16px; background: #0a0a0a;
-  border-bottom: 1px solid #222; color: #f5f5f5; flex-wrap: wrap; }
-.reader-bar .btn { background: #1a1a1a; border-color: #2c2c2c; color: #f5f5f5; }
-.reader-bar .btn:hover { background: #262626; }
-.reader-bar .btn.on { background: linear-gradient(135deg, rgba(249,231,159,.28), rgba(212,175,55,.16) 55%, rgba(184,134,11,.24)); color: #f3d67b; border-color: rgba(212,175,55,.55); }
+/* Flex column: bar (auto height, may wrap) + progressbar + stage (flex:1,
+   min-height:0). The old layout pinned the stage at a hard-coded top:52px,
+   so a wrapped two-line bar (novel Font/Width inputs!) overlapped the top
+   of the text and the stage read as unscrollable. */
+#view-reader { padding: 0; overflow: hidden; background: var(--bg); }
+#view-reader.active { display: flex; flex-direction: column; }
+#view-reader .reader-bar { flex: 0 0 auto; }
+#view-reader .reader-progressbar { flex: 0 0 auto; }
+.reader-bar { display: flex; align-items: center; gap: 10px; padding: 10px 16px; background: var(--bg-2);
+  border-bottom: 1px solid var(--border); color: var(--text); flex-wrap: wrap; }
+.reader-bar .btn { background: var(--panel); border-color: var(--border); color: var(--text); }
+.reader-bar .btn:hover { background: var(--panel-2); }
+.reader-bar .btn.on { background: linear-gradient(135deg, rgba(249,231,159,.28), rgba(212,175,55,.16) 55%, rgba(184,134,11,.24)); color: var(--gold-text); border-color: rgba(212,175,55,.55); }
+/* Reader toggles (RTL / two-pages): full-strength text like the rest of the
+   bar — `--muted` washed out in light mode — and a checkbox that follows the
+   theme accent instead of the dark-token box. */
+.reader-bar .chk { color: var(--text); font-weight: 600; }
+.reader-bar .chk input { accent-color: var(--gold-text); }
 .reader-bar .btn.on .ic { fill: url(#goldGrad); }
 /* Centered group: prev chapter | "Title — Chapter · page" | next chapter. */
 .reader-center { display: flex; align-items: center; gap: 10px; flex: 1; justify-content: center; min-width: 0; }
 .reader-title { font-weight: 700; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.reader-page-ind { color: #9aa3b8; font-size: 12.5px; font-variant-numeric: tabular-nums; }
-.reader-stage { position: absolute; top: 52px; bottom: 0; left: 0; right: 0; overflow: hidden; }
-.reader-stage.webtoon { overflow-y: auto; }
+.reader-page-ind { color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.reader-stage { position: relative; flex: 1; min-height: 0; overflow: hidden; }
+.reader-stage.webtoon, .reader-stage.novel-stage { overflow-y: auto; overscroll-behavior: contain; }
 .paged-wrap { display: flex; align-items: center; justify-content: center; gap: 0; height: 100%; padding: 14px; position: relative; }
 .paged-wrap img { max-height: 100%; max-width: 100%; object-fit: contain; border-radius: 4px; box-shadow: 0 10px 40px rgba(0,0,0,.5); }
 .paged-wrap img.side { max-width: 49%; }
@@ -501,9 +517,9 @@ img.cover-broken { display: none !important; }
 .webtoon-col { display: flex; flex-direction: column; align-items: center; padding: 10px 0 30px; }
 .webtoon-col img { width: min(820px, 94%); display: block; }
 .reader-loading, .reader-error { position: absolute; inset: 0; display: flex; flex-direction: column; gap: 14px;
-  align-items: center; justify-content: center; color: #c9c2ae; }
-.reader-error { color: #fca5a5; }
-.reader-progressbar { height: 3px; background: rgba(255,255,255,.12); }
+  align-items: center; justify-content: center; color: var(--muted); }
+.reader-error { color: var(--bad); }
+.reader-progressbar { height: 3px; background: var(--panel-2); }
 .reader-progressbar > div { height: 100%; background: var(--gold); transition: width .25s; }
 /* RTL paged mode: the bar fills from the right edge (reading starts right). */
 .reader-progressbar.rtl > div { margin-left: auto; }

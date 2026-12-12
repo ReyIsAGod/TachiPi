@@ -12,8 +12,8 @@ impl Db {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(
             "PRAGMA foreign_keys=ON;
-             CREATE TABLE manga(id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, description TEXT DEFAULT '', author TEXT DEFAULT '', artist TEXT DEFAULT '', genres TEXT DEFAULT '', status TEXT DEFAULT '', favorite INTEGER DEFAULT 0, added_at INTEGER DEFAULT 0, category_id INTEGER DEFAULT 0, auto_download INTEGER DEFAULT 1, hidden INTEGER DEFAULT 0, lib_order INTEGER DEFAULT 0, UNIQUE(source,key));
-             CREATE TABLE chapter(id INTEGER PRIMARY KEY, manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, key TEXT NOT NULL, name TEXT NOT NULL, number REAL DEFAULT -1, scanlator TEXT DEFAULT '', date INTEGER DEFAULT 0, ord INTEGER DEFAULT 0, read INTEGER DEFAULT 0, last_page INTEGER DEFAULT 0, read_at INTEGER DEFAULT 0, bookmark INTEGER DEFAULT 0, first_seen INTEGER DEFAULT 0, progress_secs INTEGER DEFAULT 0, duration_secs INTEGER DEFAULT 0, UNIQUE(manga_id,key));
+             CREATE TABLE manga(id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, description TEXT DEFAULT '', author TEXT DEFAULT '', artist TEXT DEFAULT '', genres TEXT DEFAULT '', status TEXT DEFAULT '', favorite INTEGER DEFAULT 0, added_at INTEGER DEFAULT 0, category_id INTEGER DEFAULT 0, auto_download INTEGER DEFAULT 1, hidden INTEGER DEFAULT 0, lib_order INTEGER DEFAULT 0, season_number REAL DEFAULT -1, UNIQUE(source,key));
+             CREATE TABLE chapter(id INTEGER PRIMARY KEY, manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, key TEXT NOT NULL, name TEXT NOT NULL, number REAL DEFAULT -1, scanlator TEXT DEFAULT '', date INTEGER DEFAULT 0, ord INTEGER DEFAULT 0, read INTEGER DEFAULT 0, last_page INTEGER DEFAULT 0, read_at INTEGER DEFAULT 0, bookmark INTEGER DEFAULT 0, first_seen INTEGER DEFAULT 0, progress_secs INTEGER DEFAULT 0, duration_secs INTEGER DEFAULT 0, filler INTEGER DEFAULT 0, preview_url TEXT DEFAULT '', UNIQUE(manga_id,key));
              CREATE TABLE category(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, sort_order INTEGER DEFAULT 0);
              CREATE TABLE settings(k TEXT PRIMARY KEY, v TEXT);
              CREATE TABLE manga_reader(manga_id INTEGER PRIMARY KEY REFERENCES manga(id) ON DELETE CASCADE, mode TEXT NOT NULL, rtl INTEGER NOT NULL, dual INTEGER NOT NULL);
@@ -24,6 +24,9 @@ impl Db {
              CREATE TABLE IF NOT EXISTS ln_repositories(url TEXT PRIMARY KEY, enabled INTEGER DEFAULT 1, added_at INTEGER DEFAULT 0);
              CREATE TABLE IF NOT EXISTS ln_repo_cache(url TEXT PRIMARY KEY, json TEXT, fetched_at INTEGER DEFAULT 0);
              CREATE TABLE IF NOT EXISTS ln_plugins(id TEXT PRIMARY KEY, name TEXT, site TEXT, lang TEXT, version TEXT, url TEXT, icon_url TEXT, custom_js TEXT, custom_css TEXT, repo_url TEXT, installed_at INTEGER DEFAULT 0);
+              CREATE TABLE IF NOT EXISTS anime_repositories(url TEXT PRIMARY KEY, enabled INTEGER DEFAULT 1, added_at INTEGER DEFAULT 0);
+              CREATE TABLE IF NOT EXISTS anime_repo_cache(url TEXT PRIMARY KEY, json TEXT, fetched_at INTEGER DEFAULT 0);
+              CREATE TABLE IF NOT EXISTS anime_extensions(pkg TEXT PRIMARY KEY, name TEXT, lang TEXT, version TEXT, code INTEGER DEFAULT 0, apk TEXT, nsfw INTEGER DEFAULT 0, repo_url TEXT, sources_json TEXT, installed_at INTEGER DEFAULT 0);
              CREATE TABLE IF NOT EXISTS sync_ts(kind TEXT NOT NULL, entity TEXT NOT NULL, field TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY(kind,entity,field));
              CREATE TABLE IF NOT EXISTS sync_tombs(kind TEXT NOT NULL, entity TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY(kind,entity));",
         )
@@ -59,6 +62,8 @@ pub struct Manga {
     /// Stored ", "-joined related-series titles; "" = none known. Kept tolerant
     /// (missing column reads as "") so minimal test schemas keep working.
     pub related: String,
+    /// `SAnime.season_number` (Aniyomi); -1 = none / not anime. Tolerant read.
+    pub season_number: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -100,6 +105,10 @@ pub struct Chapter {
     pub progress_secs: i64,
     /// Episode runtime in seconds; 0 = unknown.
     pub duration_secs: i64,
+    /// Aniyomi `SEpisode.fillermark`; false for manga/novel rows.
+    pub filler: bool,
+    /// Aniyomi `SEpisode.preview_url`; "" = none.
+    pub preview_url: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -339,10 +348,14 @@ impl Db {
         if !has_related {
             c.execute("ALTER TABLE manga ADD COLUMN related TEXT DEFAULT ''", [])?;
         }
-        // anime episode progress (seconds watched + runtime), additive like the rest
+        // anime episode progress (seconds watched + runtime) + Aniyomi episode
+        // metadata (filler mark, preview thumbnail, season number), additive
         for (table, col, ddl) in [
             ("chapter", "progress_secs", "ALTER TABLE chapter ADD COLUMN progress_secs INTEGER DEFAULT 0"),
             ("chapter", "duration_secs", "ALTER TABLE chapter ADD COLUMN duration_secs INTEGER DEFAULT 0"),
+            ("chapter", "filler", "ALTER TABLE chapter ADD COLUMN filler INTEGER DEFAULT 0"),
+            ("chapter", "preview_url", "ALTER TABLE chapter ADD COLUMN preview_url TEXT DEFAULT ''"),
+            ("manga", "season_number", "ALTER TABLE manga ADD COLUMN season_number REAL DEFAULT -1"),
         ] {
             let has: bool = c
                 .prepare(&format!("PRAGMA table_info({table})"))
@@ -366,9 +379,20 @@ impl Db {
                repo_url TEXT, installed_at INTEGER DEFAULT 0);
              CREATE TABLE IF NOT EXISTS novel_reader(
                manga_id INTEGER PRIMARY KEY REFERENCES manga(id) ON DELETE CASCADE,
-               font_size INTEGER DEFAULT 0, line_height REAL DEFAULT 0, width INTEGER DEFAULT 0);",
+               font_size INTEGER DEFAULT 0, line_height REAL DEFAULT 0, width INTEGER DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS anime_repositories(
+               url TEXT PRIMARY KEY, enabled INTEGER DEFAULT 1, added_at INTEGER DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS anime_repo_cache(
+               url TEXT PRIMARY KEY, json TEXT, fetched_at INTEGER DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS anime_extensions(
+               pkg TEXT PRIMARY KEY, name TEXT, lang TEXT, version TEXT, code INTEGER DEFAULT 0,
+               apk TEXT, nsfw INTEGER DEFAULT 0, repo_url TEXT, sources_json TEXT, installed_at INTEGER DEFAULT 0);",
         )?;
         let db = Self(c);
+        // Built-in kind default shelves ("Default comics" is id 0; light
+        // novels and anime each get their own). Seeded here (idempotent) and
+        // existing novel/anime series still on shelf 0 are moved onto theirs.
+        db.ensure_default_kind_shelves();
         // Collapse any series that was stored twice under different source keys
         // (Suwayomi hands out a new internal id on each uncached fetch).
         db.dedupe_manga();
@@ -421,6 +445,7 @@ impl Db {
             status: r.get(9)?, favorite: r.get::<_, i64>(10)? != 0,
             hidden: r.get::<_, i64>(11).unwrap_or(0) != 0,
             related: r.get::<_, String>(12).unwrap_or_default(),
+            season_number: r.get::<_, f64>(13).unwrap_or(-1.0),
         })
     }
 
@@ -433,6 +458,15 @@ impl Db {
             .prepare("PRAGMA table_info(manga)")
             .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(1)).map(|it| it.filter_map(|r| r.ok()).collect::<Vec<_>>()))
             .map(|names| names.iter().any(|n| n == "hidden"))
+            .unwrap_or(false)
+    }
+
+    /// Does this database have the `season_number` column? (Same tolerance as above.)
+    fn has_season_column(&self) -> bool {
+        self.0
+            .prepare("PRAGMA table_info(manga)")
+            .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(1)).map(|it| it.filter_map(|r| r.ok()).collect::<Vec<_>>()))
+            .map(|names| names.iter().any(|n| n == "season_number"))
             .unwrap_or(false)
     }
 
@@ -457,7 +491,8 @@ impl Db {
     pub fn all_manga(&self) -> Vec<Manga> {
         let hidden_expr = if self.has_hidden_column() { "hidden" } else { "0 AS hidden" };
         let related_expr = if self.has_related_column() { "COALESCE(related,'')" } else { "'' AS related" };
-        let sql = format!("SELECT id,source,key,title,cover,description,author,artist,genres,status,favorite,{hidden_expr},{related_expr} FROM manga ORDER BY id ASC");
+        let season_expr = if self.has_season_column() { "COALESCE(season_number,-1)" } else { "-1 AS season_number" };
+        let sql = format!("SELECT id,source,key,title,cover,description,author,artist,genres,status,favorite,{hidden_expr},{related_expr},{season_expr} FROM manga ORDER BY id ASC");
         let mut st = match self.0.prepare(&sql) {
             Ok(s) => s,
             Err(_) => return vec![],
@@ -590,6 +625,9 @@ impl Db {
                 "UPDATE manga SET key=?, title=?, cover=COALESCE(?,cover) WHERE id=?",
                 params![m.key, m.title, m.cover, id],
             );
+            if m.season_number >= 0.0 && self.has_season_column() {
+                let _ = self.0.execute("UPDATE manga SET season_number=? WHERE id=?", params![m.season_number, id]);
+            }
             return Ok(id);
         }
         Ok(self.0.query_row(
@@ -614,6 +652,13 @@ impl Db {
             let joined = m.related.join(", ");
             let _ = self.0.execute("UPDATE manga SET related=? WHERE id=?", params![joined, id]);
         }
+        // Season number (anime): -1 means "not carried by this fetch" for
+        // non-anime entries, but a details fetch from an anime host always
+        // carries a real season (or -1 for unseasoned). Only overwrite when
+        // the value is a real season to avoid wiping on plain existence.
+        if m.season_number >= 0.0 && self.has_season_column() {
+            let _ = self.0.execute("UPDATE manga SET season_number=? WHERE id=?", params![m.season_number, id]);
+        }
     }
 
     pub fn set_favorite(&self, id: i64, fav: bool) {
@@ -623,6 +668,14 @@ impl Db {
             params![fav as i64, if fav { t } else { 0 }, id],
         );
         if let Some(m) = self.manga(id) {
+            // Fresh library additions land on their kind's default shelf when
+            // they're still on the built-in manga shelf (0): novels → "Default
+            // Light Novels", anime → "Default Anime".
+            if fav && self.manga_category(id) == 0 {
+                if let Some(cat) = self.default_shelf_for_kind(crate::source::kind_of(&m.source)) {
+                    self.set_manga_category(id, cat);
+                }
+            }
             self.sync_set_ts(&crate::syncdoc::canonical_id(&m.source, &m.title), "lib", t);
             if !fav {
                 self.sync_add_tomb(&crate::syncdoc::canonical_id(&m.source, &m.title), t);
@@ -633,7 +686,8 @@ impl Db {
     pub fn manga(&self, id: i64) -> Option<Manga> {
         let hidden_expr = if self.has_hidden_column() { "hidden" } else { "0 AS hidden" };
         let related_expr = if self.has_related_column() { "COALESCE(related,'')" } else { "'' AS related" };
-        let sql = format!("SELECT id,source,key,title,cover,description,author,artist,genres,status,favorite,{hidden_expr},{related_expr} FROM manga WHERE id=?");
+        let season_expr = if self.has_season_column() { "COALESCE(season_number,-1)" } else { "-1 AS season_number" };
+        let sql = format!("SELECT id,source,key,title,cover,description,author,artist,genres,status,favorite,{hidden_expr},{related_expr},{season_expr} FROM manga WHERE id=?");
         self.0
             .query_row(
                 &sql,
@@ -801,15 +855,32 @@ impl Db {
             .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(1)).map(|it| it.filter_map(|r| r.ok()).collect::<Vec<_>>()))
             .map(|names| names.iter().any(|n| n == "first_seen"))
             .unwrap_or(false);
+        let stamp_meta = self.has_episode_meta_columns();
         let tx = self.0.unchecked_transaction()?;
         let t = now();
         for (i, c) in chs.iter().enumerate() {
-            if stamp_seen {
+            if stamp_seen && stamp_meta {
+                tx.execute(
+                    "INSERT INTO chapter(manga_id,key,name,number,scanlator,date,ord,first_seen,filler,preview_url) VALUES(?,?,?,?,?,?,?,?,?,?)
+                     ON CONFLICT(manga_id,key) DO UPDATE SET name=excluded.name, number=excluded.number,
+                       scanlator=excluded.scanlator, date=excluded.date, ord=excluded.ord,
+                       filler=excluded.filler, preview_url=excluded.preview_url",
+                    params![manga_id, c.key, c.name, c.number, c.scanlator, c.date, i as i64, t, c.filler as i64, c.preview_url],
+                )?;
+            } else if stamp_seen {
                 tx.execute(
                     "INSERT INTO chapter(manga_id,key,name,number,scanlator,date,ord,first_seen) VALUES(?,?,?,?,?,?,?,?)
                      ON CONFLICT(manga_id,key) DO UPDATE SET name=excluded.name, number=excluded.number,
                        scanlator=excluded.scanlator, date=excluded.date, ord=excluded.ord",
                     params![manga_id, c.key, c.name, c.number, c.scanlator, c.date, i as i64, t],
+                )?;
+            } else if stamp_meta {
+                tx.execute(
+                    "INSERT INTO chapter(manga_id,key,name,number,scanlator,date,ord,filler,preview_url) VALUES(?,?,?,?,?,?,?,?,?)
+                     ON CONFLICT(manga_id,key) DO UPDATE SET name=excluded.name, number=excluded.number,
+                       scanlator=excluded.scanlator, date=excluded.date, ord=excluded.ord,
+                       filler=excluded.filler, preview_url=excluded.preview_url",
+                    params![manga_id, c.key, c.name, c.number, c.scanlator, c.date, i as i64, c.filler as i64, c.preview_url],
                 )?;
             } else {
                 tx.execute(
@@ -842,18 +913,33 @@ impl Db {
             .unwrap_or(false)
     }
 
-    fn chapter_exprs(&self) -> (String, String) {
-        if self.has_episode_progress_columns() {
-            ("COALESCE(progress_secs,0)".into(), "COALESCE(duration_secs,0)".into())
+    /// Aniyomi episode columns (`filler`, `preview_url`) present? Tolerant like above.
+    fn has_episode_meta_columns(&self) -> bool {
+        self.0
+            .prepare("PRAGMA table_info(chapter)")
+            .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(1)).map(|it| it.filter_map(|r| r.ok()).collect::<Vec<_>>()))
+            .map(|names| names.iter().any(|n| n == "filler"))
+            .unwrap_or(false)
+    }
+
+    fn chapter_exprs(&self) -> (String, String, String, String) {
+        let (p, d) = if self.has_episode_progress_columns() {
+            ("COALESCE(progress_secs,0)".to_string(), "COALESCE(duration_secs,0)".to_string())
         } else {
-            ("0".into(), "0".into())
-        }
+            ("0".to_string(), "0".to_string())
+        };
+        let (f, pv) = if self.has_episode_meta_columns() {
+            ("COALESCE(filler,0)".to_string(), "COALESCE(preview_url,'')".to_string())
+        } else {
+            ("0".to_string(), "''".to_string())
+        };
+        (p, d, f, pv)
     }
 
     pub fn new_chapters_since(&self, manga_id: i64, since: i64) -> Vec<Chapter> {
-        let (p_expr, d_expr) = self.chapter_exprs();
+        let (p_expr, d_expr, f_expr, pv_expr) = self.chapter_exprs();
         let sql = format!(
-            "SELECT id,key,name,scanlator,date,read,last_page,bookmark,{p_expr},{d_expr} FROM chapter
+            "SELECT id,key,name,scanlator,date,read,last_page,bookmark,{p_expr},{d_expr},{f_expr},{pv_expr} FROM chapter
              WHERE manga_id=? AND first_seen>? ORDER BY ord ASC"
         );
         let mut st = match self.0.prepare(&sql) {
@@ -871,20 +957,22 @@ impl Db {
             bookmark: r.get::<_, i64>(7)? != 0,
             progress_secs: r.get(8).unwrap_or(0),
             duration_secs: r.get(9).unwrap_or(0),
+            filler: r.get::<_, i64>(10).unwrap_or(0) != 0,
+            preview_url: r.get::<_, String>(11).unwrap_or_default(),
         }))
         .map(|it| it.filter_map(|x| x.ok()).collect())
         .unwrap_or_default()
     }
 
     pub fn chapters(&self, manga_id: i64) -> Vec<Chapter> {
-        let (p_expr, d_expr) = self.chapter_exprs();
-        let sql = format!("SELECT id,key,name,scanlator,date,read,last_page,bookmark,{p_expr},{d_expr} FROM chapter WHERE manga_id=? ORDER BY ord ASC");
+        let (p_expr, d_expr, f_expr, pv_expr) = self.chapter_exprs();
+        let sql = format!("SELECT id,key,name,scanlator,date,read,last_page,bookmark,{p_expr},{d_expr},{f_expr},{pv_expr} FROM chapter WHERE manga_id=? ORDER BY ord ASC");
         let mut st = match self.0.prepare(&sql) {
             Ok(s) => s,
             Err(_) => return vec![],
         };
         st.query_map([manga_id], |r| {
-            Ok(Chapter { id: r.get(0)?, key: r.get(1)?, name: r.get(2)?, scanlator: r.get(3)?, date: r.get(4)?, read: r.get::<_, i64>(5)? != 0, last_page: r.get(6)?, bookmark: r.get::<_, i64>(7)? != 0, progress_secs: r.get(8).unwrap_or(0), duration_secs: r.get(9).unwrap_or(0) })
+            Ok(Chapter { id: r.get(0)?, key: r.get(1)?, name: r.get(2)?, scanlator: r.get(3)?, date: r.get(4)?, read: r.get::<_, i64>(5)? != 0, last_page: r.get(6)?, bookmark: r.get::<_, i64>(7)? != 0, progress_secs: r.get(8).unwrap_or(0), duration_secs: r.get(9).unwrap_or(0), filler: r.get::<_, i64>(10).unwrap_or(0) != 0, preview_url: r.get::<_, String>(11).unwrap_or_default() })
         })
         .map(|it| it.filter_map(|x| x.ok()).collect())
         .unwrap_or_default()
@@ -1005,6 +1093,87 @@ impl Db {
         let _ = self.0.execute("DELETE FROM ln_plugins WHERE id=?", [id]);
     }
 
+    // ---------- anime (Aniyomi) repositories / extensions ----------
+    // Same shape as the LN tables above, but the index format is Tachiyomi's
+    // `index.min.json` (`name/pkg/apk/lang/code/version/nsfw/sources[]`) and
+    // installs are APK files downloaded to `<data>/TachiPi/anime-extensions/`.
+
+    pub fn anime_repositories(&self) -> Vec<(String, bool)> {
+        let Ok(mut st) = self.0.prepare("SELECT url,enabled FROM anime_repositories ORDER BY added_at ASC, url ASC") else {
+            return vec![];
+        };
+        st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)))
+            .map(|it| it.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn add_anime_repository(&self, url: &str) {
+        let u = url.trim();
+        if !u.is_empty() {
+            let _ = self.0.execute(
+                "INSERT INTO anime_repositories(url,enabled,added_at) VALUES(?,1,?) ON CONFLICT(url) DO NOTHING",
+                params![u, now()],
+            );
+        }
+    }
+
+    pub fn remove_anime_repository(&self, url: &str) {
+        let _ = self.0.execute("DELETE FROM anime_repositories WHERE url=?", [url.trim()]);
+    }
+
+    pub fn set_anime_repository_enabled(&self, url: &str, enabled: bool) {
+        let _ = self.0.execute("UPDATE anime_repositories SET enabled=? WHERE url=?", params![enabled as i64, url.trim()]);
+    }
+
+    pub fn anime_repo_cached(&self, url: &str) -> Option<String> {
+        self.0.query_row("SELECT json FROM anime_repo_cache WHERE url=?", [url], |r| r.get(0)).optional().ok().flatten()
+    }
+
+    pub fn set_anime_repo_cache(&self, url: &str, json: &str) {
+        let _ = self.0.execute(
+            "INSERT INTO anime_repo_cache(url,json,fetched_at) VALUES(?,?,?) ON CONFLICT(url) DO UPDATE SET json=excluded.json, fetched_at=excluded.fetched_at",
+            params![url, json, now()],
+        );
+    }
+
+    /// Installed anime extensions: (pkg, name, lang, version, code, apk, nsfw, repo_url, sources_json).
+    pub fn anime_extensions(&self) -> Vec<(String, String, String, String, i64, String, bool, String, String)> {
+        let Ok(mut st) = self.0.prepare("SELECT pkg,name,lang,version,code,apk,nsfw,repo_url,sources_json FROM anime_extensions ORDER BY name ASC") else {
+            return vec![];
+        };
+        st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0).unwrap_or_default(),
+                r.get::<_, String>(1).unwrap_or_default(),
+                r.get::<_, String>(2).unwrap_or_default(),
+                r.get::<_, String>(3).unwrap_or_default(),
+                r.get::<_, i64>(4).unwrap_or(0),
+                r.get::<_, String>(5).unwrap_or_default(),
+                r.get::<_, i64>(6).unwrap_or(0) != 0,
+                r.get::<_, String>(7).unwrap_or_default(),
+                r.get::<_, String>(8).unwrap_or_default(),
+            ))
+        })
+        .map(|it| it.filter_map(|r| r.ok()).collect())
+        .unwrap_or_default()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_anime_extension(&self, pkg: &str, name: &str, lang: &str, version: &str, code: i64, apk: &str, nsfw: bool, repo_url: &str, sources_json: &str) {
+        let _ = self.0.execute(
+            "INSERT INTO anime_extensions(pkg,name,lang,version,code,apk,nsfw,repo_url,sources_json,installed_at)
+             VALUES(?,?,?,?,?,?,?,?,?,?)
+             ON CONFLICT(pkg) DO UPDATE SET name=excluded.name, lang=excluded.lang,
+               version=excluded.version, code=excluded.code, apk=excluded.apk, nsfw=excluded.nsfw,
+               repo_url=excluded.repo_url, sources_json=excluded.sources_json",
+            params![pkg, name, lang, version, code, apk, nsfw as i64, repo_url, sources_json, now()],
+        );
+    }
+
+    pub fn delete_anime_extension(&self, pkg: &str) {
+        let _ = self.0.execute("DELETE FROM anime_extensions WHERE pkg=?", [pkg]);
+    }
+
     pub fn set_progress(&self, chapter_id: i64, page: i64, read: bool) {
         let t = now();
         let _ = self.0.execute(
@@ -1116,6 +1285,69 @@ impl Db {
     }
 
     // ---------- categories ----------
+    /// Built-in default shelf names per kind. Manga's default is the virtual
+    /// shelf 0 ("Default comics"); novels/anime get real category rows so
+    /// they can be filtered, renamed… no — built-ins are protected from
+    /// deletion/rename below, like shelf 0.
+    pub fn default_shelf_name_for_kind(kind: &str) -> &'static str {
+        match kind {
+            "novel" => "Default Light Novels",
+            "anime" => "Default Anime",
+            _ => "Default comics",
+        }
+    }
+
+    /// The category id of a kind's built-in default shelf (0 for manga).
+    /// Ensures the row exists; returns 0 when the category table is absent
+    /// (minimal test schemas).
+    pub fn default_shelf_for_kind(&self, kind: &str) -> Option<i64> {
+        if kind != "novel" && kind != "anime" {
+            return Some(0);
+        }
+        let name = Self::default_shelf_name_for_kind(kind);
+        self.0
+            .query_row("SELECT id FROM category WHERE name=? COLLATE NOCASE", [name], |r| r.get::<_, i64>(0))
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// Ids of the built-in kind shelves (protected from deletion).
+    fn builtin_shelf_ids(&self) -> Vec<i64> {
+        ["novel", "anime"]
+            .iter()
+            .filter_map(|k| self.default_shelf_for_kind(k))
+            .filter(|id| *id != 0)
+            .collect()
+    }
+
+    /// Seeds the built-in novel/anime default shelves and moves any existing
+    /// novel/anime series still on shelf 0 onto theirs (one-time backfill on
+    /// open; later additions are handled by `set_favorite`). Best effort —
+    /// minimal test schemas without the category table are skipped.
+    pub fn ensure_default_kind_shelves(&self) {
+        for kind in ["novel", "anime"] {
+            let name = Self::default_shelf_name_for_kind(kind);
+            let next = self
+                .0
+                .query_row("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM category", [], |r| r.get::<_, i64>(0))
+                .unwrap_or(0);
+            let _ = self.0.execute(
+                "INSERT INTO category(name, sort_order) VALUES(?,?) ON CONFLICT(name) DO NOTHING",
+                params![name, next],
+            );
+        }
+        let Some(novel_id) = self.default_shelf_for_kind("novel") else { return };
+        let Some(anime_id) = self.default_shelf_for_kind("anime") else { return };
+        let _ = self.0.execute(
+            "UPDATE manga SET category_id=? WHERE category_id=0 AND source LIKE 'lnreader:%'",
+            [novel_id],
+        );
+        let _ = self.0.execute(
+            "UPDATE manga SET category_id=? WHERE category_id=0 AND source LIKE 'anime:%'",
+            [anime_id],
+        );
+    }
     /// Creates a user category. Returns Err on a blank/duplicate name.
     pub fn create_category(&self, name: &str) -> Result<i64> {
         let name = normalize_category_name(name)?;
@@ -1144,6 +1376,7 @@ impl Db {
     }
 
     pub fn rename_category(&self, id: i64, name: &str) -> Result<()> {
+        anyhow::ensure!(!self.builtin_shelf_ids().contains(&id), "the built-in default shelves can't be renamed");
         let name = normalize_category_name(name)?;
         self.0
             .execute("UPDATE category SET name=? WHERE id=?", params![name, id])
@@ -1151,10 +1384,22 @@ impl Db {
         Ok(())
     }
 
-    /// Deletes a category. Its series move back to "Default comics" (Tachiyomi behaviour);
-    /// nothing is removed from the library.
+    /// Deletes a category. Its series move back to their kind's default shelf
+    /// (Tachiyomi behaviour); nothing is removed from the library. The
+    /// built-in kind shelves themselves can't be deleted.
     pub fn delete_category(&self, id: i64) {
+        if self.builtin_shelf_ids().contains(&id) {
+            return;
+        }
         if let Ok(tx) = self.0.unchecked_transaction() {
+            // Fall back per-kind: novels → "Default Light Novels", anime →
+            // "Default Anime", manga → shelf 0 ("Default comics").
+            let novel_id = self.default_shelf_for_kind("novel").unwrap_or(0);
+            let anime_id = self.default_shelf_for_kind("anime").unwrap_or(0);
+            let _ = tx.execute(
+                "UPDATE manga SET category_id=CASE WHEN source LIKE 'lnreader:%' THEN ? WHEN source LIKE 'anime:%' THEN ? ELSE 0 END WHERE category_id=?",
+                params![novel_id, anime_id, id],
+            );
             let _ = tx.execute("UPDATE manga SET category_id=0 WHERE category_id=?", [id]);
             let _ = tx.execute("DELETE FROM category WHERE id=?", [id]);
             let _ = tx.commit();
@@ -1639,6 +1884,49 @@ mod tests {
         assert_eq!(db.manga_category(a), 0);
         assert_eq!(db.library().iter().filter(|m| db.manga_category(m.id) == 0).count(), 2);
         assert_eq!(db.library().len(), 2);
+    }
+
+    #[test]
+    fn kind_default_shelves_are_seeded_and_assigned() {
+        let db = test_db();
+        db.ensure_default_kind_shelves();
+        let cats = db.categories();
+        let names: Vec<&str> = cats.iter().map(|c| c.name.as_str()).collect();
+        assert!(names.contains(&"Default Light Novels"), "{names:?}");
+        assert!(names.contains(&"Default Anime"), "{names:?}");
+        let novel_shelf = db.default_shelf_for_kind("novel").unwrap();
+        let anime_shelf = db.default_shelf_for_kind("anime").unwrap();
+        assert_ne!(novel_shelf, 0);
+        assert_ne!(anime_shelf, 0);
+        assert_ne!(novel_shelf, anime_shelf);
+
+        // New library additions land on their kind's default shelf.
+        let novel = db.upsert_manga("lnreader:foo", &MangaEntry { key: "n".into(), title: "Novel".into(), ..Default::default() }).unwrap();
+        db.set_favorite(novel, true);
+        assert_eq!(db.manga_category(novel), novel_shelf);
+        let anime = db.upsert_manga("anime:jellyfin", &MangaEntry { key: "a".into(), title: "Anime".into(), ..Default::default() }).unwrap();
+        db.set_favorite(anime, true);
+        assert_eq!(db.manga_category(anime), anime_shelf);
+        let manga = db.upsert_manga("mangadex", &MangaEntry { key: "m".into(), title: "Manga".into(), ..Default::default() }).unwrap();
+        db.set_favorite(manga, true);
+        assert_eq!(db.manga_category(manga), 0);
+
+        // A series the user explicitly shelved elsewhere keeps its shelf.
+        let custom = db.create_category("Reading").unwrap();
+        db.set_manga_category(manga, custom);
+        db.set_favorite(manga, false);
+        db.set_favorite(manga, true);
+        assert_eq!(db.manga_category(manga), custom);
+
+        // Built-in kind shelves can't be renamed or deleted…
+        assert!(db.rename_category(novel_shelf, "Renamed").is_err());
+        db.delete_category(novel_shelf);
+        assert!(db.categories().iter().any(|c| c.id == novel_shelf));
+
+        // …and deleting a user shelf returns its series to the kind default.
+        db.set_manga_category(anime, custom);
+        db.delete_category(custom);
+        assert_eq!(db.manga_category(anime), anime_shelf);
     }
 
     #[test]

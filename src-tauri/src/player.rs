@@ -298,7 +298,10 @@ fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
 
 impl PlayerManager {
     /// Spawn mpv embedded in `parent_hwnd` (Windows) or as its own window.
-    pub fn open(&self, url: &str, headers: &[(String, String)], start_secs: f64, parent_hwnd: Option<isize>, bounds: Option<(i32, i32, i32, i32)>) -> Result<()> {
+    /// `mpv_args` are extension-supplied (Aniyomi `Video.mpvArgs`) — callers
+    /// must pass them through `source::filter_mpv_args` first. `sub_tracks` /
+    /// `audio_tracks` are external track URLs added on load.
+    pub fn open(&self, url: &str, headers: &[(String, String)], mpv_args: &[(String, String)], sub_tracks: &[String], audio_tracks: &[String], start_secs: f64, parent_hwnd: Option<isize>, bounds: Option<(i32, i32, i32, i32)>) -> Result<()> {
         let bin = self.mpv_binary().ok_or_else(|| anyhow!("mpv player is not installed — install it from Settings → Anime"))?;
         self.stop_process();
         self.stop_requested.store(false, Ordering::SeqCst);
@@ -324,6 +327,28 @@ impl PlayerManager {
         if !headers.is_empty() {
             let joined = headers.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join(",");
             cmd.arg(format!("--http-header-fields={joined}"));
+        }
+        // Extension mpv options (pre-filtered): `--key=value` before the URL.
+        for (k, v) in mpv_args {
+            let k = k.trim().trim_start_matches('-');
+            if k.is_empty() {
+                continue;
+            }
+            if v.is_empty() {
+                cmd.arg(format!("--{k}"));
+            } else {
+                cmd.arg(format!("--{k}={v}"));
+            }
+        }
+        for u in sub_tracks {
+            if !u.trim().is_empty() {
+                cmd.arg(format!("--sub-add={u}"));
+            }
+        }
+        for u in audio_tracks {
+            if !u.trim().is_empty() {
+                cmd.arg(format!("--audio-files={u}"));
+            }
         }
         if start_secs > 0.5 {
             cmd.arg(format!("--start={:.1}", start_secs));

@@ -106,7 +106,17 @@ function makeRequire(pluginId) {
     '@libs/fetch': { fetchApi, fetchText, fetchProto: fetchText, fetchViaWebview },
     '@libs/storage': st,
     '@libs/novelStatus': { NovelStatus },
-    '@libs/pluginError': { PluginError, checkResponse, createPluginError: (m) => { const e = new PluginError(m); e.code = 'PluginError'; return e; }, httpError, isChallengeHtml, assertNoChallenge, isPluginError: (e) => e instanceof PluginError },
+    '@libs/pluginError': {
+      PluginError, checkResponse,
+      createPluginError: (m) => { const e = new PluginError(m); e.code = 'PluginError'; return e; },
+      httpError, isChallengeHtml, assertNoChallenge,
+      isPluginError: (e) => e instanceof PluginError,
+      // AllNovelFull imports { PluginError, sleep, defaultUseWebView } from
+      // this module and awaits sleep(...) between paginated chapter fetches;
+      // missing exports crashed popularNovels with "sleep is not a function".
+      sleep: (ms) => new Promise((r) => setTimeout(r, Math.min(Number(ms) || 0, 60000))),
+      defaultUseWebView: false,
+    },
     '@libs/filterInputs': { FilterTypes },
     '@libs/isAbsoluteUrl': { isUrlAbsolute: (u) => typeof u === 'string' && /^[a-z][a-z0-9+.-]*:/i.test(u) },
     '@libs/defaultCover': { defaultCover },
@@ -212,6 +222,15 @@ const server = http.createServer(async (req, res) => {
     if (!authorized(req)) return sendJson(res, 401, { error: { code: 'Unauthorized', message: 'bad token' } });
     if (req.method === 'GET' && url.pathname === '/plugins') {
       return sendJson(res, 200, { plugins: [...plugins.values()].map(pluginMeta) });
+    }
+    if (req.method === 'GET' && url.pathname === '/filters') {
+      // The plugin instance's declared filters (LNReader passes these as the
+      // `filters` argument to popularNovels; plugins read .value off them).
+      const id = url.searchParams.get('pluginId') || '';
+      const inst = plugins.get(id);
+      if (!inst) return sendJson(res, 404, { error: { code: 'NoSuchPlugin', message: "Plugin '" + id + "' is not loaded" } });
+      const filters = (inst && typeof inst.filters === 'object' && inst.filters) || {};
+      return sendJson(res, 200, { filters });
     }
     if (req.method === 'POST' && url.pathname === '/plugins/reload') {
       novelCache.clear();

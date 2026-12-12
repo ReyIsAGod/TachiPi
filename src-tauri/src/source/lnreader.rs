@@ -108,6 +108,8 @@ fn chapter_item(c: &Value) -> ChapterEntry {
         scanlator,
         date: parse_release_time(&jstr(&c["releaseTime"])),
         page: jstr(&c["page"]),
+        filler: false,
+        preview_url: String::new(),
     }
 }
 
@@ -237,6 +239,7 @@ impl Source for LnReader {
             genres,
             status: status_string(&novel["status"]),
             related: vec![],
+            season_number: -1.0,
         })
     }
 

@@ -47,6 +47,7 @@ fn parse_manga(v: &Value) -> MangaEntry {
         genres,
         status: jstr(&a["status"]),
         related: Vec::new(),
+        season_number: -1.0,
     }
 }
 
@@ -151,6 +152,8 @@ impl Source for MangaDex {
                     scanlator: scan,
                     date: parse_iso(a["publishAt"].as_str().unwrap_or("")),
                     page: String::new(),
+                    filler: false,
+                    preview_url: String::new(),
                 });
             }
             off += 500;
