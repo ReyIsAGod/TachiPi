@@ -464,6 +464,7 @@ let proc = null;
     eval('invoke = orig');
     S.engine = prevEngine;
     S.tab = 'browse'; S.browseTab = 'extensions';
+    S.extCollapsed = new Set(); // expanded: this fixture asserts on rendered rows
     S.animeExts = [{ pkg: 'eu.kanade.tachiyomi.animeextension.all.test', name: 'TestAnime', lang: 'all', version: '1.0', nsfw: false, installed: true, hasUpdate: false, sources: [{ id: '123', name: 'Test Source', lang: 'en', baseUrl: '' }] }];
     const browse = (typeof extensionsHtml === 'function') ? extensionsHtml() : '';
     const browseOk = browse.includes('Anime') && browse.includes('TestAnime') && browse.includes('Test Source');
@@ -641,6 +642,79 @@ let proc = null;
   check("anime tab: watched % from progressSecs/durationSecs", todoFix.pctOk === true, JSON.stringify(todoFix));
   check("downloads: video jobs show %, manga shows pages", todoFix.pctLabelOk === true, JSON.stringify(todoFix));
   check("downloads tick: nav button node survives (clicks land), rows update in place", todoFix.navSameNode === true && todoFix.inPlaceOk === true, JSON.stringify(todoFix));
+  // Todo.md (new) regressions:
+  //  #1 installed anime sources visible in Sources, badged needsServer
+  //  #2 Extensions tab opens collapsed + lazy-loads per group on expand
+  //  #3 legacy-key anime series page explains instead of bare "No chapters."
+  //  #4 Settings anime description reworded
+  const todo2 = await evaluate(cdp, `(async () => {
+    // #1: needsServer source listed, badged, banner explains, no open button.
+    const prevSources = S.sources;
+    S.sources = [
+      { id: 'mangadex', name: 'MangaDex', lang: 'en', latest: true, nsfw: false, extPkg: '' },
+      { id: 'anime:4383278740715532790', name: 'AniWave (Unoriginal)', lang: 'en', latest: true, nsfw: false, extPkg: 'eu.test.aniwave', needsServer: true },
+    ];
+    const needsHtml = sourcesHtml(S.sources, ['en'], S.sources);
+    const needsShown = needsHtml.includes('AniWave (Unoriginal)') && needsHtml.includes('needs server') && needsHtml.includes('data-needs-server="anime:4383278740715532790"') && !needsHtml.includes('data-open-src="anime:');
+    const bannerOk = needsHtml.includes('Anime sources installed');
+    S.sources = prevSources;
+    // #2: default state collapsed; expanding comics loads only comics data.
+    const orig = invoke;
+    const calls = [];
+    const patched = async (cmd, args) => {
+      calls.push(cmd);
+      if (cmd === 'list_extensions') return [{ pkg: 'eu.test.comic', name: 'Comic EN', lang: 'en', version: '1', installed: true, hasUpdate: false, obsolete: false, nsfw: false }];
+      if (cmd === 'ln_list_available_plugins') return [{ id: 'novel1', name: 'Novel EN', lang: 'English', version: '1', installed: false, hasUpdate: false }];
+      if (cmd === 'ln_list_repositories') return [];
+      if (cmd === 'anime_list_available_extensions') return [{ pkg: 'eu.test.anime', name: 'Anime EN', lang: 'en', version: '1', nsfw: false, installed: false, hasUpdate: false, sources: [{ id: '9', name: 'Src', lang: 'en', baseUrl: '' }] }];
+      if (cmd === 'anime_list_repositories') return [];
+      if (cmd === 'list_stores') return [];
+      return orig(cmd, args).catch(() => null);
+    };
+    eval('invoke = patched');
+    const prevColl2 = S.extCollapsed, prevLoaded = S.extLoaded;
+    const prevExts2 = S.exts, prevLn2 = S.lnPlugins, prevAnime2 = S.animeExts;
+    S.extCollapsed = new Set(['comics', 'novels', 'anime']);
+    S.extLoaded = { comics: false, novels: false, anime: false };
+    S.exts = []; S.lnPlugins = []; S.animeExts = [];
+    S.tab = 'browse'; S.browseTab = 'extensions'; S.curSource = null;
+    const t0 = Date.now();
+    renderBrowse();
+    const openMs = Date.now() - t0;
+    const collapsedOk = [...document.querySelectorAll('[data-ext-toggle]')].every(b => b.classList.contains('collapsed') && b.getAttribute('aria-expanded') === 'false');
+    // bindExtensions fires one background list_stores fetch — that's fine;
+    // the point is no comics/LN/anime data fetch blocks opening the tab.
+    const noFetchOnOpen = !calls.includes('list_extensions') && !calls.includes('ln_list_available_plugins') && !calls.includes('anime_list_available_extensions');
+    document.querySelector('[data-ext-toggle="comics"]')?.click();
+    await new Promise(r => setTimeout(r, 700));
+    const comicsLoaded = calls.includes('list_extensions') && !calls.includes('ln_list_available_plugins') && !calls.includes('anime_list_available_extensions');
+    const comicsShown = document.body.textContent.includes('Comic EN');
+    document.querySelector('[data-ext-toggle="anime"]')?.click();
+    await new Promise(r => setTimeout(r, 700));
+    const animeLoaded = calls.includes('anime_list_available_extensions') && !calls.includes('ln_list_available_plugins');
+    const animeShown = document.body.textContent.includes('Anime EN');
+    S.extCollapsed = prevColl2; S.extLoaded = prevLoaded;
+    S.exts = prevExts2; S.lnPlugins = prevLn2; S.animeExts = prevAnime2;
+    eval('invoke = orig');
+    // #3: legacy URL key anime with no episodes explains in place.
+    S.manga = { id: 26, title: 'One Piece', kind: 'anime', source: 'anime:4383278740715532790', key: '/watch/one-piece-odmau#1642', favorite: true, categoryId: 2, genres: [], autoDownload: true };
+    S.chapters = []; S.categories = []; S.bookmarkedOnly = false; S.chapterQuery = '';
+    renderManga();
+    const legacyTxt = document.querySelector('#m-chapters')?.textContent || '';
+    const legacyOk = legacyTxt.includes('No episodes yet') && legacyTxt.includes('older build') && legacyTxt.includes('no anime host');
+    // #4: settings copy reworded (short, mentions needs-server + download-on-request).
+    // Render settings fresh (previous test left it on browse/manga views).
+    // #set-sec-anime is just the heading div — the copy is the hint right
+    // after it (inside the Extension servers section).
+    await renderSettings();
+    const animeHead = document.querySelector('#set-sec-anime');
+    const setHtml = animeHead ? (animeHead.nextElementSibling?.textContent || '') + ' ' + (document.querySelector('#set-sec-server')?.textContent || '') : '';
+    return { needsShown, bannerOk, collapsedOk, noFetchOnOpen, comicsLoaded, comicsShown, animeLoaded, animeShown, legacyOk, openMs, setHasNeeds: setHtml.includes('needs server'), setHasOld: setHtml.includes('Anime comes from Aniyomi APK extensions installed in Browse') };
+  })()`);
+  check("sources tab: installed anime sources shown with needs-server badge + banner", todo2.needsShown === true && todo2.bannerOk === true, JSON.stringify(todo2));
+  check("extensions tab: opens collapsed instantly, lazy-loads per group on expand", todo2.collapsedOk === true && todo2.noFetchOnOpen === true && todo2.comicsLoaded === true && todo2.comicsShown === true && todo2.animeLoaded === true && todo2.animeShown === true, JSON.stringify(todo2));
+  check("anime page: legacy-key series with no episodes explains (no bare No chapters)", todo2.legacyOk === true, JSON.stringify(todo2));
+  check("settings: anime description reworded (needs-server, download on request)", todo2.setHasNeeds === true && todo2.setHasOld === false, JSON.stringify(todo2));
   console.log(failures === 0 ? "\nSMOKE TEST ALL PASSED" : `\nSMOKE TEST ${failures} FAILURE(S)`);
   process.exitCode = failures === 0 ? 0 : 1;
 })().catch((e) => {

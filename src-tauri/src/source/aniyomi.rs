@@ -165,8 +165,18 @@ impl Aniyomi {
         ))
     }
 
+    /// Numeric server id for an anime/episode key. Legacy rows from the old
+    /// Jellyfin build store URL keys (`/watch/one-piece-odmau#1642`) — those
+    /// are NOT numeric, and failing here with a raw "bad id …" hid the real
+    /// problem (Todo.md: refreshing such a series showed `bad id …`).
+    /// Surface the clear no-host/legacy explanation instead; the host check
+    /// would fail anyway since upstream Suwayomi has no anime GraphQL.
     fn id(key: &str) -> Result<i64> {
-        key.parse::<i64>().map_err(|_| anyhow!("bad id {key}"))
+        key.trim().parse::<i64>().map_err(|_| {
+            anyhow!(
+                "this anime entry can't load episodes yet: it was saved by an older build with a non-numeric key ({key}), and this Suwayomi server has no anime host (upstream is manga-only) — anime APK extensions need a server with AnimeSource support"
+            )
+        })
     }
 
     /// Anime sources a server with an anime host reports. Errors (upstream
@@ -186,6 +196,7 @@ impl Aniyomi {
                     latest: s["supportsLatest"].as_bool().unwrap_or(false),
                     nsfw: s["contentWarning"] == "NSFW",
                     ext_pkg: String::new(),
+                    needs_server: false,
                 }
             })
             .collect())
@@ -344,6 +355,20 @@ mod tests {
         // Unrelated errors (network down etc.) pass through untouched.
         let e2 = anyhow!("connection refused");
         assert_eq!(Aniyomi::err_no_host(e2).to_string(), "connection refused");
+    }
+
+    #[test]
+    fn legacy_url_key_gets_clear_error_not_bad_id() {
+        // Todo.md #3: a library row from the old Jellyfin build stores a URL
+        // key; refreshing must explain, not die with `bad id …`.
+        let e = Aniyomi::id("/watch/one-piece-odmau#1642").unwrap_err().to_string();
+        assert!(e.contains("non-numeric key"), "{e}");
+        assert!(e.contains("no anime host"), "{e}");
+        assert!(e.contains("/watch/one-piece-odmau#1642"), "{e}");
+        assert!(!e.starts_with("bad id"), "{e}");
+        // Real server ids still parse (incl. surrounding whitespace).
+        assert_eq!(Aniyomi::id("4383278740715532790").unwrap(), 4383278740715532790);
+        assert_eq!(Aniyomi::id(" 42 ").unwrap(), 42);
     }
 
     #[test]

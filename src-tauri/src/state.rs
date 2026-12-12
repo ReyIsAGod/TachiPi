@@ -187,7 +187,7 @@ impl AppState {
     }
 
     pub fn builtin_sources() -> Vec<SourceInfo> {
-        vec![SourceInfo { id: "mangadex".into(), name: "MangaDex".into(), lang: "en".into(), latest: true, nsfw: false, ext_pkg: String::new() }]
+        vec![SourceInfo { id: "mangadex".into(), name: "MangaDex".into(), lang: "en".into(), latest: true, nsfw: false, ext_pkg: String::new(), needs_server: false }]
     }
 
     pub fn load_sources_blocking(&self) -> Vec<SourceInfo> {
@@ -202,29 +202,28 @@ impl AppState {
             let db = self.db();
             for (id, name, _site, lang, _ver, _url, _icon, _repo) in db.ln_plugins() {
                 let lang = if lang.trim().is_empty() { "en".to_string() } else { lang };
-                v.push(SourceInfo { id: format!("lnreader:{id}"), name, lang, latest: true, nsfw: false, ext_pkg: id });
+                v.push(SourceInfo { id: format!("lnreader:{id}"), name, lang, latest: true, nsfw: false, ext_pkg: id, needs_server: false });
             }
         }
         // Installed Aniyomi APK extensions become `anime:<sid>` sources. One
         // SourceInfo per APK source (from the index `sources[]` we recorded at
-        // install time). GATE: an `anime:` source is only usable when the
-        // server actually answers the anime GraphQL (`host_available`) —
-        // upstream Suwayomi-Server is manga-only, so listing these sources
-        // anyway just produced a "no anime host yet (UnknownType
-        // FetchSourceAnimeType)" error on every Browse click. Without a
-        // host the APK stays installed (Extensions tab still shows it); its
-        // sources simply don't appear until an anime-capable server runs.
-        // (Existing library rows/delete-downloads keep working: they resolve
-        // source names via the saved `sources` table, not this list.)
+        // install time). They are ALWAYS listed when installed — hiding them
+        // when the server can't answer anime GraphQL made installs look lost
+        // (Todo.md: "anime extensions not showing up in sources tab"). When
+        // no anime host answers (`host_available` false — upstream Suwayomi
+        // is manga-only), each is flagged `needs_server` so the UI badges it
+        // and explains instead of erroring on click; the flag clears itself
+        // once an anime-capable server runs. (Existing library rows and
+        // delete-downloads resolve names via the saved `sources` table.)
         let anime_host = self.server_ready() && Aniyomi::host_available(&self.base());
-        if anime_host {
+        {
             let db = self.db();
             for (pkg, _name, lang, _ver, _code, _apk, nsfw, _repo, sources_json) in db.anime_extensions() {
                 let lang = if lang.trim().is_empty() { "en".to_string() } else { lang };
                 let parsed: Vec<serde_json::Value> = serde_json::from_str(&sources_json).unwrap_or_default();
                 if parsed.is_empty() {
                     // No recorded sources (shouldn't happen): surface the APK itself.
-                    v.push(SourceInfo { id: format!("anime:{pkg}"), name: pkg.rsplit('.').next().unwrap_or(&pkg).to_string(), lang, latest: true, nsfw, ext_pkg: pkg.clone() });
+                    v.push(SourceInfo { id: format!("anime:{pkg}"), name: pkg.rsplit('.').next().unwrap_or(&pkg).to_string(), lang, latest: true, nsfw, ext_pkg: pkg.clone(), needs_server: !anime_host });
                 } else {
                     for s in &parsed {
                         let sid = s["id"].as_str().unwrap_or("").trim();
@@ -240,6 +239,7 @@ impl AppState {
                             latest: true,
                             nsfw,
                             ext_pkg: pkg.clone(),
+                            needs_server: !anime_host,
                         });
                     }
                 }
@@ -320,10 +320,10 @@ impl AppState {
             let guard = self.sources.lock().unwrap();
             guard.iter().find(|s| s.id == id).cloned()
         };
-        live.or_else(|| self.db().source_info(id).map(|(name, lang)| SourceInfo { id: id.into(), name, lang, latest: true, nsfw: false, ext_pkg: ext_pkg_for_source(id) }))
+        live.or_else(|| self.db().source_info(id).map(|(name, lang)| SourceInfo { id: id.into(), name, lang, latest: true, nsfw: false, ext_pkg: ext_pkg_for_source(id), needs_server: id.starts_with("anime:") }))
             .or_else(|| {
                 if id == "mangadex" {
-                    Some(SourceInfo { id: id.into(), name: "MangaDex".into(), lang: "en".into(), latest: true, nsfw: false, ext_pkg: String::new() })
+                    Some(SourceInfo { id: id.into(), name: "MangaDex".into(), lang: "en".into(), latest: true, nsfw: false, ext_pkg: String::new(), needs_server: false })
                 } else {
                     None
                 }

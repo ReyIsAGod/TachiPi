@@ -1251,7 +1251,7 @@ pub async fn global_search(state: State<'_, Arc<S>>, query: String) -> CmdResult
     run_blocking(move || {
         let jobs: Vec<SourceInfo> = {
             let mut v: Vec<SourceInfo> = st.sources.lock().unwrap().iter().filter(|s| s.id != "mangadex").cloned().collect();
-            v.push(SourceInfo { id: "mangadex".into(), name: "MangaDex".into(), lang: "en".into(), latest: true, nsfw: false, ext_pkg: String::new() });
+            v.push(SourceInfo { id: "mangadex".into(), name: "MangaDex".into(), lang: "en".into(), latest: true, nsfw: false, ext_pkg: String::new(), needs_server: false });
             v
         };
         let mut out = vec![];

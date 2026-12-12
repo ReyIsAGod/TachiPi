@@ -233,7 +233,11 @@ const S = {
   exts: [],
   extsLoading: false,
   extFilter: "",
-  extCollapsed: new Set(),
+  // Extensions tab opens with every kind group collapsed and loads each
+  // group's data lazily on first expand (see loadExtGroup) — opening the
+  // tab no longer awaits comics+LN+anime fetches before rendering.
+  extCollapsed: new Set(["comics", "novels", "anime"]),
+  extLoaded: { comics: false, novels: false, anime: false },
   extBusy: new Set(),
   stores: [],
   server: null,
@@ -1622,14 +1626,14 @@ async function renderBrowse() {
       ${S.browseSearching ? `<span class="spinner"></span>` : ""}
     </div>` : ""}
     ${serverBannerHtml()}
-    <div id="browse-body">${S.browseTab === "sources" ? (S.browseSearchHits ? browseSearchHtml() : sourcesHtml(list, langs)) : extensionsHtml()}</div>`;
+    <div id="browse-body">${S.browseTab === "sources" ? (S.browseSearchHits ? browseSearchHtml() : sourcesHtml(list, langs, S.sources)) : extensionsHtml()}</div>`;
   bindServerBanner();
   $("#browse-seg", root).addEventListener("click", async (e) => {
     const b = e.target.closest("[data-btab]"); if (!b) return;
     S.browseTab = b.dataset.btab;
-    if (S.browseTab === "extensions" && !S.exts.length && !S.extsLoading) await loadExts();
-    if (S.browseTab === "extensions" && !S.lnPlugins.length && !S.lnPluginsLoading) { await loadLnRepos(); await loadLnPlugins(); }
-    if (S.browseTab === "extensions" && !S.animeExts.length && !S.animeExtsLoading) { await loadAnimeRepos(); await loadAnimeExts(); }
+    // Extensions tab: render immediately (all groups start collapsed); each
+    // kind group's data loads lazily on first expand (loadExtGroup). Never
+    // await comics+LN+anime fetches just to open the tab.
     renderBrowse();
   });
   $("#browse-reload", root).onclick = async () => { await loadSources(true); if (S.browseTab === "extensions") await loadExts(); renderBrowse(); };
@@ -1686,12 +1690,15 @@ function browseSearchHtml() {
       <button class="btn small" data-ghit-open="${i}">Open</button>
     </div>`).join("")}</div>`;
 }
-function sourcesHtml(list, langs) {
+function sourcesHtml(list, langs, allSources) {
+  const srcs = allSources || list;
+  const needsAnime = srcs.some((s) => s.needsServer);
   return `<div class="toolbar">
       <input type="search" id="src-filter" placeholder="Filter sources…" value="${esc(S.sourceFilter)}" style="width:230px">
       ${selectBtnHtml("src-lang", [["*", "All languages"], ...langs.map((l) => [l, langLabel(l)])], canonicalLang(S.srcLang) === "english" ? "english" : S.srcLang, { title: "Source language", ariaLabel: "Source language" })}
       ${S.sourcesLoading ? `<span class="spinner"></span>` : ""}
     </div>
+    ${needsAnime ? `<div class="banner warn"><div class="grow"><strong>Anime sources installed — playback needs an anime-capable server.</strong><div class="subtitle">Your installed anime extensions are listed below (tagged “needs server”). Upstream Suwayomi-Server is manga-only today, so they can't browse or play yet; they will start working automatically once a server with AnimeSource support is running. Manga and light-novel sources below work as normal.</div></div></div>` : ""}
     ${S.sources.length <= 1 && !S.sourcesLoading && S.server?.state === "running"
       ? `<div class="banner warn"><div class="grow">No extensions installed yet — open the <strong>Extensions</strong> tab and install some.</div></div>` : ""}
     <div class="list">${list.map((s) => {
@@ -1701,9 +1708,11 @@ function sourcesHtml(list, langs) {
         <button class="icon-btn pin-btn ${pinned ? "on" : ""}" data-pin-src="${esc(s.id)}" title="${pinned ? "Unpin source" : "Pin source (kept at the top; global search can be limited to pinned sources)"}" aria-label="${pinned ? "Unpin" : "Pin"} ${esc(s.name)}">${icon("pin", { outline: !pinned })}</button>
         <span class="tag lang">${esc(s.lang.toUpperCase())}</span>
         <div class="row-main"><span class="row-title" data-src="${esc(s.id)}">${esc(s.name)}</span>
-        ${s.nsfw ? ` <span class="tag nsfw">18+</span>` : ""}${pinned ? ` <span class="tag" style="color:var(--gold-text);border:1px solid rgba(212,175,55,.5)">Pinned</span>` : ""}</div>
+        ${s.nsfw ? ` <span class="tag nsfw">18+</span>` : ""}${s.needsServer ? ` <span class="tag warn" title="Installed, but this server has no anime host yet — see the note above">needs server</span>` : ""}${pinned ? ` <span class="tag" style="color:var(--gold-text);border:1px solid rgba(212,175,55,.5)">Pinned</span>` : ""}</div>
         ${s.extPkg ? `<button class="btn small danger" data-uninstall-src="${esc(s.id)}" title="Uninstall this source's extension">Uninstall</button>` : ""}
-        <button class="btn small" data-open-src="${esc(s.id)}">Popular</button>
+        ${s.needsServer
+          ? `<button class="btn small" data-needs-server="${esc(s.id)}" title="Installed anime extension — needs a server with AnimeSource support (see above)">Popular</button>`
+          : `<button class="btn small" data-open-src="${esc(s.id)}">Popular</button>`}
       </div>`;
     }).join("") || `<p class="faint" style="padding:14px">No sources match.</p>`}</div>`;
 }
@@ -1716,6 +1725,10 @@ function bindSources(root) {
   });
   root.querySelectorAll("[data-src],[data-open-src]").forEach((el) =>
     el.addEventListener("click", () => openSource(el.dataset.src || el.dataset.openSrc)));
+  // Installed anime sources with no anime host on the server: don't send the
+  // user into a listing that will just error — explain in place instead.
+  root.querySelectorAll("[data-needs-server]").forEach((el) =>
+    el.addEventListener("click", () => toast("Installed anime extension — it needs a server with AnimeSource support before it can browse or play (see the note at the top of Sources).", { err: true })));
   root.querySelectorAll("[data-pin-src]").forEach((el) =>
     el.addEventListener("click", () => {
       const id = el.dataset.pinSrc;
@@ -1842,6 +1855,16 @@ async function loadExts() {
   try { S.exts = (await invoke("list_extensions")) || []; }
   catch (e) { toast(`Extension list failed: ${e}`, { err: true }); S.exts = []; }
   S.extsLoading = false;
+  if (S.exts.length) S.extLoaded.comics = true;
+}
+/* Lazy per-group loader for the Extensions tab: expanding a kind group
+   fetches only that kind's data (comics = Suwayomi fetchExtensions, novels =
+   LN repos+plugins, anime = anime repos+extensions). Concurrent expands
+   share the in-flight promises via the *Loading flags. */
+async function loadExtGroup(id) {
+  if (id === "comics") { await loadExts(); }
+  else if (id === "novels") { await loadLnRepos(); await loadLnPlugins(); S.extLoaded.novels = true; }
+  else if (id === "anime") { await loadAnimeRepos(); await loadAnimeExts(); S.extLoaded.anime = true; }
 }
 async function loadStores() {
   try { S.stores = (await invoke("list_stores")) || []; } catch { S.stores = []; }
@@ -1869,11 +1892,14 @@ function extensionsHtml() {
   // (LNReader), Anime (Aniyomi APKs). Only en/all entries show.
   const kindGroup = (id, label, items, rowsHtml) => {
     const collapsed = S.extCollapsed.has(id);
+    const loaded = !!(S.extLoaded && S.extLoaded[id]) || items.length > 0;
+    const loading = id === "comics" ? S.extsLoading : id === "novels" ? S.lnPluginsLoading : S.animeExtsLoading;
+    const countTxt = !loaded ? (loading ? "loading…" : "") : `(${items.length})`;
     return `<div class="ext-group" data-ext-group="${esc(id)}">
     <button class="ext-group-head section-title ${collapsed ? "collapsed" : ""}" data-ext-toggle="${esc(id)}" aria-expanded="${collapsed ? "false" : "true"}" style="margin-top:18px;width:100%">
-      <span class="chev">${icon("arrowDropDown")}</span><span>${label}</span> <span class="faint small">(${items.length})</span>
+      <span class="chev">${icon("arrowDropDown")}</span><span>${label}</span> <span class="faint small">${esc(countTxt)}</span>
     </button>
-    ${collapsed ? "" : `<div class="list">${rowsHtml}</div>`}</div>`;
+    ${collapsed ? "" : `<div class="list">${loading && !items.length ? `<p class="faint" style="padding:14px">Loading…</p>` : rowsHtml}</div>`}</div>`;
   };
   const comicItems = S.exts.filter((e) => showEnAll(e.lang) && matchF(e)).sort((a, b) => a.name.localeCompare(b.name));
   const novelItems = (S.lnPlugins || []).filter((e) => showEnAll(e.lang) && matchF(e)).sort((a, b) => a.name.localeCompare(b.name));
@@ -1883,14 +1909,15 @@ function extensionsHtml() {
     kindGroup("novels", "Light novels", novelItems, novelItems.map(lnPluginRowHtml).join("")),
     kindGroup("anime", "Anime", animeItems, animeItems.map(animeExtRowHtml).join("")),
   ].join("");
-  const noneLoaded = !comicItems.length && !novelItems.length && !animeItems.length;
+  const anyLoaded = (S.extLoaded && (S.extLoaded.comics || S.extLoaded.novels || S.extLoaded.anime)) || comicItems.length || novelItems.length || animeItems.length;
+  const anyLoading = S.extsLoading || S.lnPluginsLoading || S.animeExtsLoading;
   return `<div class="toolbar">
       <input type="search" id="ext-filter" placeholder="Filter extensions (name or language)…" value="${esc(S.extFilter)}" style="width:320px">
-      ${S.extsLoading || S.lnPluginsLoading || S.animeExtsLoading ? `<span class="spinner"></span>` : ""}
+      ${anyLoading ? `<span class="spinner"></span>` : ""}
       <div class="spacer" style="flex:1"></div>
       <button class="btn small" id="ext-refresh">Refresh extension list</button>
     </div>
-    <div id="ext-list">${groupsHtml}${noneLoaded && !S.extsLoading ? `<p class="faint" style="padding:14px">No English/all-language extensions listed yet — press Refresh above.</p>` : ""}</div>
+    <div id="ext-list">${groupsHtml}${!anyLoaded && !anyLoading ? `<p class="faint" style="padding:14px">Expand a group above to load its extensions, or press Refresh to load all.</p>` : ""}</div>
     <div class="section-title" style="margin-top:22px">Extension repositories</div>
     <div id="ext-repos">${reposHtml()}</div>
     <div class="section-title" style="margin-top:26px">Light novels & anime setup</div>
@@ -1924,8 +1951,15 @@ function bindExtensions(root) {
     const tog = e.target.closest("[data-ext-toggle]");
     if (tog) {
       const lang = tog.dataset.extToggle;
-      if (S.extCollapsed.has(lang)) S.extCollapsed.delete(lang); else S.extCollapsed.add(lang);
+      const wasCollapsed = S.extCollapsed.has(lang);
+      if (wasCollapsed) S.extCollapsed.delete(lang); else S.extCollapsed.add(lang);
       renderBrowse();
+      // First expand lazily loads just this kind's data (tab itself opened
+      // instantly with all groups collapsed — Todo.md slow-tab fix).
+      if (wasCollapsed && !(S.extLoaded && S.extLoaded[lang])) {
+        await loadExtGroup(lang);
+        renderBrowse();
+      }
       return;
     }
     const extBtn = e.target.closest("[data-ext]");
@@ -2467,11 +2501,23 @@ function renderChapterList() {
   const q = (S.chapterQuery || "").trim();
   const shown = S.chapters.map((c, i) => [i, c]).filter(([, c]) => (!S.bookmarkedOnly || c.bookmark) && chapterMatches(c, q));
   if (!shown.length) {
+    // Anime with no episodes: legacy rows from an older build carry URL keys
+    // (e.g. /watch/…) that the current AnimeSource host can never resolve —
+    // and with no anime host on the server there are no episodes to fetch
+    // either way. Say so plainly instead of a bare "No chapters.".
+    const isAnime = seriesKind(S.manga) === "anime";
+    const legacyKey = isAnime && S.manga.key && !/^\d+$/.test(String(S.manga.key).trim());
     const msg = q
       ? `No chapters match “${esc(q)}”${S.bookmarkedOnly ? " among bookmarked chapters" : ""}.`
       : S.bookmarkedOnly
         ? "No bookmarked chapters yet — click the bookmark icon next to one."
-        : S.chapters.length ? "No chapters match." : "No chapters.";
+        : S.chapters.length
+          ? "No chapters match."
+          : isAnime
+            ? (legacyKey
+                ? "No episodes yet — this anime was saved by an older build and this server has no anime host. Episodes will load once a server with AnimeSource support is running."
+                : "No episodes yet — this server has no anime host. Episodes will load once a server with AnimeSource support is running.")
+            : "No chapters.";
     host.innerHTML = `<p class="faint" style="padding:12px">${msg}</p>`;
     return;
   }
@@ -3469,7 +3515,7 @@ async function renderSettings() {
       <div class="field"><label>Line height</label><input type="number" id="set-novel-lh" min="1" max="2.5" step="0.05" value="${esc(s.novelLineHeight || 0)}" style="max-width:110px"><span class="faint small">0 = app default (1.75)</span></div>
       <div class="field"><label>Text width</label><input type="number" id="set-novel-width" min="480" max="1000" step="20" value="${esc(s.novelWidth || 0)}" style="max-width:110px"><span class="faint small">px; 0 = app default (720)</span></div>
       <div class="section-title" id="set-sec-anime" style="margin-top:26px">${icon("play")} Anime</div>
-      <p class="hint">Anime comes from Aniyomi APK extensions installed in Browse → Extensions (those need an extension server with anime support — upstream Suwayomi-Server is manga-only today). Playback uses an mpv player this app downloads on request from the button below (nothing video-related is bundled in the installer). Episode downloads use the same downloaded ffmpeg.</p>
+      <p class="hint">Anime extensions are installed from Browse → Extensions. They need a server with anime support to run — upstream Suwayomi-Server only does manga today, so installed anime sources wait (tagged “needs server”) until such a server exists. The mpv player and ffmpeg used for playback and episode downloads are downloaded on request below; nothing video-related is bundled.</p>
       <div id="set-eng-body">${engSettingsHtml(S.engine || {})}</div>
       <div id="set-player-body">${playerSettingsHtml(S.player || {})}</div>
       <div class="field" style="margin-top:12px"><label>Anime extension repositories</label><span class="faint small">Aniyomi APK repositories (index.min.json). Installs happen in Browse → Extensions.</span></div>

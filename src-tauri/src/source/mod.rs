@@ -79,6 +79,12 @@ pub struct SourceInfo {
     /// Aniyomi APK pkg); "" for built-ins — drives the per-source uninstall
     /// button in Browse → Sources.
     pub ext_pkg: String,
+    /// Anime sources only: the extension server has no anime host, so this
+    /// source is installed but cannot browse/play yet. The frontend shows
+    /// installed anime sources with a "needs server" badge instead of
+    /// hiding them (hiding made installs look lost). False for everything
+    /// else. Not persisted — recomputed on every `load_sources_blocking`.
+    pub needs_server: bool,
 }
 
 pub type Listing = (Vec<MangaEntry>, bool);

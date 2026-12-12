@@ -86,6 +86,7 @@ pub fn list_sources(base: &str) -> Result<Vec<SourceInfo>> {
                 latest: s["supportsLatest"].as_bool().unwrap_or(false),
                 nsfw: s["contentWarning"] == "NSFW",
                 ext_pkg: String::new(),
+                needs_server: false,
             }
         })
         .collect())

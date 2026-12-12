@@ -235,11 +235,13 @@ pub struct SourceDto {
     pub nsfw: bool,
     /// Owning extension package ("" for built-ins): per-source uninstall.
     pub ext_pkg: String,
+    /// Anime only: installed, but the server has no anime host yet.
+    pub needs_server: bool,
 }
 
 impl From<&SourceInfo> for SourceDto {
     fn from(s: &SourceInfo) -> Self {
-        Self { id: s.id.clone(), name: s.name.clone(), lang: s.lang.clone(), latest: s.latest, nsfw: s.nsfw, ext_pkg: s.ext_pkg.clone() }
+        Self { id: s.id.clone(), name: s.name.clone(), lang: s.lang.clone(), latest: s.latest, nsfw: s.nsfw, ext_pkg: s.ext_pkg.clone(), needs_server: s.needs_server }
     }
 }
 
