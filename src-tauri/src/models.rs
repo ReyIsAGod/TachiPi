@@ -586,6 +586,7 @@ pub struct EngineDto {
     pub installed: bool,
     pub anime_host: bool,
     pub webview_on: bool,
+    pub audio_pref: String,
     pub apks_dir: String,
     pub log_path: String,
 }

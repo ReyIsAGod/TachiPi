@@ -2499,6 +2499,24 @@ function chapterMatches(c, rawQuery) {
   // "12" should also find "Chapter 12.5"-style names not carried in `number`.
   return false;
 }
+/* Patch the download-state cell of each visible chapter row from the
+   `downloads-changed` payload — in place, so the percent next to the
+   episode number advances smoothly (~3 ticks/s) like the Downloads tab,
+   without re-rendering the whole list (scroll/focus preserved). */
+function patchChapterDlStates(jobs) {
+  const byChapter = new Map((jobs || []).map((j) => [j.chapterId, j]));
+  $$("[data-dlstate]").forEach((cell) => {
+    const cid = +cell.dataset.dlstate;
+    const job = byChapter.get(cid);
+    if (!job) return; // completion/cancel handled by the caller's refresh
+    const label = job.state === "failed"
+      ? `<span class="tag" style="color:var(--bad);border:1px solid var(--bad)">Failed</span>`
+      : job.state === "running"
+        ? `<span class="faint small">${job.kind === "video" ? `${Math.min(100, Math.round((job.frac || 0) * 100))}%` : job.total > 0 ? `${job.done}/${job.total}` : "Preparing…"}</span>`
+        : `<span class="faint small">Queued</span>`;
+    if (cell.innerHTML !== label) cell.innerHTML = label;
+  });
+}
 function renderChapterList() {
   const host = $("#m-chapters"); if (!host || !S.manga) return;
   const q = (S.chapterQuery || "").trim();
@@ -2525,7 +2543,7 @@ function renderChapterList() {
     return;
   }
   host.innerHTML = `<div class="list">${shown.map(([i, c]) => `
-    <div class="row chapter-row ${c.read ? "read" : ""} ${c.bookmark ? "bookmarked" : ""}" data-idx="${i}" data-read="${i}" title="Open ${esc(c.name)}" role="button" tabindex="0" aria-label="Open ${esc(c.name)}">
+    <div class="row chapter-row ${c.read ? "read" : ""} ${c.bookmark ? "bookmarked" : ""}" data-idx="${i}" data-chid="${c.id}" data-read="${i}" title="Open ${esc(c.name)}" role="button" tabindex="0" aria-label="Open ${esc(c.name)}">
       <button class="icon-btn ${c.bookmark ? "on" : ""}" data-bm="${c.id}" title="${c.bookmark ? "Bookmarked — click to remove" : "Bookmark this chapter"}">${icon("bookmark", { outline: !c.bookmark })}</button>
       <div class="row-main">
         <span class="row-title">${esc(c.name)}</span>
@@ -2535,7 +2553,7 @@ function renderChapterList() {
         ${!c.read && c.durationSecs > 0 && c.progressSecs > 0 ? `<span class="faint"> · ${Math.min(99, Math.floor((c.progressSecs / c.durationSecs) * 100))}% watched</span>` : ""}
         ${c.previewUrl ? `<img class="ep-preview" loading="lazy" src="${esc(imgUrl(c.previewUrl))}" alt="">` : ""}
       </div>
-      ${c.downloaded
+      <span data-dlstate="${c.id}">${c.downloaded
         ? `<span class="tag ok">Downloaded</span>`
         : c.progress
           ? `<span class="faint small">${esc(c.progress)}</span>`
@@ -2543,7 +2561,7 @@ function renderChapterList() {
             ? `<span class="tag" style="color:var(--bad);border:1px solid var(--bad)">Failed</span>`
             : c.queued
               ? `<span class="faint small">Queued</span>`
-              : `<button class="btn small" data-dl="${c.id}" aria-label="Download">${icon("download")}</button>`}
+              : `<button class="btn small" data-dl="${c.id}" aria-label="Download">${icon("download")}</button>`}</span>
       <span class="faint small">${fmtDate(c.date)}</span>
       <button class="icon-btn" data-more="${i}" title="More">${icon("moreHoriz")}</button>
     </div>`).join("")}</div>`;
@@ -2694,7 +2712,21 @@ async function playHosterVideo(hoster, req, startSecs) {
   if (!S.reader || S.reader.reqId !== req) return;
   const playable = (videos || []).filter((v) => v && v.url);
   if (!playable.length) throw new Error(`Server “${hoster.name}” returned no playable video`);
+  // Mirror the backend Sub/Dub preference (Settings → Anime → Episode audio):
+  // AniWave-style hosters distinguish Sub/Dub only by videoTitle, and the old
+  // preferred/resolution order silently picked whichever came first. A video
+  // the user explicitly pinned (curVideoUrl, quality menu) still wins.
+  const pref = (S.engine && S.engine.audioPref) || "sub";
+  const prefHit = (pref === "sub" || pref === "dub")
+    ? playable.find((v) => {
+        const t = (v.title || "").toLowerCase();
+        return t === pref || t.startsWith(pref + " ") || t.startsWith(pref + " -") || t.startsWith(pref + ":")
+          || t.includes(" " + pref + " ") || t.includes(" " + pref + " -") || t.includes(" " + pref + ":")
+          || (pref === "sub" && (t.startsWith("subtitle") || t.startsWith("subbed") || t.includes(" subtitle") || t.includes(" subbed")));
+      })
+    : null;
   let video = playable.find((v) => v.url === rd.curVideoUrl)
+    || prefHit
     || playable.find((v) => v.preferred)
     || [...playable].sort((a, b) => (b.resolution || 0) - (a.resolution || 0))[0];
   rd.curHoster = hoster.name;
@@ -3775,6 +3807,7 @@ function engSettingsHtml(en) {
     </div>
     <div class="field"><label>Anime host</label><span class="faint small">${esc(hostTxt)}</span></div>
     <div class="field"><label>WebView extractors</label><label class="chk"><input type="checkbox" id="set-eng-webview" ${en.webviewOn ? "checked" : ""}> Allow sources to use a WebView</label></div>
+    <div class="field"><label>Episode audio</label><span class="seg" id="set-eng-audiopref">${[["sub", "Subs"], ["dub", "Dubs"], ["auto", "Auto"]].map(([v, l2]) => `<button class="btn small${(en.audioPref || "sub") === v ? " active" : ""}" data-audiopref="${v}">${l2}</button>`).join("")}</span><span class="faint small" style="margin-left:8px">Which variant plays/downloads when a source offers both (e.g. AniWave Sub/Dub). Sub downloads include subtitle files.</span></div>
     <div class="field"><label>APKs folder</label><span class="code">${esc(en.apksDir || "")}</span></div>
     <div class="field"><label>Log file</label><span class="code">${esc(en.logPath || "")}</span></div>`;
 }
@@ -3954,6 +3987,14 @@ function bindLnButtons(root) {
     await invoke("set_engine_webview", { on: e.target.checked }).catch(() => {});
     if (S.engine) S.engine.webviewOn = e.target.checked;
     toast(e.target.checked ? "WebView extractors allowed" : "WebView extractors off");
+  });
+  $("#set-eng-audiopref", root)?.addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-audiopref]"); if (!b) return;
+    const v = b.dataset.audiopref;
+    await invoke("set_setting", { key: "anime_audio_pref", value: v }).catch(() => {});
+    if (S.engine) S.engine.audioPref = v;
+    $$("#set-eng-audiopref button", root).forEach((x) => x.classList.toggle("active", x === b));
+    toast(v === "sub" ? "Episodes prefer Subs" : v === "dub" ? "Episodes prefer Dubs" : "Episode audio: Auto (source default)");
   });
   $("#set-novel-font", root)?.addEventListener("change", (e) => invoke("set_setting", { key: "novel_font_size", value: e.target.value }).catch(() => {}));
   $("#set-novel-lh", root)?.addEventListener("change", (e) => invoke("set_setting", { key: "novel_line_height", value: e.target.value }).catch(() => {}));
@@ -4775,11 +4816,29 @@ async function boot() {
     refreshLibraryData().catch(() => {});
   });
   let lastDlSig = "";
+  let lastDlJobIds = new Set();
   await listen("downloads-changed", (jobs) => {
     S.downloads.jobs = jobs || [];
     // Badge only — never re-render #nav: replacing the nav buttons mid-click
     // swallowed clicks (Todo.md item 6). Update rows in place when possible.
     updateDownloadsBadge();
+    // Series page: patch the open episode/chapter rows in place from this
+    // payload (smooth percent from `frac`, ~3 ticks/s) instead of leaving
+    // the stale snapshot the user saw "jump" and never flip to Downloaded.
+    // A job leaving the queue (finished/failed) triggers ONE chapter-list
+    // refresh so the Downloaded badge lands immediately.
+    if (S.manga && !S.reader) {
+      const nowIds = new Set(S.downloads.jobs.map((j) => j.chapterId));
+      const finished = [...lastDlJobIds].some((id) => !nowIds.has(id));
+      lastDlJobIds = nowIds;
+      if (finished) {
+        refreshChapters();
+      } else {
+        patchChapterDlStates(S.downloads.jobs);
+      }
+    } else {
+      lastDlJobIds = new Set(S.downloads.jobs.map((j) => j.chapterId));
+    }
     // Progress ticks arrive ~3x/s while a chapter downloads. Re-rendering
     // the whole Downloads page each tick resets scroll/inputs and looks
     // like the page is refreshing — update the visible rows in place

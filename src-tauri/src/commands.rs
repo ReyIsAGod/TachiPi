@@ -62,6 +62,7 @@ pub async fn app_meta(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Value> 
             installed: state.srv.installed(),
             anime_host: false,
             webview_on: state.db().setting("anime_webview").as_deref() == Some("1"),
+            audio_pref: crate::state::anime_audio_pref(&state.db()),
             apks_dir: anime_ext_dir().to_string_lossy().to_string(),
             log_path: state.srv.log_path().to_string_lossy().to_string(),
         },
@@ -577,6 +578,10 @@ pub async fn get_episode_streams(state: State<'_, Arc<S>>, manga_id: i64, chapte
                     url: v.to_string_lossy().to_string(),
                     title: ch.name.clone(),
                     preferred: true,
+                    subtitle_tracks: downloads::local_subtitles(&p)
+                        .into_iter()
+                        .map(|s| crate::source::TrackEntry { url: s.to_string_lossy().to_string(), lang: String::new(), title: String::new() })
+                        .collect(),
                     ..Default::default()
                 };
                 return Ok(serde_json::json!({
@@ -671,7 +676,7 @@ pub async fn get_episode_stream(state: State<'_, Arc<S>>, manga_id: i64, chapter
                     "url": v.to_string_lossy(),
                     "title": ch.name,
                     "headers": [],
-                    "subtitleTracks": [],
+                    "subtitleTracks": downloads::local_subtitles(&p).iter().map(|s| serde_json::json!({ "url": s.to_string_lossy(), "lang": "", "title": "" })).collect::<Vec<_>>(),
                     "audioTracks": [],
                     "downloaded": true,
                     "progressSecs": ch.progress_secs,
@@ -2271,6 +2276,7 @@ fn engine_dto_blocking(state: &AppState) -> EngineDto {
         installed: srv.installed,
         anime_host,
         webview_on: state.db().setting("anime_webview").as_deref() == Some("1"),
+        audio_pref: crate::state::anime_audio_pref(&state.db()),
         apks_dir: anime_ext_dir().to_string_lossy().to_string(),
         log_path: srv.log_path,
     }
@@ -2369,7 +2375,8 @@ fn resolve_episode_video(
             }
             continue;
         }
-        if let Some(v) = crate::source::pick_video(&vids) {
+        let pref = crate::state::anime_audio_pref(&st.db());
+        if let Some(v) = crate::source::pick_video_pref(&vids, &pref) {
             return Ok(v.clone());
         }
     }
@@ -2407,7 +2414,16 @@ pub async fn player_open(state: State<'_, Arc<S>>, manga_id: i64, chapter_id: i6
         // pin a specific hoster/video (picker); otherwise preferred/best wins.
         let video: crate::source::VideoEntry = if let Some(p) = st.chapter_path(&m, &ch) {
             if let Some(v) = downloads::local_video(&p) {
-                crate::source::VideoEntry { url: v.to_string_lossy().to_string(), title: ch.name.clone(), preferred: true, ..Default::default() }
+                crate::source::VideoEntry {
+                    url: v.to_string_lossy().to_string(),
+                    title: ch.name.clone(),
+                    preferred: true,
+                    subtitle_tracks: downloads::local_subtitles(&p)
+                        .into_iter()
+                        .map(|s| crate::source::TrackEntry { url: s.to_string_lossy().to_string(), lang: String::new(), title: String::new() })
+                        .collect(),
+                    ..Default::default()
+                }
             } else {
                 resolve_episode_video(&st, &m, &ch, hoster_name.as_deref(), video_url.as_deref())?
             }
@@ -2419,6 +2435,22 @@ pub async fn player_open(state: State<'_, Arc<S>>, manga_id: i64, chapter_id: i6
         let mpv_args = crate::source::filter_mpv_args(&video.mpv_args);
         let hwnd = main_window_hwnd(&app);
         let bounds = player_bounds(&app);
+        // Create + position the embedded-video child window on the MAIN
+        // thread: Win32 child creation for a UI-thread parent from a
+        // blocking-pool thread is unreliable (mpv fell back to its own
+        // window every time). The frontend's player_layout reports the
+        // real #player-host rect right after; this is only the initial
+        // whole-window placement until that first layout lands.
+        if let Some(parent) = hwnd {
+            let player = st.player.clone();
+            let app2 = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                let _ = player.ensure_video_host(parent);
+                if let Some(b) = player_bounds(&app2) {
+                    player.layout_video_host(parent, b);
+                }
+            });
+        }
         st.player.open(&video.url, &video.headers, &mpv_args, &sub_urls, &audio_urls, start, hwnd, bounds)?;
         let mgr = st.player.clone();
         let app2 = st.app.clone();

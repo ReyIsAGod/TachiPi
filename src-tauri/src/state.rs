@@ -559,11 +559,12 @@ pub fn pump_downloads(state: Arc<AppState>) {
             // Aniyomi flow: hosters → videos, pick preferred/best fresh at
             // queue time (stream URLs expire — never resolved at browse time).
             let ffmpeg = st.player.ffmpeg_binary();
+            let pref = anime_audio_pref(&st.db());
             let resolved = (|| -> anyhow::Result<crate::source::VideoEntry> {
                 let hosters = src.hosters(&mk, &ck)?;
                 for h in &hosters {
                     let vids = src.videos(h)?;
-                    if let Some(v) = crate::source::pick_video(&vids) {
+                    if let Some(v) = crate::source::pick_video_pref(&vids, &pref) {
                         return Ok(v.clone());
                     }
                 }
@@ -580,6 +581,16 @@ pub fn pump_downloads(state: Arc<AppState>) {
         finish_download(&st, id, r);
     });
     emit_jobs(&state.app, &state);
+}
+
+/// User's anime Sub/Dub preference ("sub" | "dub" | "auto"; default "sub"
+/// for downloads/playback so Sub variants win over Dub when both exist).
+pub fn anime_audio_pref(db: &Db) -> String {
+    match db.setting("anime_audio_pref").as_deref() {
+        Some("dub") => "dub".into(),
+        Some("auto") => "auto".into(),
+        _ => "sub".into(),
+    }
 }
 
 pub fn finish_download(state: &Arc<AppState>, id: u64, r: anyhow::Result<()>) {

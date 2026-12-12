@@ -197,8 +197,43 @@ pub struct TsEntry {
 /// Picks the stream to play/download from one hoster's videos: Aniyomi order
 /// is `preferred` first, then highest resolution, then list order. Videos
 /// with an empty URL (unresolved embed pages) are skipped.
+#[allow(dead_code)] // both call sites now use pick_video_pref; kept as the "auto" baseline
 pub fn pick_video(videos: &[VideoEntry]) -> Option<&VideoEntry> {
+    pick_video_pref(videos, "auto")
+}
+
+/// Like `pick_video`, but honours a Sub/Dub audio preference ("sub" | "dub"
+/// | "auto"). AniWave-style hosters expose Sub and Dub as separate videos
+/// distinguished only by `videoTitle` ("Sub - 1080p" / "Dub - 1080p") with
+/// `preferred=false` and no resolution — preference matching on the title
+/// (case-insensitive substring at a word boundary-ish: title starts with or
+/// contains " sub"/" dub") runs BEFORE the preferred/resolution order, so a
+/// user who asked for Subs never silently gets the Dub variant (the old
+/// default downloaded Dubs). Unmatched preference falls back to `pick_video`.
+pub fn pick_video_pref<'a>(videos: &'a [VideoEntry], pref: &str) -> Option<&'a VideoEntry> {
+    let want = match pref.trim().to_lowercase().as_str() {
+        "sub" => Some("sub"),
+        "dub" => Some("dub"),
+        _ => None,
+    };
     let playable: Vec<&VideoEntry> = videos.iter().filter(|v| !v.url.is_empty()).collect();
+    if let Some(w) = want {
+        let hit = playable.iter().find(|v| {
+            let t = v.title.to_lowercase();
+            t == w
+                || t.starts_with(&format!("{w} "))
+                || t.starts_with(&format!("{w} -"))
+                || t.starts_with(&format!("{w}:"))
+                || (w == "sub" && (t.starts_with("subtitle") || t.starts_with("subbed")))
+                || t.contains(&format!(" {w} "))
+                || t.contains(&format!(" {w} -"))
+                || t.contains(&format!(" {w}:"))
+                || (w == "sub" && (t.contains(" subtitle") || t.contains(" subbed")))
+        });
+        if let Some(v) = hit {
+            return Some(*v);
+        }
+    }
     playable.iter().find(|v| v.preferred).copied().or_else(|| {
         playable
             .iter()
@@ -353,5 +388,28 @@ mod tests {
         assert_eq!(pick_video(&list2).map(|v| v.url.as_str()), Some("b")); // highest resolution
         assert!(pick_video(&[vid("", 1080, true)]).is_none()); // empty URL never playable
         assert!(pick_video(&[]).is_none());
+    }
+
+    /// AniWave shape: Sub/Dub variants distinguished only by title, neither
+    /// preferred, no resolution. The audio preference must select correctly
+    /// (the old code defaulted to whatever came first — Dub).
+    #[test]
+    fn pick_video_pref_matches_sub_dub_titles() {
+        let vid = |url: &str, title: &str| VideoEntry { url: url.into(), title: title.into(), ..Default::default() };
+        let list = vec![vid("dub-low", "Dub - 720p"), vid("sub-hi", "Sub - 1080p")];
+        assert_eq!(pick_video_pref(&list, "sub").map(|v| v.url.as_str()), Some("sub-hi"));
+        assert_eq!(pick_video_pref(&list, "dub").map(|v| v.url.as_str()), Some("dub-low"));
+        // "auto" keeps the historical order (resolution tie → last wins).
+        assert_eq!(pick_video_pref(&list, "auto").map(|v| v.url.as_str()), Some("sub-hi"));
+        // Case-insensitive + " Subtitle" style titles.
+        let list2 = vec![vid("a", "1080p Dub"), vid("b", "1080p Subtitle")];
+        assert_eq!(pick_video_pref(&list2, "sub").map(|v| v.url.as_str()), Some("b"));
+        // No matching title falls back to preferred/resolution order
+        // (resolution tie → last wins, the pre-existing pick_video behavior).
+        let list3 = vec![vid("a", "Hoster1"), vid("b", "Hoster2")];
+        assert_eq!(pick_video_pref(&list3, "sub").map(|v| v.url.as_str()), Some("b"));
+        // Empty-URL Sub variant never wins over a playable Dub.
+        let list4 = vec![vid("", "Sub - 1080p"), vid("d", "Dub - 1080p")];
+        assert_eq!(pick_video_pref(&list4, "sub").map(|v| v.url.as_str()), Some("d"));
     }
 }

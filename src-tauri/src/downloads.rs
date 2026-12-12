@@ -137,6 +137,26 @@ pub fn local_video(path: &Path) -> Option<PathBuf> {
         .map(|n| path.join(n))
 }
 
+/// Subtitle sidecar files (`episode.<lang>.ass/.srt/.vtt`) sitting next to a
+/// downloaded episode video. Passed to mpv via `--sub-files-append` so
+/// offline Sub episodes keep their subtitles (they previously played
+/// subtitle-less even though the files were on disk).
+pub fn local_subtitles(path: &Path) -> Vec<PathBuf> {
+    if !path.is_dir() {
+        return Vec::new();
+    }
+    let mut v: Vec<PathBuf> = listing(path)
+        .into_iter()
+        .filter(|n| {
+            let l = n.to_lowercase();
+            ["ass", "srt", "vtt", "ssa"].iter().any(|e| l.ends_with(&format!(".{e}")))
+        })
+        .map(|n| path.join(n))
+        .collect();
+    v.sort();
+    v
+}
+
 fn subtitle_ext(url: &str) -> String {
     let path = url.split('?').next().unwrap_or(url).to_lowercase();
     for e in ["ass", "srt", "vtt", "ssa"] {

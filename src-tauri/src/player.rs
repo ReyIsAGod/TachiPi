@@ -126,12 +126,21 @@ impl PlayerManager {
         });
     }
 
-    pub fn stop_process(&self) {
+    /// Kill the mpv child only. The embedded host window SURVIVES so the
+    /// next `open()` (episode switch) reuses it — `open()` calls this first,
+    /// and destroying the host there raced the caller-side UI-thread
+    /// creation that feeds `--wid` (mpv then found a dead HWND and opened
+    /// its own window).
+    fn stop_child(&self) {
         self.stop_requested.store(true, Ordering::SeqCst);
         if let Some(mut c) = self.child.lock().unwrap().take() {
             let _ = c.kill();
             let _ = c.wait();
         }
+    }
+
+    pub fn stop_process(&self) {
+        self.stop_child();
         self.destroy_video_host();
     }
 
@@ -145,6 +154,16 @@ impl PlayerManager {
     #[cfg(not(windows))]
     pub fn ensure_video_host(&self, _parent_hwnd: isize) -> isize {
         0
+    }
+
+    /// Current embedded-video host HWND (0 = none). Read-only: unlike
+    /// `ensure_video_host`, this never creates a window — `open()` calls it
+    /// from a blocking-pool thread, and a window created there belongs to a
+    /// thread with no message loop, so mpv renders to a surface that never
+    /// paints (the "mpv opens its own window" bug). Creation happens on the
+    /// UI thread via `ensure_video_host` before `open()` is called.
+    pub fn video_host(&self) -> isize {
+        *self.video_hwnd.lock().unwrap()
     }
 
     /// Move/resize the embedded video window to `bounds` (client coords of
@@ -333,7 +352,8 @@ impl PlayerManager {
     /// `audio_tracks` are external track URLs added on load.
     pub fn open(&self, url: &str, headers: &[(String, String)], mpv_args: &[(String, String)], sub_tracks: &[String], audio_tracks: &[String], start_secs: f64, parent_hwnd: Option<isize>, bounds: Option<(i32, i32, i32, i32)>) -> Result<()> {
         let bin = self.mpv_binary().ok_or_else(|| anyhow!("mpv player is not installed — install it from Settings → Anime"))?;
-        self.stop_process();
+        // Kill the previous mpv but KEEP the host window (see stop_child).
+        self.stop_child();
         self.stop_requested.store(false, Ordering::SeqCst);
         let ipc = ipc_address();
         self.set_ipc(ipc.clone());
@@ -351,8 +371,11 @@ impl PlayerManager {
         // failed, mpv opens its own window (still IPC-driven) — embedding
         // into the top-level Tauri HWND was the old bug (video hidden
         // under WebView2; see ensure_video_host_impl).
+        // NOTE: read-only here — the host window must be CREATED on the UI
+        // thread by the caller (see video_host()); creating it on this
+        // blocking thread produced orphan windows mpv silently abandoned.
         let host_hwnd = parent_hwnd.unwrap_or(0);
-        let embedded = host_hwnd != 0 && self.ensure_video_host(host_hwnd) != 0;
+        let embedded = host_hwnd != 0 && self.video_host() != 0;
         if embedded {
             if let Some(b) = bounds {
                 self.layout_video_host(host_hwnd, b);
@@ -398,7 +421,10 @@ impl PlayerManager {
         }
         cmd.arg(url);
         cmd.stdin(Stdio::null());
-        if let Some(f) = log {
+        if let Some(mut f) = log {
+            // Embedding outcome into the same log mpv writes to — makes a
+            // silent standalone fallback diagnosable after the fact.
+            let _ = writeln!(f, "[tachipi] mpv embedded={} parent_hwnd={} host={}", embedded, host_hwnd, self.video_hwnd.lock().unwrap());
             let err = f.try_clone().unwrap_or_else(|_| File::create("nul").unwrap());
             cmd.stdout(Stdio::from(f)).stderr(Stdio::from(err));
         } else {
@@ -557,18 +583,26 @@ fn register_video_host_class() -> bool {
     use windows::Win32::Foundation::HINSTANCE;
     use windows::Win32::UI::WindowsAndMessaging::{RegisterClassW, WNDCLASSW};
     use windows::core::PCWSTR;
-    let name: Vec<u16> = VIDEO_HOST_CLASS.encode_utf16().chain(std::iter::once(0)).collect();
-    let hinstance = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) }
-        .map(|h| HINSTANCE(h.0))
-        .unwrap_or_default();
-    let wc = WNDCLASSW {
-        lpfnWndProc: Some(host_window_proc),
-        hInstance: hinstance,
-        lpszClassName: PCWSTR(name.as_ptr()),
-        ..Default::default()
-    };
-    let atom = unsafe { RegisterClassW(&wc) };
-    atom != 0
+    // Register ONCE per process: a second RegisterClassW for the same name
+    // fails (ERROR_CLASS_ALREADY_EXISTS) — previously that silently flipped
+    // every later open() to the standalone-window fallback.
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    static OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    ONCE.call_once(|| {
+        let name: Vec<u16> = VIDEO_HOST_CLASS.encode_utf16().chain(std::iter::once(0)).collect();
+        let hinstance = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) }
+            .map(|h| HINSTANCE(h.0))
+            .unwrap_or_default();
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(host_window_proc),
+            hInstance: hinstance,
+            lpszClassName: PCWSTR(name.as_ptr()),
+            ..Default::default()
+        };
+        let atom = unsafe { RegisterClassW(&wc) };
+        OK.store(atom != 0, std::sync::atomic::Ordering::SeqCst);
+    });
+    OK.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 #[cfg(windows)]
@@ -581,7 +615,14 @@ fn ensure_video_host_impl(mgr: &PlayerManager, parent_hwnd: isize) -> isize {
     }
     let mut slot = mgr.video_hwnd.lock().unwrap();
     if *slot != 0 {
-        return *slot;
+        // Revalidate: a destroyed/stale handle (host destroyed cross-thread
+        // by stop_process, or parent recreated) must not be handed to mpv —
+        // it would fail to render there and open its own window instead.
+        use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+        if unsafe { IsWindow(Some(HWND(*slot as *mut core::ffi::c_void))) }.as_bool() {
+            return *slot;
+        }
+        *slot = 0;
     }
     if !register_video_host_class() {
         return 0;
