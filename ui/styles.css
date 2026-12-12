@@ -569,14 +569,15 @@ body.player-fullscreen #view-reader.player-fullscreen { inset: 0; padding: 0; }
 #view-reader.player-fullscreen .reader-progressbar { display: none; }
 #view-reader.player-fullscreen .player-stage { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
 #view-reader.player-fullscreen .player-host { position: absolute; inset: 0; }
-/* Fullscreen slim bar: the guaranteed-visible HTML affordance. It lives
-   IN FLOW below the stage (never under the native video HWND, which is
-   raised HWND_TOP and would cover any overlay), so it is always
-   clickable in fullscreen: Back, play/pause, seek, time, Exit
-   fullscreen. It collapses to a 3px progress sliver a few seconds after
-   the last mouse move; moving the mouse revives it. uosc inside mpv is
-   the rich fullscreen surface on top of this — this bar is the floor
-   that exists even if uosc failed to load. */
+/* Fullscreen slim bar: the guaranteed-visible HTML affordance. It is a
+   SIBLING after .player-stage in the reader's flex column (never inside
+   the stage, whose fullscreen .player-host is inset:0 under the native
+   video HWND raised HWND_TOP — anything inside the stage is covered),
+   so it always gets its own reserved strip and stays clickable:
+   Back, play/pause, seek, time, Exit fullscreen. It collapses to a 3px
+   progress sliver a few seconds after the last mouse move; moving the
+   mouse revives it. uosc inside mpv (forced visible via min-visibility
+   while fullscreen) is the rich surface on top of this floor. */
 .player-fs-bar { display: none; }
 #view-reader.player-fullscreen .player-fs-bar { display: flex; align-items: center; gap: 10px; padding: 8px 14px;
   background: var(--bg-2); border-top: 1px solid var(--border); color: var(--text); flex: 0 0 auto; }

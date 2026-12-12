@@ -670,13 +670,20 @@ let proc = null;
     const fsShown = !!fsBar && getComputedStyle(fsBar).display !== 'none'
       && document.body.classList.contains('player-fullscreen')
       && !!document.querySelector('#view-reader.player-fullscreen');
+    // Round 11: the bar must be a SIBLING after .player-stage (the stage's
+    // fullscreen .player-host is inset:0 under the native video HWND, so
+    // anything inside the stage is covered and unclickable).
     const fsInFlow = !!fsBar && !!document.querySelector('#player-host')
+      && !document.querySelector('.player-stage')?.contains(fsBar)
+      && fsBar.parentElement === document.querySelector('#view-reader')
       && (fsBar.compareDocumentPosition(document.querySelector('#player-host')) & Node.DOCUMENT_POSITION_PRECEDING) !== 0;
+    // Round 11: no top progress bar in the anime player.
+    const noTopProgress = !document.querySelector('#view-reader .reader-progressbar');
     const fsExitShown = !!document.querySelector('#fs-exit') && /Exit fullscreen/.test(document.querySelector('#fs-exit').textContent);
     await togglePlayerFullscreen(S.reader); // exit again for later tests
     await new Promise(r => setTimeout(r, 200));
     eval('invoke = orig');
-    return { boundsOk, openCalled, pctOk, pctLabelOk, navSameNode: navBefore === navAfter, inPlaceOk, pickerShown, pickerNoPlay, qualityShown, skipShown, fillerOk, fsBarPresent, fsBarWindowedHidden, fsShown, fsInFlow, fsExitShown };
+    return { boundsOk, openCalled, pctOk, pctLabelOk, navSameNode: navBefore === navAfter, inPlaceOk, pickerShown, pickerNoPlay, qualityShown, skipShown, fillerOk, fsBarPresent, fsBarWindowedHidden, fsShown, fsInFlow, fsExitShown, noTopProgress };
   })()`);
   check("player: openPlayer passes bounds and renders host", todoFix.openCalled && todoFix.boundsOk, JSON.stringify(todoFix));
   check("aniyomi picker: hoster picker first, then quality + OP skip", todoFix.pickerShown && todoFix.pickerNoPlay && todoFix.qualityShown && todoFix.skipShown, JSON.stringify(todoFix));
@@ -684,7 +691,8 @@ let proc = null;
   check("anime tab: watched % from progressSecs/durationSecs", todoFix.pctOk === true, JSON.stringify(todoFix));
   check("downloads: video jobs show %, manga shows pages", todoFix.pctLabelOk === true, JSON.stringify(todoFix));
   check("downloads tick: nav button node survives (clicks land), rows update in place", todoFix.navSameNode === true && todoFix.inPlaceOk === true, JSON.stringify(todoFix));
-  check("fullscreen: slim bar present, hidden windowed, shown+in-flow in fullscreen with Exit", todoFix.fsBarPresent === true && todoFix.fsBarWindowedHidden === true && todoFix.fsShown === true && todoFix.fsInFlow === true && todoFix.fsExitShown === true, JSON.stringify(todoFix));
+  check("fullscreen: slim bar present, hidden windowed, shown as sibling-after-stage in fullscreen with Exit", todoFix.fsBarPresent === true && todoFix.fsBarWindowedHidden === true && todoFix.fsShown === true && todoFix.fsInFlow === true && todoFix.fsExitShown === true, JSON.stringify(todoFix));
+  check("anime player: no top progress bar in windowed mode (bottom seek only)", todoFix.noTopProgress === true, JSON.stringify(todoFix));
   // Todo.md (new) regressions:
   //  #1 installed anime sources visible in Sources, badged needsServer
   //  #2 Extensions tab opens collapsed + lazy-loads per group on expand

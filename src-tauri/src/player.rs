@@ -785,6 +785,23 @@ impl PlayerManager {
         ])
     }
 
+    /// Force uosc's chrome visible (min-visibility 1) or restore normal
+    /// proximity behavior (0). Embedded playback needs this: uosc's
+    /// proximity path keys off mpv's `mouse-pos`, which never updates for
+    /// mouse moves over the embedded child HWND (the WebView2 surface owns
+    /// input), so elements stay at visibility 0 no matter where the cursor
+    /// goes — only persistency (pause) or a flash ever showed them. The
+    /// min-visibility floor bypasses proximity entirely. Best-effort.
+    pub fn set_uosc_min_visibility(&self, visible: bool) -> Result<()> {
+        self.command(&[
+            serde_json::json!("script-message"),
+            serde_json::json!("uosc"),
+            serde_json::json!("set-min-visibility"),
+            serde_json::json!(if visible { "1" } else { "0" }),
+            serde_json::json!("timeline,controls,volume,top_bar"),
+        ])
+    }
+
     /// Probe the running mpv for uosc: uosc publishes `user-data/uosc`
     /// (probe-verified against the pinned build: `get_property script-list`
     /// does not exist there, and the `script-list` command rejects our

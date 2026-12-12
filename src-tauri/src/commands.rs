@@ -2600,11 +2600,15 @@ pub async fn player_toggle_fullscreen(state: State<'_, Arc<S>>) -> CmdResult<boo
                 let _ = e;
             }).ok();
         }
-        // Entering fullscreen (embedded or standalone): flash uosc's chrome
-        // so controls are visible immediately instead of only on a
-        // cursor-edge hover (the "no ui in fullscreen" report). Best-effort.
-        if now && !st.player.ipc_name().is_empty() {
-            let _ = st.player.flash_uosc_ui();
+        // Fullscreen chrome: force uosc visible while fullscreen (its
+        // proximity path never fires over the embedded HWND — see
+        // set_uosc_min_visibility) and restore proximity on exit. Flash
+        // too so the surface animates in. Best-effort throughout.
+        if !st.player.ipc_name().is_empty() {
+            let _ = st.player.set_uosc_min_visibility(now);
+            if now {
+                let _ = st.player.flash_uosc_ui();
+            }
         }
         Ok(now)
     })

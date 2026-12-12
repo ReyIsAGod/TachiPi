@@ -3271,8 +3271,9 @@ function patchPlayerChrome(rd) {
     seekEl.value = Math.round(pos);
   }
   const pct = dur > 0 ? Math.min(100, Math.round((pos / dur) * 100)) : 0;
-  const bar = $(".reader-progressbar > div");
-  if (bar) bar.style.width = `${pct}%`;
+  // No top progress bar in the anime player (Todo.md round 11: only the
+  // bottom seek slider) — manga/novel readers keep theirs. The fullscreen
+  // slim bar's sliver is patched below with the rest of the fs bar.
   const label = `${fmtSecs(pos)}${dur > 0 ? ` / ${fmtSecs(dur)}` : ""}`;
   $$(".player-time").forEach((el) => { if (el.textContent !== label) el.textContent = label; });
   const volEl = $("#pl-vol");
@@ -3463,7 +3464,6 @@ function renderPlayerReader(root, rd) {
       </div>
       <button class="btn small ${ch.bookmark ? "on" : ""}" id="rd-bookmark" title="Bookmark this episode (B)">${icon("bookmark", { outline: !ch.bookmark })} ${ch.bookmark ? "Bookmarked" : "Bookmark"}</button>
     </div>
-    <div class="reader-progressbar"><div style="width:${pct}%"></div></div>
     <div class="reader-stage player-stage" id="rd-stage">
       ${rd.error
         ? `<div class="reader-error"><div class="reader-error-ic">${icon("errorOutline", { outline: true, cls: "ic ic-hero" })}</div><span>${esc(rd.error)}</span>
@@ -3486,7 +3486,8 @@ function renderPlayerReader(root, rd) {
                <span class="reader-page-ind player-time">${fmtSecs(pos)}${dur > 0 ? ` / ${fmtSecs(dur)}` : ""}</span>
                <button class="btn small" id="pl-fullscreen" title="Toggle fullscreen (F)">${icon(rd.fullscreen ? "fullscreenExit" : "fullscreen")} ${rd.fullscreen ? "Exit fullscreen" : "Fullscreen"}</button>
              </div>
-             ${installing ? `<div class="reader-loading"><span class="spinner lg"></span><span>${esc(S.player.message || "Installing player…")}</span></div>` : ""}${fsBarHtml(rd, ps, ch, pos, dur, pct)}`}</div>`;
+             ${installing ? `<div class="reader-loading"><span class="spinner lg"></span><span>${esc(S.player.message || "Installing player…")}</span></div>` : ""}`}</div>
+    ${fsBarHtml(rd, ps, ch, pos, dur, pct)}`;
   $("#rd-back", root).onclick = closeReader;
   $("#rd-prevch", root)?.addEventListener("click", () => gotoChapter(rd.idx + 1, false));
   $("#rd-nextch", root)?.addEventListener("click", () => gotoChapter(rd.idx - 1, false));
