@@ -1757,6 +1757,117 @@ pub async fn ln_uninstall_plugin(state: State<'_, Arc<S>>, plugin_id: String) ->
 
 pub const DEFAULT_ANIME_REPO: &str = "https://raw.githubusercontent.com/aniyomiorg/aniyomi-extensions/repo/index.min.json";
 
+/// Built-in anime extension-repository catalog (plug-and-play): every index
+/// below is seeded into `anime_repositories` on first run so it is *present*
+/// in Settings → Extension servers, but only rows the user ticks (`enabled`)
+/// actually serve extensions in Browse → Extensions — listing and install
+/// both filter on `enabled`, and installed APKs still surface when their repo
+/// is disabled. Counts/dates were verified live against each index on
+/// 2026-12-12 (see plan.md §4); re-verify before trusting them again.
+///
+/// Fresh installs enable only the official repo (3 self-hosted-media APKs —
+/// nothing can play until the anime host exists, plan.md §6). Community
+/// catalogs stay disabled until P0 verifies their APKs (plan.md §5) — ticking
+/// one is the explicit opt-in. Existing installs keep their rows/toggles
+/// untouched: the catalog is seeded disabled-only for them. Seeding is
+/// one-time (`anime_catalog_v1_done`); `ON CONFLICT DO NOTHING` means
+/// re-seeding never flips a user's saved toggles. Dead ends are deliberately
+/// absent: Secozzi (manga "switch to Animiru" placeholder), Kohi-den
+/// (archived, no published index), Keiyoushi (manga-only placeholders).
+/// Tuple: (display name, index URL, one-line note, enabled on fresh installs).
+pub const ANIME_REPO_CATALOG: &[(&str, &str, &str, bool)] = &[
+    (
+        "Official Aniyomi",
+        DEFAULT_ANIME_REPO,
+        "Archived official repo — 3 self-hosted-media APKs only (Google Drive, GoogleDriveIndex, Jellyfin).",
+        true,
+    ),
+    (
+        "Yūzōnō",
+        "https://raw.githubusercontent.com/yuzono/anime-repo/repo/index.min.json",
+        "Community successor to the official catalog — 234 extensions (57 English). For Anikku/Animiru & forks.",
+        false,
+    ),
+    (
+        "Salmanbappi",
+        "https://raw.githubusercontent.com/salmanbappi/extensions-repo/repo/index.min.json",
+        "English-heavy community catalog — 100 extensions (60 English): AllAnime, AnimePahe, Gogoanime, HiAnime…",
+        false,
+    ),
+    (
+        "Aniyomi Revived (Blackyfi)",
+        "https://raw.githubusercontent.com/Blackyfi/aniyomi-revived-anime-extensions/repo/index.min.json",
+        "Largest catalog — 263 extensions (55 English). Self-signed fork of Yūzōnō; updates won't cross between signers.",
+        false,
+    ),
+    (
+        "Ruuberth",
+        "https://raw.githubusercontent.com/ruuuberth/anime-repo/repo/index.min.json",
+        "Community catalog — 100 extensions (20 English, 54 Spanish).",
+        false,
+    ),
+    (
+        "Stenly Anime",
+        "https://raw.githubusercontent.com/stenlysayd/anime-repo/repo/index.min.json",
+        "Signed community catalog — 112 extensions (27 English, 55 Indonesian).",
+        false,
+    ),
+    (
+        "Goddivor (aniyomi-addons)",
+        "https://raw.githubusercontent.com/aniyomi-addons/anime-extensions-repo/repo/index.min.json",
+        "French-focused community catalog — 16 extensions; main English entry is AnimeKai.",
+        false,
+    ),
+    (
+        "aniyomi-addons (curated)",
+        "https://raw.githubusercontent.com/aniyomi-addons/anime-extensions-select/repo/index.min.json",
+        "Curated single-source pick from aniyomi-addons (VoirAnime, French).",
+        false,
+    ),
+    (
+        "Cursedyomi",
+        "https://raw.githubusercontent.com/Claudemirovsky/cursedyomi-extensions/repo/index.min.json",
+        "Portuguese/Turkish sources — 31 extensions. Stale (last push Jan 2025).",
+        false,
+    ),
+    (
+        "bubz727 (anime-repo-id)",
+        "https://raw.githubusercontent.com/bubz727/anime-repo-id/repo/index.min.json",
+        "Indonesian sources — 32 extensions.",
+        false,
+    ),
+    (
+        "Xun2202",
+        "https://raw.githubusercontent.com/Xun2202/xun-anime-extensions/repo/index.min.json",
+        "Personal catalog — 10 extensions, mostly 18+ (1 SFW Jellyfin).",
+        false,
+    ),
+    (
+        "rentaroarvin",
+        "https://raw.githubusercontent.com/rentaroarvin/rentaro-repo/repo/index.min.json",
+        "Personal catalog — 7 English extensions (Arvin-* mirrors + Rentaro).",
+        false,
+    ),
+    (
+        "Shiawase",
+        "https://raw.githubusercontent.com/fluxxex90etc/shiawase-anime-repo/repo/index.min.json",
+        "Catalog for the Shiawase/Ryukomik app — 12 extensions (2 English, 10 Indonesian).",
+        false,
+    ),
+    (
+        "AnimeTV",
+        "https://raw.githubusercontent.com/TyranitarTar/AnimeTV-Aniyomi-Repo/repo/index.min.json",
+        "Personal catalog — 3 extensions (2 English, 1 French).",
+        false,
+    ),
+    (
+        "BCAMLOARD builder",
+        "https://bcamloard.github.io/aniyomi-repo/anime/index.min.json",
+        "Repo builder, not a catalog — 1 generated sample extension (archive.org) you extend via its dashboard.",
+        false,
+    ),
+];
+
 #[derive(serde::Deserialize, serde::Serialize, Clone, Default)]
 struct AnimeIndexSource {
     #[serde(default)]
@@ -1808,11 +1919,32 @@ fn anime_fetch_index(db: &Db, url: &str) -> Result<Vec<AnimeIndexItem>> {
     }
 }
 
-fn anime_ensure_default_repo(db: &Db) {
-    if db.anime_repositories().is_empty() && db.setting("anime_default_repo_done").is_none() {
-        db.add_anime_repository(DEFAULT_ANIME_REPO);
-        db.set_setting("anime_default_repo_done", "1");
+/// Built-in catalog metadata for a URL, if it is part of `ANIME_REPO_CATALOG`.
+fn anime_catalog_meta(url: &str) -> Option<(&'static str, &'static str)> {
+    ANIME_REPO_CATALOG
+        .iter()
+        .find(|(_, u, _, _)| *u == url)
+        .map(|(n, _, note, _)| (*n, *note))
+}
+
+/// Seed the built-in catalog once. Fresh installs (no repositories yet and no
+/// prior default-seed flag) get the catalog with the official repo enabled
+/// and everything else present-but-disabled. Existing installs keep their
+/// saved rows and toggles untouched — the catalog arrives disabled-only so
+/// nothing starts serving extensions (or breaks signature continuity) until
+/// the user ticks it. Idempotent and safe to call on every list/fetch.
+fn anime_ensure_catalog_repos(db: &Db) {
+    if db.setting("anime_catalog_v1_done").is_some() {
+        return;
     }
+    let fresh = db.anime_repositories().is_empty() && db.setting("anime_default_repo_done").is_none();
+    // Tiny increasing added_at values (1, 2, …) so catalog order (the tuple
+    // order above) survives the repositories query's ORDER BY added_at and
+    // built-ins always list ahead of any user-added repository.
+    for (i, (_, url, _, fresh_enabled)) in ANIME_REPO_CATALOG.iter().enumerate() {
+        db.add_anime_repository_catalog(url, fresh && *fresh_enabled, i as i64 + 1);
+    }
+    db.set_setting("anime_catalog_v1_done", "1");
 }
 
 fn anime_ext_dir() -> PathBuf {
@@ -1824,8 +1956,18 @@ pub async fn anime_list_repositories(state: State<'_, Arc<S>>) -> CmdResult<Vec<
     let st = state.inner().clone();
     run_blocking(move || {
         let db = st.db();
-        anime_ensure_default_repo(&db);
-        Ok(db.anime_repositories().into_iter().map(|(url, enabled)| AnimeRepoDto { url, enabled }).collect())
+        anime_ensure_catalog_repos(&db);
+        Ok(db
+            .anime_repositories()
+            .into_iter()
+            .map(|(url, enabled)| {
+                let (name, note, builtin) = match anime_catalog_meta(&url) {
+                    Some((n, note)) => (n.to_string(), note.to_string(), true),
+                    None => ("Custom repository".to_string(), String::new(), false),
+                };
+                AnimeRepoDto { url, enabled, name, note, builtin }
+            })
+            .collect())
     })
     .await
 }
@@ -1873,7 +2015,7 @@ pub async fn anime_list_available_extensions(state: State<'_, Arc<S>>) -> CmdRes
     let st = state.inner().clone();
     run_blocking(move || {
         let db = st.db();
-        anime_ensure_default_repo(&db);
+        anime_ensure_catalog_repos(&db);
         let installed_rows = db.anime_extensions();
         let installed: HashMap<String, i64> = installed_rows.iter().map(|(pkg, _n, _l, _v, code, _a, _ns, _r, _s)| (pkg.clone(), *code)).collect();
         let mut merged: Vec<AnimeExtDto> = vec![];
@@ -1945,7 +2087,7 @@ fn anime_install_extension_blocking(state: &AppState, pkg: &str) -> Result<()> {
         anyhow::bail!("the anime engine (extension server) is not running — start it first (Settings → Extension servers), then install");
     }
     let db = state.db();
-    anime_ensure_default_repo(&db);
+    anime_ensure_catalog_repos(&db);
     let mut found: Option<AnimeIndexItem> = None;
     let mut repo_url = String::new();
     let mut repo_base = String::new();
@@ -2738,6 +2880,36 @@ mod tests {
         // Package validation rejects traversal-y ids used as folder names.
         assert!(anime_validate_pkg("../evil").is_err());
         assert!(anime_validate_pkg("eu.kanade.tachiyomi.animeextension.en.site").is_ok());
+    }
+
+    /// Plug-and-play catalog: fresh installs get every built-in present with
+    /// only the official repo enabled; re-seeding never flips saved toggles
+    /// or rows the user already had (custom repos / disabled official).
+    #[test]
+    fn anime_catalog_seeds_present_but_disabled() {
+        let db = Db::open_in_memory_for_test();
+        anime_ensure_catalog_repos(&db);
+        let repos = db.anime_repositories();
+        assert_eq!(repos.len(), ANIME_REPO_CATALOG.len());
+        // Fresh install: official enabled, every community catalog disabled.
+        for (url, enabled) in &repos {
+            assert_eq!(*enabled, url == DEFAULT_ANIME_REPO, "fresh-install enabled state for {url}");
+        }
+        // Catalog order survives (added_at encoded in the seed).
+        assert_eq!(repos[0].0, ANIME_REPO_CATALOG[0].1);
+        assert_eq!(repos[1].0, ANIME_REPO_CATALOG[1].1);
+        // User disables the official repo, adds a custom one, re-seeds:
+        // both must be preserved verbatim (no resurrect, no flip).
+        db.set_anime_repository_enabled(DEFAULT_ANIME_REPO, false);
+        db.add_anime_repository("https://example.com/custom/index.min.json");
+        anime_ensure_catalog_repos(&db);
+        let repos = db.anime_repositories();
+        assert_eq!(repos.len(), ANIME_REPO_CATALOG.len() + 1);
+        assert!(!repos.iter().find(|(u, _)| u == DEFAULT_ANIME_REPO).unwrap().1);
+        assert!(repos.iter().find(|(u, _)| u.contains("example.com")).unwrap().1);
+        // Metadata lookup distinguishes catalog rows from custom ones.
+        assert!(anime_catalog_meta(DEFAULT_ANIME_REPO).is_some());
+        assert!(anime_catalog_meta("https://example.com/custom/index.min.json").is_none());
     }
 }
 

@@ -446,7 +446,11 @@ let proc = null;
         { pkg: 'eu.kanade.tachiyomi.animeextension.all.test', name: 'TestAnime', lang: 'all', version: '1.0', nsfw: false, installed: true, hasUpdate: false, sources: [{ id: '123', name: 'Test Source', lang: 'en', baseUrl: 'https://example.com' }] },
         { pkg: 'eu.kanade.tachiyomi.animeextension.all.other', name: 'OtherAnime', lang: 'all', version: '2.0', nsfw: false, installed: false, hasUpdate: false, sources: [{ id: '456', name: 'Other Source', lang: 'en', baseUrl: '' }] },
       ];
-      if (cmd === 'anime_list_repositories') return [{ url: 'https://example.com/index.min.json', enabled: true }];
+      if (cmd === 'anime_list_repositories') return [
+        { url: 'https://raw.githubusercontent.com/aniyomiorg/aniyomi-extensions/repo/index.min.json', enabled: true, name: 'Official Aniyomi', note: 'Archived official repo.', builtin: true },
+        { url: 'https://raw.githubusercontent.com/salmanbappi/extensions-repo/repo/index.min.json', enabled: false, name: 'Salmanbappi', note: 'English-heavy community catalog.', builtin: true },
+        { url: 'https://example.com/index.min.json', enabled: true, name: 'Custom repository', note: '', builtin: false },
+      ];
       if (cmd === 'get_settings') return orig('get_settings', args).catch(() => ({}));
       return orig(cmd, args);
     };
@@ -461,6 +465,14 @@ let proc = null;
     const serversGrouped = !!document.querySelector('#set-sec-server') && !!document.querySelector('#set-sec-lightnovels') && !!document.querySelector('#set-sec-anime') && !document.querySelector('[data-set-section="lightnovels"],[data-set-section="anime"]');
     const updatesInAbout = !!document.querySelector('[data-set-section="about"] #set-check-updates') && !!document.querySelector('[data-set-section="about"] #set-updates-check') && !document.querySelector('[data-set-section="updates"]');
     const hasEngInstallState = !!document.querySelector('#set-eng-stop,#set-eng-restart');
+    // Plug-and-play catalog: built-ins render name+note+tag with NO Remove;
+    // the custom row keeps Remove. Only ticked repos serve extensions.
+    const repoHost = document.querySelector('#set-anime-repos');
+    const repoHtmlTxt = repoHost ? repoHost.textContent : '';
+    const catalogOk = repoHtmlTxt.includes('Official Aniyomi') && repoHtmlTxt.includes('OFFICIAL')
+      && repoHtmlTxt.includes('Salmanbappi') && repoHtmlTxt.includes('BUILT-IN')
+      && repoHtmlTxt.includes('Custom repository') && repoHtmlTxt.includes('only ticked repositories serve');
+    const catalogDelCount = repoHost ? (repoHost.innerHTML.match(/data-anime-repo-del=/g) || []).length : -1;
     eval('invoke = orig');
     S.engine = prevEngine;
     S.tab = 'browse'; S.browseTab = 'extensions';
@@ -504,7 +516,7 @@ let proc = null;
     const grp2 = extensionsHtml();
     const collapseOk = grp2.includes('data-ext-toggle="anime"') && !grp2.includes('Anime ALL');
     S.exts = prevExts; S.lnPlugins = prevLn; S.animeExts = prevAnime; S.extCollapsed = prevColl;
-    return { engOk, noJellyfinFields, serversGrouped, updatesInAbout, hasEngInstallState, browseOk, secFound: !!sec, groupsOk, toggles, showsEN, hidesJA, collapseOk, uninstallOk, webviewOk, singleListOk };
+    return { engOk, noJellyfinFields, serversGrouped, updatesInAbout, hasEngInstallState, browseOk, secFound: !!sec, groupsOk, toggles, showsEN, hidesJA, collapseOk, uninstallOk, webviewOk, singleListOk, catalogOk, catalogDelCount };
   })()`);
   // Hybrid architecture (anime.md): Jellyfin stays as the native source
   // alongside the Aniyomi engine, so its fields remain in Settings.
@@ -513,6 +525,7 @@ let proc = null;
   check("extensions tab: each extension listed exactly once (kind groups only)", animeUi.singleListOk === true, JSON.stringify(animeUi));
   check("extensions tab: Comics/Light novels/Anime collapsible groups, en+all only", animeUi.groupsOk && animeUi.toggles >= 3 && animeUi.showsEN && animeUi.hidesJA && animeUi.collapseOk, JSON.stringify(animeUi));
   check("sources tab: uninstall button only for uninstallable sources; engine webview switch present", animeUi.uninstallOk && animeUi.webviewOk, JSON.stringify(animeUi));
+  check("settings anime catalog: built-ins named/tagged without Remove, custom removable, only-ticked-serve copy", animeUi.catalogOk === true && animeUi.catalogDelCount === 1, JSON.stringify(animeUi));
   // Regression: binders re-run on every watcher tick; repeated binding must
   // not stack handlers (one click = one install + one toast).
   const bindOnceRes = await evaluate(cdp, `(() => {

@@ -3825,15 +3825,22 @@ function animeExtRowHtml(e) {
       </div>`;
 }
 function animeReposHtml() {
+  // Plug-and-play catalog: every built-in index is present here, but only
+  // ticked (enabled) repositories serve extensions in Browse → Extensions.
+  // Built-ins are disabled rather than removed (they re-seed on upgrade);
+  // custom URLs added below can be removed freely.
   const rows = (S.animeRepos || []).map((r) => `
-    <div class="row"><div class="row-main"><div class="row-sub code">${esc(r.url)}</div></div>
+    <div class="row"><div class="row-main"><strong>${esc(r.name || "Custom repository")}</strong>
+      ${r.builtin ? ` <span class="tag lang">${r.url === "https://raw.githubusercontent.com/aniyomiorg/aniyomi-extensions/repo/index.min.json" ? "OFFICIAL" : "BUILT-IN"}</span>` : ""}
+      ${r.note ? `<div class="row-sub">${esc(r.note)}</div>` : ""}
+      <div class="row-sub code">${esc(r.url)}</div></div>
     <label class="chk"><input type="checkbox" data-anime-repo-enabled="${esc(r.url)}" ${r.enabled ? "checked" : ""}> Enabled</label>
-    <button class="btn small danger" data-anime-repo-del="${esc(r.url)}">Remove</button></div>`).join("");
+    ${r.builtin ? "" : `<button class="btn small danger" data-anime-repo-del="${esc(r.url)}">Remove</button>`}</div>`).join("");
   return `<div class="list">${rows || `<p class="faint" style="padding:10px">No anime repositories yet — add one below.</p>`}</div>
     <div class="field" style="margin-top:12px"><label style="min-width:auto">Index URL</label>
       <input type="text" id="anime-repo-url" placeholder="https://…/index.min.json" style="flex:1;max-width:460px">
       <button class="btn small primary" id="anime-repo-add">Add</button></div>
-    <p class="faint small" style="margin-top:6px">The official Aniyomi repository is seeded by default. Extensions are installed from Browse → Extensions.</p>`;
+    <p class="faint small" style="margin-top:6px">Built-in catalog: all of these are present, but only ticked repositories serve extensions in Browse → Extensions. The official repo is the only one ticked on a fresh install (it has just 3 self-hosted-media APKs); tick a community catalog to use its sources. Community APKs are third-party code — install per-extension from Browse → Extensions.</p>`;
 }
 function animeExtensionsSectionHtml() {
   // Repositories only: the APKs themselves are listed once, in the "Anime"
@@ -3849,9 +3856,10 @@ function bindAnimeButtons(root) {
     if (S.tab === "browse") renderBrowse(); else if (S.tab === "settings") renderSettings();
   }));
   root.querySelectorAll("[data-anime-repo-enabled]").forEach((c) => c.addEventListener("change", async () => {
-    await invoke("anime_set_repository_enabled", { url: c.dataset.animeRepoEnabled, enabled: c.checked }).catch(() => {});
-    await loadAnimeExts();
-    if (S.tab === "browse") renderBrowse();
+    try { await invoke("anime_set_repository_enabled", { url: c.dataset.animeRepoEnabled, enabled: c.checked }); }
+    catch (e) { toast(String(e), { err: true }); c.checked = !c.checked; return; }
+    await loadAnimeRepos(); await loadAnimeExts();
+    if (S.tab === "browse") renderBrowse(); else if (S.tab === "settings") renderSettings();
   }));
   $("#anime-repo-add", root)?.addEventListener("click", async () => {
     const url = $("#anime-repo-url", root)?.value.trim();

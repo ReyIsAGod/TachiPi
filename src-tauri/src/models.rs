@@ -559,6 +559,12 @@ pub struct AnimeExtDto {
 pub struct AnimeRepoDto {
     pub url: String,
     pub enabled: bool,
+    /// Built-in catalog display name, or "Custom repository" for user-added URLs.
+    pub name: String,
+    /// One-line catalog note (empty for custom repositories).
+    pub note: String,
+    /// True when this URL is part of the built-in catalog (`ANIME_REPO_CATALOG`).
+    pub builtin: bool,
 }
 
 /// Anime-host ("engine") status for Settings → Anime: whether the extension

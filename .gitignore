@@ -38,6 +38,8 @@ desktop.ini
 # Local planning docs (never upload)
 /lightnovel.md
 /anime.md
+/plan.md
+/todo-anime.md
 
 # Local color-scheme reference (documentation only, not used by the app)
 /colors.md

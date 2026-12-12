@@ -1138,6 +1138,18 @@ impl Db {
         }
     }
 
+    /// Catalog seeding: insert with an explicit enabled flag and added_at
+    /// (catalog order), never overriding an existing row's enabled state.
+    pub fn add_anime_repository_catalog(&self, url: &str, enabled: bool, added_at: i64) {
+        let u = url.trim();
+        if !u.is_empty() {
+            let _ = self.0.execute(
+                "INSERT INTO anime_repositories(url,enabled,added_at) VALUES(?,?,?) ON CONFLICT(url) DO NOTHING",
+                params![u, enabled as i64, added_at],
+            );
+        }
+    }
+
     pub fn remove_anime_repository(&self, url: &str) {
         let _ = self.0.execute("DELETE FROM anime_repositories WHERE url=?", [url.trim()]);
     }
