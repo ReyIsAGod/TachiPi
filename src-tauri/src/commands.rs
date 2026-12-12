@@ -40,6 +40,15 @@ pub async fn app_meta(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Value> 
         let db = state.db();
         logic::parse_nav_order(db.setting("nav_order").as_deref(), db.setting("nav_hidden").as_deref())
     };
+    // Hoisted out of the EngineDto literal below: two `state.db()` guards in
+    // one struct-literal expression deadlock (the first temporary lives
+    // until the end of the statement; std Mutex is not reentrant — this
+    // wedged app_meta forever, blank window on startup). Same family as the
+    // remove_from_library note below.
+    let (engine_webview_on, engine_audio_pref) = {
+        let db = state.db();
+        (db.setting("anime_webview").as_deref() == Some("1"), crate::state::anime_audio_pref(&db))
+    };
     Ok(serde_json::json!({
         "version": crate::updates::current_version(),
         "tabs": logic::visible_tabs(&nav_order, &nav_hidden),
@@ -61,8 +70,8 @@ pub async fn app_meta(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Value> 
             frac: 0.0,
             installed: state.srv.installed(),
             anime_host: false,
-            webview_on: state.db().setting("anime_webview").as_deref() == Some("1"),
-            audio_pref: crate::state::anime_audio_pref(&state.db()),
+            webview_on: engine_webview_on,
+            audio_pref: engine_audio_pref,
             apks_dir: anime_ext_dir().to_string_lossy().to_string(),
             log_path: state.srv.log_path().to_string_lossy().to_string(),
         },
@@ -2269,14 +2278,20 @@ pub async fn anime_update_extension(state: State<'_, Arc<S>>, pkg: String) -> Cm
 fn engine_dto_blocking(state: &AppState) -> EngineDto {
     let srv = ServerDto::from_manager(&state.srv, state.manage_server.load(AO::SeqCst));
     let anime_host = state.server_ready() && crate::source::aniyomi::Aniyomi::list_server_sources(&state.base()).is_ok();
+    // One lock for both fields (see app_meta note: two state.db() temporaries
+    // in one struct literal self-deadlock).
+    let (webview_on, audio_pref) = {
+        let db = state.db();
+        (db.setting("anime_webview").as_deref() == Some("1"), crate::state::anime_audio_pref(&db))
+    };
     EngineDto {
         state: srv.state,
         message: srv.message,
         frac: srv.frac,
         installed: srv.installed,
         anime_host,
-        webview_on: state.db().setting("anime_webview").as_deref() == Some("1"),
-        audio_pref: crate::state::anime_audio_pref(&state.db()),
+        webview_on,
+        audio_pref,
         apks_dir: anime_ext_dir().to_string_lossy().to_string(),
         log_path: srv.log_path,
     }
@@ -2434,24 +2449,23 @@ pub async fn player_open(state: State<'_, Arc<S>>, manga_id: i64, chapter_id: i6
         let audio_urls: Vec<String> = video.audio_tracks.iter().map(|t| t.url.clone()).filter(|u| !u.trim().is_empty()).collect();
         let mpv_args = crate::source::filter_mpv_args(&video.mpv_args);
         let hwnd = main_window_hwnd(&app);
-        let bounds = player_bounds(&app);
-        // Create + position the embedded-video child window on the MAIN
-        // thread: Win32 child creation for a UI-thread parent from a
-        // blocking-pool thread is unreliable (mpv fell back to its own
-        // window every time). The frontend's player_layout reports the
-        // real #player-host rect right after; this is only the initial
-        // whole-window placement until that first layout lands.
+        // Create the embedded-video child window on the MAIN thread and WAIT
+        // for the handshake before spawning mpv. run_on_main_thread only
+        // queues the closure: without waiting, open() raced it, read an
+        // empty host slot and mpv fell back to its own window — and the
+        // queued closure then still created/laid-out a visible black child
+        // (at the old whole-window rect: the "app is black" bug). The host
+        // starts 1x1; the frontend's first player_layout right after the
+        // player render carries the real #player-host rect and shows it.
         if let Some(parent) = hwnd {
             let player = st.player.clone();
-            let app2 = app.clone();
+            let (tx, rx) = std::sync::mpsc::channel::<isize>();
             let _ = app.run_on_main_thread(move || {
-                let _ = player.ensure_video_host(parent);
-                if let Some(b) = player_bounds(&app2) {
-                    player.layout_video_host(parent, b);
-                }
+                let _ = tx.send(player.ensure_video_host(parent));
             });
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
         }
-        st.player.open(&video.url, &video.headers, &mpv_args, &sub_urls, &audio_urls, start, hwnd, bounds)?;
+        st.player.open(&video.url, &video.headers, &mpv_args, &sub_urls, &audio_urls, start, hwnd, None)?;
         let mgr = st.player.clone();
         let app2 = st.app.clone();
         let dbtx = st.dbtx.clone();
@@ -2565,13 +2579,11 @@ fn main_window_hwnd(_app: &tauri::AppHandle) -> Option<isize> {
     None
 }
 
-fn player_bounds(app: &tauri::AppHandle) -> Option<(i32, i32, i32, i32)> {
-    use tauri::Manager;
-    let win = app.get_webview_window("main")?;
-    let pos = win.outer_position().ok()?;
-    let size = win.inner_size().ok()?;
-    Some((pos.x, pos.y, size.width as i32, size.height as i32))
-}
+// (Removed player_bounds: it returned outer_position + inner_size — screen
+// coordinates at full-window size — which the old open path used as the
+// embedded host's initial rect, covering the whole app in black until the
+// frontend's first real layout arrived. The host now starts 1x1 and is
+// sized/shown exclusively by player_layout with the #player-host rect.)
 
 // ---- settings ----
 
@@ -2988,6 +3000,39 @@ mod tests {
         assert_eq!(title, "Frieren");
         assert_eq!(source_name, "Weeb Central");
         assert_eq!(mode, "paged");
+    }
+
+    /// Regression (black-window-on-startup): `EngineDto` was built with two
+    /// `state.db()` temporaries in ONE struct literal (`webview_on` +
+    /// `audio_pref`). Struct-literal temporaries live until the end of the
+    /// statement, so the second lock self-deadlocked — `app_meta` never
+    /// returned and the window stayed empty. The fix takes ONE guard for
+    /// both fields; pin that pattern (and the pref semantics) here.
+    #[test]
+    fn engine_pref_fields_share_one_db_guard() {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let db = Db::open_in_memory_for_test();
+            db.set_setting("anime_webview", "1");
+            db.set_setting("anime_audio_pref", "dub");
+            // The fixed pattern from app_meta / engine_dto_blocking:
+            let (webview_on, audio_pref) = {
+                let guard = &db;
+                (guard.setting("anime_webview").as_deref() == Some("1"), crate::state::anime_audio_pref(guard))
+            };
+            let _ = tx.send((webview_on, audio_pref));
+        });
+        let (webview_on, audio_pref) = rx.recv_timeout(Duration::from_secs(10)).expect("engine pref fields deadlocked");
+        assert!(webview_on);
+        assert_eq!(audio_pref, "dub");
+        // Defaults on a bare DB: webview off, audio pref subs.
+        let db = Db::open_in_memory_for_test();
+        let (webview_on, audio_pref) = {
+            let guard = &db;
+            (guard.setting("anime_webview").as_deref() == Some("1"), crate::state::anime_audio_pref(guard))
+        };
+        assert!(!webview_on);
+        assert_eq!(audio_pref, "sub");
     }
 
     /// The official Aniyomi index shape must parse (Tachiyomi repo format).

@@ -618,8 +618,13 @@ fn ensure_video_host_impl(mgr: &PlayerManager, parent_hwnd: isize) -> isize {
         // Revalidate: a destroyed/stale handle (host destroyed cross-thread
         // by stop_process, or parent recreated) must not be handed to mpv —
         // it would fail to render there and open its own window instead.
-        use windows::Win32::UI::WindowsAndMessaging::IsWindow;
-        if unsafe { IsWindow(Some(HWND(*slot as *mut core::ffi::c_void))) }.as_bool() {
+        use windows::Win32::UI::WindowsAndMessaging::{GetParent, IsWindow, SetParent};
+        let existing = HWND(*slot as *mut core::ffi::c_void);
+        if unsafe { IsWindow(Some(existing)) }.as_bool() {
+            let parent = HWND(parent_hwnd as *mut core::ffi::c_void);
+            if unsafe { GetParent(existing) } != Ok(parent) {
+                let _ = unsafe { SetParent(existing, Some(parent)) };
+            }
             return *slot;
         }
         *slot = 0;
@@ -634,10 +639,13 @@ fn ensure_video_host_impl(mgr: &PlayerManager, parent_hwnd: isize) -> isize {
             PCWSTR(name.as_ptr()),
             PCWSTR::null(),
             WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+            // Start 1x1 in the corner: the real #player-host rect arrives via
+            // player_layout right after the player render. Any larger initial
+            // rect paints a black box over the app until (unless) it comes.
             0,
             0,
-            640,
-            360,
+            1,
+            1,
             Some(HWND(parent_hwnd as *mut core::ffi::c_void)),
             None,
             None,
@@ -652,19 +660,29 @@ fn ensure_video_host_impl(mgr: &PlayerManager, parent_hwnd: isize) -> isize {
 #[cfg(windows)]
 fn layout_video_host_impl(slot: &Arc<Mutex<isize>>, parent_hwnd: isize, bounds: (i32, i32, i32, i32)) {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_SHOWWINDOW};
+    use windows::Win32::UI::WindowsAndMessaging::{GetParent, SetParent, SetWindowPos, ShowWindow, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE};
     let hwnd_val = *slot.lock().unwrap();
     if hwnd_val == 0 || parent_hwnd == 0 {
         return;
     }
     let (x, y, w, h) = bounds;
-    if w <= 0 || h <= 0 {
-        return;
-    }
     let hwnd = HWND(hwnd_val as *mut core::ffi::c_void);
     let parent = HWND(parent_hwnd as *mut core::ffi::c_void);
     unsafe {
-        let _ = SetWindowPos(hwnd, Some(parent), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        // Zero bounds (reader closed, or #player-host not laid out yet) must
+        // HIDE the native child. Previously this returned early leaving the
+        // host visible at its last rect — with the old full-window initial
+        // rect that painted a black box over the entire app.
+        if w <= 0 || h <= 0 {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            return;
+        }
+        if GetParent(hwnd) != Ok(parent) {
+            let _ = SetParent(hwnd, Some(parent));
+        }
+        // Insert-after = HWND_TOP (null handle) keeps the video above the
+        // WebView2 child surface when the webview re-raises itself on resize.
+        let _ = SetWindowPos(hwnd, Some(HWND(std::ptr::null_mut())), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
 }
 
@@ -718,6 +736,15 @@ fn player_host_child_window_roundtrip() {
         assert!(IsWindowVisible(child_hwnd).as_bool(), "host must be visible");
     }
     mgr.layout_video_host(parent.0 as isize, (10, 20, 800, 450));
+    unsafe {
+        assert!(IsWindowVisible(child_hwnd).as_bool(), "host shown at positive bounds");
+    }
+    // Zero bounds must HIDE the host (reader closed / no #player-host yet) —
+    // leaving it visible was the "whole app is a black box" bug.
+    mgr.layout_video_host(parent.0 as isize, (0, 0, 0, 0));
+    unsafe {
+        assert!(!IsWindowVisible(child_hwnd).as_bool(), "host hidden at zero bounds");
+    }
     mgr.stop_process(); // destroys the host child
     assert_eq!(*mgr.video_hwnd.lock().unwrap(), 0, "host slot cleared after stop");
     unsafe {
