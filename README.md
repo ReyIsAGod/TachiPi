@@ -8,17 +8,17 @@
 [![License: MPL 2.0](https://img.shields.io/badge/License-MPL%202.0-brightgreen.svg)](LICENSE)
 [![CI](https://github.com/ReyIsAGod/TachiPi/actions/workflows/ci.yml/badge.svg)](https://github.com/ReyIsAGod/TachiPi/actions/workflows/ci.yml)
 
-A native desktop (Windows / macOS / Linux) manga reader written in Rust, modelled on [TachiyomiJ2K](https://github.com/Jays2Kings/tachiyomiJ2K). UI: Tauri 2 (web frontend in `ui/` — vanilla HTML/CSS/JS, no bundler) over the same Rust core. Storage: SQLite. The sidebar is **collapsible** (expanded ↔ icon rail; toggle button or `Ctrl+B`, remembered across restarts).
+A native Windows desktop manga reader written in Rust, modelled on [TachiyomiJ2K](https://github.com/Jays2Kings/tachiyomiJ2K). (macOS/Linux builds were discontinued after v1.2.5; older releases stay published.) UI: Tauri 2 (web frontend in `ui/` — vanilla HTML/CSS/JS, no bundler) over the same Rust core. Storage: SQLite. The sidebar is **collapsible** (expanded ↔ icon rail; toggle button or `Ctrl+B`, remembered across restarts).
 
 ## Download
 
 Grab the latest installers from the [**v1.2.5 release**](https://github.com/ReyIsAGod/TachiPi/releases/tag/v1.2.5) (or the [releases page](https://github.com/ReyIsAGod/TachiPi/releases) for all versions):
 
 - **Windows:** `TachiPi-1.2.5-windows-x64-setup.exe` (installer, optional Suwayomi setup) or the portable `.zip`
-- **Linux:** `TachiPi-1.2.5-linux-x64.deb` or the portable `.tar.gz`
-- **macOS:** `TachiPi-1.2.5-macos-x64.pkg` / `TachiPi-1.2.5-macos-arm64.pkg`, or the portable `.tar.gz`
 
-Builds are unsigned: Windows SmartScreen and macOS Gatekeeper will warn — use “More info → Run anyway” / right-click → Open.
+(1.2.5 also shipped Linux/macOS builds; those platforms are no longer built or tested — future releases are Windows-only.)
+
+Builds are unsigned: Windows SmartScreen will warn — use “More info → Run anyway”.
 
 ## Features
 
@@ -79,7 +79,7 @@ Adding another native source = implement `Source` and register it in `App::sourc
 
 ## Build
 
-Requires Rust + Node.js 20+ (for the Tauri CLI) and WebView2 (Windows) / WebKitGTK (Linux) / WKWebView (macOS).
+Requires Rust + Node.js 20+ (for the Tauri CLI) and WebView2 (Windows).
 
 ```
 npm install               # once: installs the Tauri CLI
@@ -93,13 +93,13 @@ Data lives in the OS data dir under `TachiPi/library.db` (unchanged from the egu
 
 ## Releases
 
-The current release is **v1.2.5**. To cut a new one, either open **Actions → Release → Run workflow** and pick a bump (patch/minor) or type an explicit version — it bumps `Cargo.toml` + `Cargo.lock`, commits, tags `vX.Y.Z`, builds Windows, Linux, and macOS binaries, and publishes installers (plus portable archives) on the same GitHub Release. Major releases (1.x.x and up) are cut by bumping the version files directly (`src-tauri/Cargo.toml`, lockfiles, `tauri.conf.json`, `package.json`) and pushing a matching `vX.Y.Z` tag — the workflow verifies the tag matches `Cargo.toml`:
+The current release is **v1.2.5**. To cut a new one, either open **Actions → Release → Run workflow** and pick a bump (patch/minor) or type an explicit version — it bumps `Cargo.toml` + `Cargo.lock`, commits, tags `vX.Y.Z`, builds the Windows binary, and publishes the installer (plus portable archive) on the same GitHub Release. Major releases (1.x.x and up) are cut by bumping the version files directly (`src-tauri/Cargo.toml`, lockfiles, `tauri.conf.json`, `package.json`) and pushing a matching `vX.Y.Z` tag — the workflow verifies the tag matches `Cargo.toml`:
 
 - **Windows:** `TachiPi-<version>-windows-x64-setup.exe` (Inno Setup; optional “Set up Suwayomi-Server on first launch” component) and the portable `TachiPi-<version>-windows-x64.zip`.
-- **Linux:** `TachiPi-<version>-linux-x64.deb` (with a debconf “Set up Suwayomi-Server on first launch?” question) and the portable `TachiPi-<version>-linux-x64.tar.gz`.
-- **macOS:** `TachiPi-<version>-macos-x64.pkg` / `TachiPi-<version>-macos-arm64.pkg` (`TachiPi.app` in `/Applications`, with the same optional Suwayomi choice) and the portable `TachiPi-<version>-macos-*.tar.gz` archives.
 
-Choosing the installer’s Suwayomi option only drops a one-shot marker; TachiPi then downloads Suwayomi-Server (\~330 MB) itself on first launch — the same download is always available later in Settings → Extension server. The Windows installer's optional “Enable built-in device sync on first launch” task works the same way (Settings → Sync with other devices afterwards). Unsigned builds: Windows SmartScreen and macOS Gatekeeper will warn; use “More info → Run anyway” / right-click → Open. Pushing a `v*` tag manually also works — the workflow verifies the tag matches `Cargo.toml` first (which holds a single `version = "..."` line, bumped by the automation).
+macOS/Linux builds were discontinued after v1.2.5 — future releases are Windows-only (the platform code paths remain in-tree but are not built or tested).
+
+Choosing the installer’s Suwayomi option only drops a one-shot marker; TachiPi then downloads Suwayomi-Server (\~330 MB) itself on first launch — the same download is always available later in Settings → Extension server. The Windows installer's optional “Enable built-in device sync on first launch” task works the same way (Settings → Sync with other devices afterwards). Unsigned builds: Windows SmartScreen will warn; use “More info → Run anyway”. Pushing a `v*` tag manually also works — the workflow verifies the tag matches `Cargo.toml` first (which holds a single `version = "..."` line, bumped by the automation).
 
 ## Tests
 
