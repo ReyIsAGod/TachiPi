@@ -2591,8 +2591,13 @@ pub async fn player_toggle_fullscreen(state: State<'_, Arc<S>>) -> CmdResult<boo
         // mpv's own fullscreen only applies to its standalone fallback
         // window (no embedded host); toggling it while embedded would
         // fullscreen the child HWND — invisible no-op that can desync.
+        // Never let this best-effort IPC call surface an error (it raced
+        // episode-switch respawns and produced the "player IPC connect
+        // failed: os error 2" toast on Back).
         if !st.player.ipc_name().is_empty() && st.player.video_host() == 0 {
-            let _ = st.player.toggle_fullscreen();
+            let _ = st.player.toggle_fullscreen().map_err(|e| {
+                let _ = e;
+            }).ok();
         }
         Ok(now)
     })

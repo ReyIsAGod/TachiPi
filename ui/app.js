@@ -2724,6 +2724,10 @@ async function openPlayer(chapterIdx, pin = {}) {
   const prev = S.reader && S.reader.kind === "anime" ? S.reader : null;
   S.reader = {
     mangaId: m.id, kind: "anime", chapters: S.chapters, idx: chapterIdx,
+    // Preserve fullscreen across episode switches (Todo.md: next-episode in
+    // fullscreen lost the flag, then Back raced the respawn and surfaced
+    // "player IPC connect failed: os error 2").
+    fullscreen: !!(prev && prev.fullscreen),
     pages: [], html: null, loading: true, error: null, page: 0, startPage: 0,
     mode: "paged", rtl: false, dual: false, custom: false, lastVisible: 0, wide: new Map(), reqId: 0,
     playerState: prev && prev.idx === chapterIdx ? prev.playerState : null,
@@ -2896,21 +2900,28 @@ function gotoChapter(newIdx, lastPage = false) {
   readerSaveProgress();
   loadReaderChapter(newIdx, lastPage);
 }
-function closeReader() {
+let _closingReader = false;
+async function closeReader() {
+  if (_closingReader) return; // double-Back / Esc races
+  _closingReader = true;
+  try {
   readerSaveProgress();
-  if (S.reader && S.reader.kind === "anime" && S.reader.fullscreen) {
-    // Leaving the player must not strand the app in fullscreen (window or
-    // the fullscreen chrome classes).
+  const wasAnime = !!(S.reader && S.reader.kind === "anime");
+  const wasFs = !!(wasAnime && S.reader.fullscreen);
+  if (wasAnime && wasFs) {
+    // Exit window fullscreen FIRST and await it, before stopping mpv —
+    // firing both concurrently raced the episode-switch respawn and
+    // surfaced the stale-pipe IPC error on Back.
     S.reader.fullscreen = false;
     document.body.classList.remove("player-fullscreen");
     const rv = $("#view-reader"); if (rv) rv.classList.remove("player-fullscreen");
-    togglePlayerFullscreen(S.reader).catch(() => {});
+    try { await invoke("player_toggle_fullscreen"); } catch {}
   }
-  if (S.reader && S.reader.kind === "anime") {
+  if (wasAnime) {
     // Hide the embedded video surface first so it never lingers over the
     // next view if the reader is reopened as manga/novel.
-    if (inTauri()) invoke("player_layout", { x: 0, y: 0, w: 0, h: 0, scale: 1, visible: false }).catch(() => {});
-    invoke("player_stop").catch(() => {});
+    if (inTauri()) await invoke("player_layout", { x: 0, y: 0, w: 0, h: 0, scale: 1, visible: false }).catch(() => {});
+    await invoke("player_stop").catch(() => {});
   }
   S.reader = null;
   if (S.manga) {
@@ -2921,6 +2932,9 @@ function closeReader() {
     showView("manga"); renderManga();
   } else {
     gotoTab(S.tab);
+  }
+  } finally {
+    _closingReader = false;
   }
 }
 
@@ -3258,7 +3272,10 @@ function patchPlayerChrome(rd) {
   }
   rd._plInSeg = !!activeTs;
 }
+let _togglingFs = false;
 async function togglePlayerFullscreen(rd) {
+  if (_togglingFs) return; // rapid F-key / button double-toggles desync
+  _togglingFs = true;
   try {
     const on = await invoke("player_toggle_fullscreen");
     if (rd) rd.fullscreen = !!on;
@@ -3277,6 +3294,7 @@ async function togglePlayerFullscreen(rd) {
     setTimeout(() => syncPlayerLayout(), 120);
     setTimeout(() => syncPlayerLayout(), 350);
   } catch (e) { toast(String(e), { err: true }); }
+  finally { _togglingFs = false; }
 }
 function renderPlayerReader(root, rd) {
   const m = S.manga || {};

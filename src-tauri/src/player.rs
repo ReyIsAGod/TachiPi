@@ -19,6 +19,49 @@ const MPV_SHA_WIN64: &str = "14db374263824eb7dd3a3e475750d70cb715f7b91c1f9005a88
 /// Pinned ffmpeg (BtbN `latest` tag build; rolling — SHA verified at install).
 pub const FFMPEG_SHA_WIN64: &str = "57a5e49acc6388a2316baeef5ff964c9145e917c71cdc652802b2dec0038f5f0";
 pub const FFMPEG_ASSET_WIN64: &str = "ffmpeg-master-latest-win64-gpl.zip";
+/// uosc 5.13.0 (tomasklaen/uosc, MIT) — proximity-based mpv UI, used in
+/// fullscreen. Pinned by SHA-256 of the release zip; unpacked into
+/// `<player>/portable_config/` at install time (scripts/uosc + fonts),
+/// with a TachiPi `script-opts/uosc.conf`. Requires mpv ≥ 0.33 (we pin
+/// a 0.42-dev build). Only loaded when the dir exists (older installs
+/// without it spawn mpv exactly as before).
+#[allow(dead_code)]
+pub const UOSC_VERSION: &str = "5.13.0";
+pub const UOSC_SHA256: &str = "4be9da3289285300fa374496c3f1bfd7bb20ac08e890d25bd5a06b28eebe4882";
+pub const UOSC_URL: &str = "https://github.com/tomasklaen/uosc/releases/download/5.13.0/uosc.zip";
+
+/// TachiPi-tuned uosc config (script-opts/uosc.conf). Proximity show/hide
+/// is the point: UI fades in near the bottom/top edges, fully out when the
+/// cursor is away — exactly the requested fullscreen behavior. Timeline
+/// persists while paused so scrubbing stays visible; a minimized progress
+/// line remains in fullscreen when idle.
+pub const UOSC_CONF: &str = r#"# TachiPi — uosc config (proximity UI for the embedded player)
+# UI appears near the edges, hides mid-screen (cursor proximity).
+proximity_in=60
+proximity_out=160
+animation_duration=120
+# Keep timeline visible while paused (scrubbing), minimized line otherwise.
+timeline_persistency=paused
+timeline_size=44
+timeline_step=5
+progress=fullscreen
+progress_size=3
+# Slim controls above the timeline; space pushes fullscreen button right.
+controls=menu,gap,<video,audio>subtitles,<has_many_audio>audio,gap,space,prev,play-pause,next,gap,volume,speed,space,fullscreen
+controls_size=34
+controls_margin=10
+controls_spacing=4
+volume_size=44
+top_bar=no-border
+top_bar_size=36
+top_bar_title=yes
+top_bar_controls=right
+# Hide cursor + UI together via mpv cursor-autohide interplay.
+autohide=no
+pause_indicator=flash
+ui_scale=1
+adjust_osd_margins=yes
+"#;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
@@ -109,6 +152,18 @@ impl PlayerManager {
         }
         None
     }
+    /// mpv config dir carrying uosc (scripts/uosc + script-opts), if the
+    /// installer unpacked it. Present ⇒ spawn with --config-dir so uosc
+    /// autoloads; absent ⇒ legacy spawn (no config dir change).
+    pub fn uosc_config_dir(&self) -> Option<PathBuf> {
+        let d = self.install_dir().join("portable_config");
+        if d.join("scripts").join("uosc").join("main.lua").exists() {
+            Some(d)
+        } else {
+            None
+        }
+    }
+
     pub fn ffmpeg_binary(&self) -> Option<PathBuf> {
         let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
         let d = self.install_dir();
@@ -158,6 +213,10 @@ impl PlayerManager {
         // Drop the persistent IPC writer first: it holds the pipe open, and
         // shutting it down promptly unblocks the observer read loop.
         *self.ipc_writer.lock().unwrap() = None;
+        // Clear the pipe name too: a stale name made the next command()
+        // open a dead pipe ("player IPC connect failed: … os error 2")
+        // instead of reporting "player is not running".
+        *self.ipc_name.lock().unwrap() = String::new();
         if let Some(mut c) = self.child.lock().unwrap().take() {
             let _ = c.kill();
             let _ = c.wait();
@@ -340,8 +399,78 @@ fn do_install(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
         }
         let _ = fs::copy(&src, &dest);
     }
+    // uosc (proximity UI for fullscreen) — best-effort: a failed uosc
+    // download must not fail the whole player install.
+    set(status, Status::Installing { msg: "Installing uosc UI…".into(), frac: 0.93 });
+    match install_uosc(root, &install, status) {
+        Ok(()) => {}
+        Err(e) => {
+            let _ = writeln_log(root, &format!("uosc install skipped: {e}"));
+        }
+    }
     let _ = fs::remove_dir_all(&tmp);
     set(status, Status::Installing { msg: "Almost done…".into(), frac: 1.0 });
+    Ok(())
+}
+
+fn writeln_log(root: &Path, msg: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut f = fs::OpenOptions::new().create(true).append(true).open(root.join("player.log"))?;
+    writeln!(f, "[tachipi] {msg}")
+}
+
+/// Download + verify + unpack uosc into `<install>/portable_config/`
+/// (scripts/uosc, fonts) and write the TachiPi script-opts/uosc.conf.
+/// Idempotent-ish: re-running replaces the script tree; env override
+/// `TACHIPI_UOSC_URL` skips the SHA pin (dev builds).
+fn install_uosc(root: &Path, install: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
+    let _ = root;
+    let url = std::env::var("TACHIPI_UOSC_URL").unwrap_or_else(|_| UOSC_URL.to_string());
+    let dev_override = std::env::var_os("TACHIPI_UOSC_URL").is_some();
+    let tmpz = install.join("uosc.zip.part");
+    download(&url, &tmpz, status, 0.93, 0.97)?;
+    if !dev_override && sha256_file(&tmpz)? != UOSC_SHA256 {
+        let _ = fs::remove_file(&tmpz);
+        return Err(anyhow!("uosc package failed its SHA-256 check"));
+    }
+    let cfg = install.join("portable_config");
+    let xtmp = install.join("uosc-tmp");
+    let _ = fs::remove_dir_all(&xtmp);
+    unpack_zip(&tmpz, &xtmp)?;
+    // Zip roots: scripts/uosc/…, fonts/…
+    for sub in ["scripts", "fonts"] {
+        let src = xtmp.join(sub);
+        if src.exists() {
+            let dst = cfg.join(sub);
+            let _ = fs::remove_dir_all(&dst);
+            if let Some(p) = dst.parent() {
+                let _ = fs::create_dir_all(p);
+            }
+            copy_dir(&src, &dst)?;
+        }
+    }
+    let _ = fs::remove_dir_all(&xtmp);
+    let _ = fs::remove_file(&tmpz);
+    let opts = cfg.join("script-opts");
+    fs::create_dir_all(&opts)?;
+    fs::write(opts.join("uosc.conf"), UOSC_CONF)?;
+    if !cfg.join("scripts").join("uosc").join("main.lua").exists() {
+        return Err(anyhow!("uosc package has an unexpected layout (no scripts/uosc/main.lua)"));
+    }
+    Ok(())
+}
+
+fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    for e in fs::read_dir(src)?.flatten() {
+        let p = e.path();
+        let d = dst.join(e.file_name());
+        if p.is_dir() {
+            copy_dir(&p, &d)?;
+        } else {
+            fs::copy(&p, &d)?;
+        }
+    }
     Ok(())
 }
 
@@ -403,7 +532,33 @@ impl PlayerManager {
         cmd.arg("--idle=yes")
             .arg("--keep-open=yes")
             .arg("--no-config")
+            .arg("--input-terminal=no")
+            .arg("--input-vo-keyboard=no")
+            .arg("--input-default-bindings=no")
             .arg(format!("--input-ipc-server={ipc}"));
+        // uosc proximity UI (fullscreen): loaded via the portable config
+        // dir when the installer unpacked it. mpv's built-in OSC is always
+        // disabled — uosc replaces it; without uosc the HTML chrome drives.
+        // Lazy uosc install for pre-uosc player installs: fetch once in the
+        // background; this spawn proceeds without it if absent.
+        if self.uosc_config_dir().is_none() {
+            let root = self.root.clone();
+            let install = self.install_dir();
+            std::thread::spawn(move || {
+                let status = Arc::new(Mutex::new(Status::Ready));
+                if let Err(e) = install_uosc(&root, &install, &status) {
+                    let _ = writeln_log(&root, &format!("uosc lazy install skipped: {e}"));
+                } else {
+                    let _ = writeln_log(&root, "uosc installed (lazy)");
+                }
+            });
+        }
+        if let Some(cfgdir) = self.uosc_config_dir() {
+            cmd.arg(format!("--config-dir={}", cfgdir.display()));
+        }
+        cmd.arg("--script-opts=osdbar=no")
+            .arg("--osd-bar=no")
+            .arg("--osc=no");
         // Embedded playback: render into our child host window (--wid).
         // FALLBACK: when no parent HWND is available or host creation
         // failed, mpv opens its own window (still IPC-driven) — embedding
@@ -489,8 +644,23 @@ impl PlayerManager {
         // connection can never take controls down with it. Serialised by
         // the lock so concurrent commands don't interleave.
         let _guard = self.ipc_writer.lock().map_err(|_| anyhow!("player IPC lock poisoned"))?;
-        let (mut rd, mut wr) = connect_ipc_duplex(&ipc)
-            .map_err(|e| anyhow!("player IPC connect failed: {e}"))?;
+        // Bounded connect retry: right after spawn (episode switch) the
+        // pipe may not exist yet ("os error 2"). Retry ~2.5s before giving up.
+        let (mut rd, mut wr) = {
+            let deadline = Instant::now() + Duration::from_millis(2500);
+            let mut last_err: Option<anyhow::Error> = None;
+            let mut conn = None;
+            while Instant::now() < deadline {
+                match connect_ipc_duplex(&ipc) {
+                    Ok(c) => { conn = Some(c); break; }
+                    Err(e) => { last_err = Some(e); std::thread::sleep(Duration::from_millis(50)); }
+                }
+            }
+            match conn {
+                Some(c) => c,
+                None => return Err(anyhow!("player IPC connect failed: {}", last_err.map(|e| e.to_string()).as_deref().unwrap_or("pipe not found"))),
+            }
+        };
         wr.write_all(line.as_bytes()).map_err(|e| anyhow!("player IPC write failed: {e}"))?;
         // Drain the reply (best-effort, short): mpv replies with one JSON
         // line per command. Reading it also proves liveness and frees
