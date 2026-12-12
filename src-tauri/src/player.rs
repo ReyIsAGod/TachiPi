@@ -40,10 +40,13 @@ pub struct PlayerManager {
     stop_requested: Arc<AtomicBool>,
     /// Embedded-video child HWND (as isize; 0 = none). Windows only.
     video_hwnd: Arc<Mutex<isize>>,
-    /// One persistent IPC writer connection to mpv. Opening a fresh pipe
-    /// handle per command raced mpv's single-client accept loop (commands
-    /// intermittently failed / controls felt dead); the writer is kept and
-    /// transparently reconnected when it breaks.
+    /// The ONE persistent duplex IPC connection to mpv (write half cloned
+    /// for commands; read half owned by the observer thread). This MUST be
+    /// a single connection: mpv delivers command replies and
+    /// observe_property events only to the connection that issued them, so
+    /// subscribing on one connection while sending commands on another
+    /// (the round-4 split) silently drops every event — controls executed
+    /// server-side but the UI never updated, duration stayed frozen.
     ipc_writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
     /// Playback session counter, bumped on every open/stop. Observers from
     /// a previous episode must not emit (or save progress) once a new
@@ -468,32 +471,35 @@ impl PlayerManager {
         }
         let line = serde_json::json!({ "command": cmd }).to_string() + "\n";
         let mut guard = self.ipc_writer.lock().map_err(|_| anyhow!("player IPC lock poisoned"))?;
-        // Reuse the persistent connection; (re)connect lazily with a short
-        // retry while mpv is still starting its IPC server.
-        for attempt in 0..2 {
+        // The writer half belongs to the manager's single duplex connection
+        // (created by the observer thread via `set_ipc_writer`, or lazily
+        // here if a command arrives first — but a lazy write-only open
+        // would split the connection again, so wait briefly for the
+        // observer's duplex instead of opening our own).
+        for attempt in 0..20 {
             if guard.is_none() {
-                match connect_ipc_writer(&ipc) {
-                    Ok(w) => *guard = Some(w),
-                    Err(_) if attempt == 0 => {
-                        std::thread::sleep(Duration::from_millis(150));
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                }
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
             }
             if let Some(w) = guard.as_mut() {
-            if w.write_all(line.as_bytes()).is_ok() && w.flush().is_ok() {
+                if w.write_all(line.as_bytes()).is_ok() && w.flush().is_ok() {
                     return Ok(());
                 }
-                // Broken pipe (mpv restarted): drop and reconnect once.
+                // Broken pipe (mpv restarted): drop; the observer thread
+                // reconnects the duplex and re-registers the writer half.
                 *guard = None;
-                if attempt == 0 {
-                    continue;
-                }
+                let _ = attempt;
                 return Err(anyhow!("player IPC connection broken"));
             }
         }
-        Err(anyhow!("player IPC connection broken"))
+        Err(anyhow!("player IPC not connected yet — try again in a moment"))
+    }
+
+    /// Install the write half of the observer's duplex IPC connection.
+    /// Called by `spawn_observer` right after connecting — this is what
+    /// makes commands and events share ONE connection (see field docs).
+    pub fn set_ipc_writer(&self, w: Box<dyn Write + Send>) {
+        *self.ipc_writer.lock().unwrap() = Some(w);
     }
 
     pub fn pause_toggle(&self) -> Result<()> {
@@ -549,22 +555,50 @@ fn ipc_address() -> String {
     dir.join(format!("tachipi-mpv-{}.sock", std::process::id())).to_string_lossy().to_string()
 }
 
+/// Open the ONE duplex IPC connection (read+write, synchronous). Returns
+/// (read half for the observer loop, write half for commands) via
+/// `try_clone` — both halves share the same pipe connection, which is
+/// REQUIRED: mpv only sends replies/property events to the connection
+/// that issued the commands/subscriptions.
+///
+/// NOTE on flags: the previous per-connection split used
+/// FILE_FLAG_OVERLAPPED (0x40000000) handles with plain blocking
+/// `read_line` calls. Rust std does not speak overlapped I/O, so those
+/// reads fail immediately (WouldBlock) — the observer read loop exited on
+/// its first line without ever delivering an event. Synchronous handles
+/// are the correct choice here; writes are tiny JSON lines on a local
+/// pipe and cannot meaningfully block.
 #[cfg(windows)]
-fn connect_ipc_writer(ipc: &str) -> Result<Box<dyn Write + Send>> {
-    use std::os::windows::fs::OpenOptionsExt;
-    let f = fs::OpenOptions::new().write(true).read(false).custom_flags(0x4000_0000).open(ipc)?;
-    Ok(Box::new(f))
+fn connect_ipc_duplex(ipc: &str) -> Result<(Box<dyn Read + Send>, Box<dyn Write + Send>)> {
+    #[allow(unused_imports)]
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let f = fs::OpenOptions::new().read(true).write(true).open(ipc)?;
+    let w = f.try_clone()?;
+    Ok((Box::new(f), Box::new(w)))
 }
 
 #[cfg(not(windows))]
-fn connect_ipc_writer(ipc: &str) -> Result<Box<dyn Write + Send>> {
+fn connect_ipc_duplex(ipc: &str) -> Result<(Box<dyn Read + Send>, Box<dyn Write + Send>)> {
     use std::os::unix::net::UnixStream;
-    Ok(Box::new(UnixStream::connect(ipc)?))
+    let s = UnixStream::connect(ipc)?;
+    let w = s.try_clone()?;
+    Ok((Box::new(s), Box::new(w)))
 }
 
 
+fn log_line(mgr: &PlayerManager, msg: &str) {
+    use std::io::Write as _;
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(mgr.log_path()) {
+        let _ = writeln!(f, "[tachipi-ipc] {msg}");
+    }
+}
+
 /// Observe mpv properties on a worker thread; `on_event` receives raw IPC
 /// event objects (already filtered to events/property changes).
+/// Owns the manager's single duplex IPC connection: connects, registers
+/// the write half (`set_ipc_writer`) so `command()` sends on THIS
+/// connection (required for events/replies — see ipc_writer docs), then
+/// subscribes. Every step is logged to player.log for diagnosis.
 pub fn spawn_observer<F>(mgr: std::sync::Weak<PlayerManager>, mut on_event: F)
 where
     F: FnMut(serde_json::Value) + Send + 'static,
@@ -578,55 +612,66 @@ where
         let alive = |m: &PlayerManager| !m.stop_requested.load(Ordering::SeqCst) && m.session() == session;
         let mut stream: Option<Box<dyn Read + Send>> = None;
         let started = Instant::now();
+        let ipc = mgr.ipc_name();
+        let mut last_err = String::new();
         while started.elapsed() < Duration::from_secs(15) {
             if !alive(&mgr) {
                 return;
             }
-            match connect_ipc(&mgr.ipc_name()) {
-                Ok(s) => {
-                    stream = Some(s);
+            match connect_ipc_duplex(&ipc) {
+                Ok((r, w)) => {
+                    // Register the write half FIRST, then subscribe on the
+                    // same connection (see ipc_writer docs).
+                    mgr.set_ipc_writer(w);
+                    stream = Some(r);
                     break;
                 }
-                Err(_) => std::thread::sleep(Duration::from_millis(200)),
+                Err(e) => {
+                    last_err = e.to_string();
+                    std::thread::sleep(Duration::from_millis(200));
+                }
             }
         }
-        let Some(stream) = stream else { return };
-        let _ = mgr.command(&[serde_json::json!("observe_property"), serde_json::json!(1), serde_json::json!("time-pos")]);
-        let _ = mgr.command(&[serde_json::json!("observe_property"), serde_json::json!(2), serde_json::json!("duration")]);
-        let _ = mgr.command(&[serde_json::json!("observe_property"), serde_json::json!(3), serde_json::json!("pause")]);
-        let _ = mgr.command(&[serde_json::json!("observe_property"), serde_json::json!(4), serde_json::json!("track-list")]);
-        let _ = mgr.command(&[serde_json::json!("observe_property"), serde_json::json!(5), serde_json::json!("eof-reached")]);
-        let _ = mgr.command(&[serde_json::json!("observe_property"), serde_json::json!(6), serde_json::json!("volume")]);
-        let _ = mgr.command(&[serde_json::json!("observe_property"), serde_json::json!(7), serde_json::json!("sid")]);
-        let _ = mgr.command(&[serde_json::json!("observe_property"), serde_json::json!(8), serde_json::json!("aid")]);
-        // Initial snapshot: the frontend's first render happens after
-        // player_open, before mpv has necessarily reported anything.
-        let _ = mgr.command(&[serde_json::json!("get_property"), serde_json::json!("track-list")]);
-        let _ = mgr.command(&[serde_json::json!("get_property"), serde_json::json!("volume")]);
-        let _ = mgr.command(&[serde_json::json!("get_property"), serde_json::json!("pause")]);
+        let Some(stream) = stream else {
+            log_line(&mgr, &format!("observer: connect failed after 15s ({last_err}) ipc={ipc}"));
+            return;
+        };
+        log_line(&mgr, "observer: duplex connected, subscribing");
+        for (id, prop) in [(1, "time-pos"), (2, "duration"), (3, "pause"), (4, "track-list"), (5, "eof-reached"), (6, "volume"), (7, "sid"), (8, "aid")] {
+            if let Err(e) = mgr.command(&[serde_json::json!("observe_property"), serde_json::json!(id), serde_json::json!(prop)]) {
+                log_line(&mgr, &format!("observer: subscribe {prop} failed: {e}"));
+            }
+        }
         let reader = BufReader::new(stream);
+        let mut lines_seen = 0u64;
         for line in reader.lines() {
             if !alive(&mgr) {
                 break;
             }
-            let Ok(line) = line else { break };
+            let line = match line {
+                Ok(l) => l,
+                Err(e) => {
+                    log_line(&mgr, &format!("observer: read error after {lines_seen} lines: {e}"));
+                    break;
+                }
+            };
             if line.trim().is_empty() {
                 continue;
             }
+            lines_seen += 1;
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
                 if v.get("event").is_some() || v.get("name").is_some() {
+                    if lines_seen <= 20 {
+                        log_line(&mgr, &format!("observer <= {line}"));
+                    }
                     on_event(v);
                 }
+            } else if lines_seen <= 20 {
+                log_line(&mgr, &format!("observer <= (unparsed) {line}"));
             }
         }
+        log_line(&mgr, &format!("observer: loop ended after {lines_seen} lines alive={}", alive(&mgr)));
     });
-}
-
-#[cfg(windows)]
-fn connect_ipc(ipc: &str) -> Result<Box<dyn Read + Send>> {
-    use std::os::windows::fs::OpenOptionsExt;
-    let f = fs::OpenOptions::new().read(true).write(true).custom_flags(0x4000_0000).open(ipc)?;
-    Ok(Box::new(f))
 }
 
 // ---------- embedded video host window (Windows) ----------

@@ -724,7 +724,7 @@ let proc = null;
       && !/no anime host/i.test(legacyTxt)
       && !document.querySelector('#m-markall')
       && !document.querySelector('#m-ch-q')
-      && !document.querySelector('#m-autodl')
+      && document.querySelector('#m-autodl') != null
       && !document.querySelector('#m-reader-reset')
       && !/Paged \(defaults\)/.test(mangaTxt)
       && !/\d+ chapters/.test(mangaTxt)

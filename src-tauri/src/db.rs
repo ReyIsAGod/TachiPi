@@ -1128,12 +1128,25 @@ impl Db {
     /// episode read at ≥90% of a known duration, mirroring `set_progress`.
     pub fn set_episode_progress(&self, chapter_id: i64, secs: i64, duration_secs: i64, ended: bool) {
         let t = now();
-        let read = ended || (duration_secs > 0 && secs * 10 >= duration_secs * 9);
+        // Duration may arrive separately (observer "duration" event passes
+        // secs=0) — read-marking must use the known duration, not reject a
+        // duration-only update as 0%. Fetch the effective duration first.
+        let known_duration = if duration_secs > 0 {
+            duration_secs
+        } else if self.has_episode_progress_columns() {
+            self.0
+                .query_row("SELECT duration_secs FROM chapter WHERE id=?", [chapter_id], |r| r.get::<_, i64>(0))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let read = ended || (known_duration > 0 && secs > 0 && secs * 10 >= known_duration * 9);
         if self.has_episode_progress_columns() {
             let _ = self.0.execute(
-                "UPDATE chapter SET progress_secs=?, duration_secs=CASE WHEN ?>0 THEN ? ELSE duration_secs END,
+                "UPDATE chapter SET progress_secs=CASE WHEN ?>0 THEN ? ELSE progress_secs END,
+                 duration_secs=CASE WHEN ?>0 THEN ? ELSE duration_secs END,
                  read=CASE WHEN ?=1 THEN 1 ELSE read END, read_at=? WHERE id=?",
-                params![secs.max(0), duration_secs.max(0), duration_secs.max(0), read as i64, t, chapter_id],
+                params![secs.max(0), secs.max(0), duration_secs.max(0), duration_secs.max(0), read as i64, t, chapter_id],
             );
         }
         if read {

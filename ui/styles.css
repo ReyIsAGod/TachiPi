@@ -528,6 +528,28 @@ img.cover-broken { display: none !important; }
 .reader-error { color: var(--bad); }
 .reader-progressbar { height: 3px; background: var(--panel-2); }
 .reader-progressbar > div { height: 100%; background: var(--gold); transition: width .25s; }
+/* True player fullscreen (Todo.md): the app chrome (titlebar, sidebar)
+   disappears, the reader view goes edge-to-edge with no padding, and the
+   video takes the entire client area. The top bar and control chrome
+   overlay the video (absolute, bottom/top) instead of reserving layout
+   space, so #player-host — and thus the native mpv surface — really does
+   cover the whole screen. */
+body.player-fullscreen #titlebar,
+body.player-fullscreen #sidebar { display: none; }
+body.player-fullscreen #view-reader.player-fullscreen { inset: 0; padding: 0; }
+#view-reader.player-fullscreen { position: fixed; inset: 0; z-index: 50; }
+#view-reader.player-fullscreen .reader-bar.player-bar {
+  position: absolute; top: 0; left: 0; right: 0; z-index: 5;
+  background: linear-gradient(180deg, rgba(0,0,0,.72), rgba(0,0,0,0)); border-bottom: none; }
+#view-reader.player-fullscreen .reader-progressbar { position: absolute; top: 0; left: 0; right: 0; z-index: 6; height: 4px; }
+#view-reader.player-fullscreen .player-stage { position: absolute; inset: 0; }
+#view-reader.player-fullscreen .player-host { position: absolute; inset: 0; }
+#view-reader.player-fullscreen .player-chrome {
+  position: absolute; left: 0; right: 0; bottom: 0; z-index: 5;
+  background: linear-gradient(0deg, rgba(0,0,0,.78), rgba(0,0,0,0)); border-top: none; }
+#view-reader.player-fullscreen .player-picker {
+  position: absolute; left: 0; right: 0; bottom: 64px; z-index: 5; border-top: none;
+  background: linear-gradient(0deg, rgba(0,0,0,.65), rgba(0,0,0,0)); }
 /* RTL paged mode: the bar fills from the right edge (reading starts right). */
 .reader-progressbar.rtl > div { margin-left: auto; }
 

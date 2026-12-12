@@ -1719,10 +1719,10 @@ function sourcesHtml(list, langs, allSources) {
   const groups = ["comics", "novels", "anime"]
     .map((kind) => ({ kind, items: list.filter((s) => sourceKindOf(s) === kind) }))
     .filter((g) => g.items.length);
-  const filtering = !!(S.sourceFilter || "").trim() || S.srcLang !== "*";
   const groupsHtml = groups.map(({ kind, items }) => {
-    // While filtering, force groups open so matches are visible.
-    const collapsed = !filtering && S.srcCollapsed.has(kind);
+    // Collapsed stays collapsed while filtering (Todo.md: filtering must
+    // not force-open groups).
+    const collapsed = S.srcCollapsed.has(kind);
     return `<div class="ext-group" data-src-group="${esc(kind)}">
       <button class="ext-group-head section-title ${collapsed ? "collapsed" : ""}" data-src-toggle="${esc(kind)}" aria-expanded="${collapsed ? "false" : "true"}" style="margin-top:16px;width:100%">
         <span class="chev">${icon("arrowDropDown")}</span><span>${esc(SOURCE_KIND_LABELS[kind])}</span> <span class="faint small">(${items.length})</span>
@@ -1960,9 +1960,7 @@ function extensionsHtml() {
       <button class="btn small" id="ext-refresh">Refresh extension list</button>
     </div>
     <div id="ext-list">${groupsHtml}${!anyLoaded && !anyLoading ? `<p class="faint" style="padding:14px">Expand a group above to load its extensions, or press Refresh to load all.</p>` : ""}</div>
-    <div class="section-title" style="margin-top:22px">Extension repositories</div>
-    <div id="ext-repos">${reposHtml()}</div>
-    <p class="hint" style="margin-top:14px">Once installed, an extension's sources appear under Browse → Sources. Server setup (extension server, light-novel host, anime engine and player installers) lives in Settings → Extension servers.</p>`;
+    <p class="hint" style="margin-top:14px">Once installed, an extension's sources appear under Browse → Sources. Extension repositories and server setup (extension server, light-novel host, anime engine and player installers) live in Settings → Extension servers.</p>`;
 }
 function reposHtml() {
   const rows = S.stores.map((st) => `
@@ -2008,24 +2006,8 @@ function bindExtensions(root) {
       await loadExts(); await loadSources(true); renderBrowse();
       return;
     }
-    const del = e.target.closest("[data-store-del]");
-    if (del) {
-      try { await invoke("remove_store", { url: del.dataset.storeDel }); toast("Repository removed"); }
-      catch (err) { toast(String(err), { err: true }); }
-      await loadStores(); await loadExts(); await loadSources(true); renderBrowse();
-      return;
-    }
-    if (e.target.id === "store-add") {
-      const url = $("#store-url", root).value.trim();
-      if (!url) return;
-      try { await invoke("add_store", { url }); toast("Repository added"); }
-      catch (err) { toast(String(err), { err: true }); }
-      await loadStores(); await loadExts(); await loadSources(true); renderBrowse();
-    }
-  });
-  loadStores().then(() => {
-    const host = $("#ext-repos", root);
-    if (host) host.innerHTML = reposHtml();
+    // Extension repositories are managed in Settings → Extension server
+    // only (Todo.md) — no store add/remove handling on this tab anymore.
   });
 }
 
@@ -2359,9 +2341,8 @@ function renderManga() {
             ${m.reader ? `<button class="btn small ghost" id="m-reader-reset">Reset</button>` : ``}</div>` : ""}
           <div class="detail-cell"><span class="k">Shelf</span><span class="v">${esc(catName(m.categoryId, m.kind))}</span>
             ${selectBtnHtml("m-cat", [["0", "Default comics"], ...S.categories.map((c) => [String(c.id), c.name])], String(m.categoryId), { title: "Shelf", ariaLabel: "Shelf" })} <button class="btn small ghost" id="m-cat-manage">Manage…</button></div>
-          ${isAnime ? "" : isNovel ? `<div class="detail-cell"><span class="k">Auto-download</span>
-            <label class="chk"><input type="checkbox" id="m-autodl" ${m.autoDownload ? "checked" : ""}> New chapters (uncheck to exclude this series)</label></div>` : `<div class="detail-cell"><span class="k">Auto-download</span>
-            <label class="chk"><input type="checkbox" id="m-autodl" ${m.autoDownload ? "checked" : ""}> New chapters (uncheck to exclude this series)</label></div>`}
+          <div class="detail-cell"><span class="k">Auto-download</span>
+            <label class="chk"><input type="checkbox" id="m-autodl" ${m.autoDownload ? "checked" : ""}> ${isAnime ? "New episodes (uncheck to exclude this series)" : "New chapters (uncheck to exclude this series)"}</label></div>
           <div class="detail-cell"><span class="k">Migration</span>
             <button class="btn small" id="m-migrate">Migrate…</button></div>
         </div>
@@ -2912,8 +2893,11 @@ function gotoChapter(newIdx, lastPage = false) {
 function closeReader() {
   readerSaveProgress();
   if (S.reader && S.reader.kind === "anime" && S.reader.fullscreen) {
-    // Leaving the player must not strand the app in fullscreen.
+    // Leaving the player must not strand the app in fullscreen (window or
+    // the fullscreen chrome classes).
     S.reader.fullscreen = false;
+    document.body.classList.remove("player-fullscreen");
+    const rv = $("#view-reader"); if (rv) rv.classList.remove("player-fullscreen");
     togglePlayerFullscreen(S.reader).catch(() => {});
   }
   if (S.reader && S.reader.kind === "anime") {
@@ -3239,9 +3223,20 @@ async function togglePlayerFullscreen(rd) {
   try {
     const on = await invoke("player_toggle_fullscreen");
     if (rd) rd.fullscreen = !!on;
+    // True fullscreen: hide the app chrome (titlebar + sidebar), zero the
+    // reader padding, and let the video stage take the whole client area;
+    // the control chrome overlays the bottom of the video instead of
+    // reserving layout space. syncPlayerLayout then stretches the native
+    // mpv host over the full-screen #player-host rect.
+    document.body.classList.toggle("player-fullscreen", !!on);
+    const root = $("#view-reader");
+    if (root) root.classList.toggle("player-fullscreen", !!on);
     const btn = $("#pl-fullscreen");
     if (btn) { btn.innerHTML = `${icon(on ? "fullscreenExit" : "fullscreen")} ${on ? "Exit fullscreen" : "Fullscreen"}`; btn.title = "Toggle fullscreen (F)"; }
     requestAnimationFrame(() => syncPlayerLayout());
+    // Window resize settles over a few frames; re-sync to be safe.
+    setTimeout(() => syncPlayerLayout(), 120);
+    setTimeout(() => syncPlayerLayout(), 350);
   } catch (e) { toast(String(e), { err: true }); }
 }
 function renderPlayerReader(root, rd) {

@@ -2506,11 +2506,23 @@ pub async fn player_open(state: State<'_, Arc<S>>, manga_id: i64, chapter_id: i6
             use tauri::Emitter;
             let _ = app2.emit("player-progress", ev.clone());
             let name = ev["name"].as_str().unwrap_or("");
-            if name == "time-pos" || name == "eof-reached" {
+            // mpv wraps observed properties as
+            // {event:"property-change", name, id, data}; plain events such
+            // as end-file carry `event` instead.
+            let evt = ev["event"].as_str().unwrap_or("");
+            if name == "time-pos" || name == "eof-reached" || name == "duration" {
                 let secs = ev["data"].as_f64().unwrap_or(0.0) as i64;
-                let ended = name == "eof-reached" || ev["data"].as_bool().unwrap_or(false);
+                let ended = name == "eof-reached" && ev["data"].as_bool().unwrap_or(false);
                 if let Ok(db) = dbtx.lock() {
-                    db.set_episode_progress(cid, secs, 0, ended);
+                    if name == "duration" {
+                        db.set_episode_progress(cid, 0, secs, false);
+                    } else {
+                        db.set_episode_progress(cid, secs, 0, ended);
+                    }
+                }
+            } else if evt == "end-file" && ev["reason"].as_str() == Some("eof") {
+                if let Ok(db) = dbtx.lock() {
+                    db.set_episode_progress(cid, 0, 0, true);
                 }
             }
         });
