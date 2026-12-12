@@ -25,9 +25,12 @@ pub const RELEASE_REPO: &str = "ReyIsAGod/Suwayomi-Server";
 /// fork build has its own digest.
 fn pinned_sha256_for(os: &str, arch: &str) -> Option<&'static str> {
     match (os, arch) {
-        // Suwayomi-Server-v2.4.2373-tachipi.1-windows-x64.zip (305,667,754 B),
-        // built 2026-12-12 from tag v2.4.2373-tachipi.1 (shadow jar + Zulu JRE 25).
-        ("windows", "x86_64") => Some("3560d06c29e9a87fc7fa97f5a8e00b6966394bc8b6caca381410e27345e91e93"),
+        // Built 2026-12-12 from tag v2.4.2373-tachipi.1 (shadow jar + Zulu
+        // JRE 25 + Electron/launcher per upstream bundler.sh layout).
+        ("windows", "x86_64") => Some("ea9c2ad5d3331fd422bfad97889fb46737026815d128355eefdb9dbc78ead5e6"),
+        ("linux", "x86_64") => Some("d980884286db36e038129e94d0654a89022a93af8c781539325d8326785a3ba8"),
+        ("macos", "aarch64") => Some("1dc0e4e3ea0e3883d5fb545254df8b6412818bd41497d7f80308efd54aaf03b2"),
+        ("macos", "x86_64") => Some("66ea99a985678b1ed08788c742e083fdb3f7ab1cab48425d665e139e2aff5262"),
         _ => None,
     }
 }
@@ -527,12 +530,10 @@ mod tests {
 
     #[test]
     fn pinned_sha256_matches_fork_tachipi_1_digests() {
-        assert_eq!(pinned_sha256_for("windows", "x86_64"), Some("3560d06c29e9a87fc7fa97f5a8e00b6966394bc8b6caca381410e27345e91e93"));
-        // No Linux/macOS fork artifacts yet: unpinned must stay None so
-        // do_install fails loudly instead of downloading unverified.
-        assert_eq!(pinned_sha256_for("linux", "x86_64"), None);
-        assert_eq!(pinned_sha256_for("macos", "aarch64"), None);
-        assert_eq!(pinned_sha256_for("macos", "x86_64"), None);
+        assert_eq!(pinned_sha256_for("windows", "x86_64"), Some("ea9c2ad5d3331fd422bfad97889fb46737026815d128355eefdb9dbc78ead5e6"));
+        assert_eq!(pinned_sha256_for("linux", "x86_64"), Some("d980884286db36e038129e94d0654a89022a93af8c781539325d8326785a3ba8"));
+        assert_eq!(pinned_sha256_for("macos", "aarch64"), Some("1dc0e4e3ea0e3883d5fb545254df8b6412818bd41497d7f80308efd54aaf03b2"));
+        assert_eq!(pinned_sha256_for("macos", "x86_64"), Some("66ea99a985678b1ed08788c742e083fdb3f7ab1cab48425d665e139e2aff5262"));
         assert_eq!(pinned_sha256_for("windows", "aarch64"), None);
     }
 
