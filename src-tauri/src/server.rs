@@ -9,21 +9,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// The Suwayomi release this app was built and tested against (its GraphQL API changes between majors).
-pub const VERSION: &str = "v2.4.2373";
+/// The TachiPi-fork Suwayomi release this app was built and tested against
+/// (upstream v2.4.2373 `9f8cc818` + Aniyomi anime host F1–F4; its GraphQL API
+/// differs from upstream, so this pin is load-bearing).
+pub const VERSION: &str = "v2.4.2373-tachipi.1";
 
-/// Pinned SHA-256 (lowercase hex) of the official release archive for each
-/// supported platform. These are the digests published with Suwayomi-Server
-/// v2.4.2373. The managed download is verified before extraction; an explicit
+/// Repository publishing the managed server archives.
+pub const RELEASE_REPO: &str = "ReyIsAGod/Suwayomi-Server";
+
+/// Pinned SHA-256 (lowercase hex) of the fork release archive for each
+/// supported platform. Only platforms with a published, hashed artifact are
+/// pinned; unpinned platforms fail the managed install loudly (see
+/// `do_install`) instead of downloading unverified. An explicit
 /// `TACHIPI_SUWAYOMI_URL` dev override skips verification because a local or
-/// fork build has its own digest. When plan §7.1 points the managed download
-/// at the fork, re-pin these values to the fork release digests.
+/// fork build has its own digest.
 fn pinned_sha256_for(os: &str, arch: &str) -> Option<&'static str> {
     match (os, arch) {
-        ("windows", "x86_64") => Some("a8f1c7cf45ca3666afc2e8a06c7f4a968e07cee7d668e8be7cf194273a672a15"),
-        ("linux", "x86_64") => Some("29de723470f2e89dc1f0730e7eeb69c6a048a83217b1b2fd8451441d267e2ec2"),
-        ("macos", "aarch64") => Some("5834598a6bba5e385b70a34ffb987ee2dda485ae20c28326ff9d38671e32d964"),
-        ("macos", "x86_64") => Some("c83a4388bcb55a7ebd79d075803c1eba6dc8ebea70e52a3cf88d70b2780fdce4"),
+        // Suwayomi-Server-v2.4.2373-tachipi.1-windows-x64.zip (305,667,754 B),
+        // built 2026-12-12 from tag v2.4.2373-tachipi.1 (shadow jar + Zulu JRE 25).
+        ("windows", "x86_64") => Some("3560d06c29e9a87fc7fa97f5a8e00b6966394bc8b6caca381410e27345e91e93"),
         _ => None,
     }
 }
@@ -384,8 +388,17 @@ fn spawn_server(install: &Path, data: &Path, log: &Path) -> Result<Child> {
 
 fn do_install(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
     let suffix = asset_suffix()?;
+    let dev_override = std::env::var_os("TACHIPI_SUWAYOMI_URL").is_some();
     let url = std::env::var("TACHIPI_SUWAYOMI_URL")
-        .unwrap_or_else(|_| format!("https://github.com/Suwayomi/Suwayomi-Server/releases/download/{VERSION}/Suwayomi-Server-{VERSION}-{suffix}"));
+        .unwrap_or_else(|_| format!("https://github.com/{RELEASE_REPO}/releases/download/{VERSION}/Suwayomi-Server-{VERSION}-{suffix}"));
+    if !dev_override && pinned_sha256_for(std::env::consts::OS, std::env::consts::ARCH).is_none() {
+        return Err(anyhow!(
+            "there is no pinned TachiPi-fork server artifact for {}/{arch} yet (release {VERSION}); \
+             run your own server and choose \"My own server\" in Settings, or set TACHIPI_SUWAYOMI_URL for a dev build",
+            std::env::consts::OS,
+            arch = std::env::consts::ARCH
+        ));
+    }
     fs::create_dir_all(root)?;
     let archive = root.join("download.part");
     let tmp = root.join("extract-tmp");
@@ -513,11 +526,13 @@ mod tests {
     }
 
     #[test]
-    fn pinned_sha256_matches_upstream_v2_4_2373_digests() {
-        assert_eq!(pinned_sha256_for("windows", "x86_64"), Some("a8f1c7cf45ca3666afc2e8a06c7f4a968e07cee7d668e8be7cf194273a672a15"));
-        assert_eq!(pinned_sha256_for("linux", "x86_64"), Some("29de723470f2e89dc1f0730e7eeb69c6a048a83217b1b2fd8451441d267e2ec2"));
-        assert_eq!(pinned_sha256_for("macos", "aarch64"), Some("5834598a6bba5e385b70a34ffb987ee2dda485ae20c28326ff9d38671e32d964"));
-        assert_eq!(pinned_sha256_for("macos", "x86_64"), Some("c83a4388bcb55a7ebd79d075803c1eba6dc8ebea70e52a3cf88d70b2780fdce4"));
+    fn pinned_sha256_matches_fork_tachipi_1_digests() {
+        assert_eq!(pinned_sha256_for("windows", "x86_64"), Some("3560d06c29e9a87fc7fa97f5a8e00b6966394bc8b6caca381410e27345e91e93"));
+        // No Linux/macOS fork artifacts yet: unpinned must stay None so
+        // do_install fails loudly instead of downloading unverified.
+        assert_eq!(pinned_sha256_for("linux", "x86_64"), None);
+        assert_eq!(pinned_sha256_for("macos", "aarch64"), None);
+        assert_eq!(pinned_sha256_for("macos", "x86_64"), None);
         assert_eq!(pinned_sha256_for("windows", "aarch64"), None);
     }
 
@@ -556,7 +571,7 @@ mod tests {
     fn windows_zip_layout() {
         let root = std::env::temp_dir().join(format!("tachipi-zip-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        std::env::set_var("TACHIPI_SUWAYOMI_URL", format!("https://github.com/Suwayomi/Suwayomi-Server/releases/download/{VERSION}/Suwayomi-Server-{VERSION}-windows-x64.zip"));
+        std::env::set_var("TACHIPI_SUWAYOMI_URL", format!("https://github.com/{RELEASE_REPO}/releases/download/{VERSION}/Suwayomi-Server-{VERSION}-windows-x64.zip"));
         let status = Arc::new(Mutex::new(Status::NotInstalled));
         let r = do_install(&root, &status);
         let inst = root.join("suwayomi");

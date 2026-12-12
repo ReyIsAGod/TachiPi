@@ -1775,11 +1775,11 @@ pub const DEFAULT_ANIME_REPO: &str = "https://raw.githubusercontent.com/aniyomio
 /// is disabled. Counts/dates were verified live against each index on
 /// 2026-12-12 (see plan.md §4); re-verify before trusting them again.
 ///
-/// Fresh installs enable only the official repo (3 self-hosted-media APKs —
-/// nothing can play until the anime host exists, plan.md §6). Community
-/// catalogs stay disabled until P0 verifies their APKs (plan.md §5) — ticking
-/// one is the explicit opt-in. Existing installs keep their rows/toggles
-/// untouched: the catalog is seeded disabled-only for them. Seeding is
+/// Fresh installs enable the official repo plus
+/// Salmanbappi (flipped 2026-12-12 after P0 GO + fork Live gate: Gogoanime
+/// popular→videos). All other community catalogs stay disabled until
+/// verified the same way — ticking one is the explicit opt-in. Existing
+/// installs keep their rows/toggles untouched. Seeding is
 /// one-time (`anime_catalog_v1_done`); `ON CONFLICT DO NOTHING` means
 /// re-seeding never flips a user's saved toggles. Dead ends are deliberately
 /// absent: Secozzi (manga "switch to Animiru" placeholder), Kohi-den
@@ -1802,7 +1802,7 @@ pub const ANIME_REPO_CATALOG: &[(&str, &str, &str, bool)] = &[
         "Salmanbappi",
         "https://raw.githubusercontent.com/salmanbappi/extensions-repo/repo/index.min.json",
         "English-heavy community catalog — 100 extensions (60 English): AllAnime, AnimePahe, Gogoanime, HiAnime…",
-        false,
+        true,
     ),
     (
         "Aniyomi Revived (Blackyfi)",
@@ -2975,10 +2975,14 @@ mod tests {
         anime_ensure_catalog_repos(&db);
         let repos = db.anime_repositories();
         assert_eq!(repos.len(), ANIME_REPO_CATALOG.len());
-        // Fresh install: official enabled, every community catalog disabled.
+        // Fresh install: exactly the tuple-flagged catalogs are enabled
+        // (official + Salmanbappi, flipped after P0 GO + fork Live gate).
         for (url, enabled) in &repos {
-            assert_eq!(*enabled, url == DEFAULT_ANIME_REPO, "fresh-install enabled state for {url}");
+            let want = ANIME_REPO_CATALOG.iter().find(|(_, u, _, _)| u == url).map(|t| t.3).unwrap_or(false);
+            assert_eq!(*enabled, want, "fresh-install enabled state for {url}");
         }
+        assert!(repos.iter().find(|(u, _)| u == DEFAULT_ANIME_REPO).unwrap().1);
+        assert!(repos.iter().find(|(u, _)| u.contains("salmanbappi")).unwrap().1);
         // Catalog order survives (added_at encoded in the seed).
         assert_eq!(repos[0].0, ANIME_REPO_CATALOG[0].1);
         assert_eq!(repos[1].0, ANIME_REPO_CATALOG[1].1);

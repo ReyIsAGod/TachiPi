@@ -3515,7 +3515,7 @@ async function renderSettings() {
       <div class="field"><label>Line height</label><input type="number" id="set-novel-lh" min="1" max="2.5" step="0.05" value="${esc(s.novelLineHeight || 0)}" style="max-width:110px"><span class="faint small">0 = app default (1.75)</span></div>
       <div class="field"><label>Text width</label><input type="number" id="set-novel-width" min="480" max="1000" step="20" value="${esc(s.novelWidth || 0)}" style="max-width:110px"><span class="faint small">px; 0 = app default (720)</span></div>
       <div class="section-title" id="set-sec-anime" style="margin-top:26px">${icon("play")} Anime</div>
-      <p class="hint">Anime extensions are installed from Browse → Extensions. They need a server with anime support to run — upstream Suwayomi-Server only does manga today, so installed anime sources wait (tagged “needs server”) until such a server exists. The mpv player and ffmpeg used for playback and episode downloads are downloaded on request below; nothing video-related is bundled.</p>
+      <p class="hint">Anime extensions are installed from Browse → Extensions and run on the managed extension server (the TachiPi fork, which hosts Aniyomi AnimeSource APKs). If you run your own upstream Suwayomi-Server instead, it is manga-only: installed anime sources wait (tagged “needs server”) until an anime-capable server is running. The mpv player and ffmpeg used for playback and episode downloads are downloaded on request below; nothing video-related is bundled.</p>
       <div id="set-eng-body">${engSettingsHtml(S.engine || {})}</div>
       <div id="set-player-body">${playerSettingsHtml(S.player || {})}</div>
       <div class="field" style="margin-top:12px"><label>Anime extension repositories</label><span class="faint small">Aniyomi APK repositories (index.min.json). Installs happen in Browse → Extensions.</span></div>
@@ -3722,7 +3722,7 @@ function lnSettingsHtml(ln, s) {
 function engSettingsHtml(en) {
   const st = { notInstalled: "Not installed", installing: en.message || "Installing…", stopped: "Stopped", starting: "Starting…", running: "Running", failed: en.message || "Failed" }[en.state] || en.state || "—";
   const color = en.state === "running" ? "var(--good)" : en.state === "failed" ? "var(--bad)" : ["installing", "starting"].includes(en.state) ? "var(--warn)" : "var(--muted)";
-  const hostTxt = en.animeHost ? "Anime host ready — Aniyomi APK sources can play" : "No anime host yet (upstream Suwayomi is manga-only) — APK sources will report this until a server with AnimeSource support runs.";
+  const hostTxt = en.animeHost ? "Anime host ready — Aniyomi APK sources can play" : "No anime host on this server (upstream Suwayomi is manga-only) — APK sources will report this until an anime-capable server runs.";
   return `<div class="field"><label>Anime engine</label><span style="color:${color}">${esc(st)}</span>
       ${en.state === "installing" ? `<div class="progress" style="flex:1;max-width:300px"><div style="width:${Math.round((en.frac || 0) * 100)}%"></div></div>` : ""}</div>
     <div class="field"><label></label>
@@ -3842,13 +3842,13 @@ function animeReposHtml() {
     <div class="field" style="margin-top:12px"><label style="min-width:auto">Index URL</label>
       <input type="text" id="anime-repo-url" placeholder="https://…/index.min.json" style="flex:1;max-width:460px">
       <button class="btn small primary" id="anime-repo-add">Add</button></div>
-    <p class="faint small" style="margin-top:6px">Built-in catalog: all of these are present, but only ticked repositories serve extensions in Browse → Extensions. The official repo is the only one ticked on a fresh install (it has just 3 self-hosted-media APKs); tick a community catalog to use its sources. Community APKs are third-party code — install per-extension from Browse → Extensions.</p>`;
+    <p class="faint small" style="margin-top:6px">Built-in catalog: all of these are present, but only ticked repositories serve extensions in Browse → Extensions. On a fresh install the official repo and Salmanbappi (verified against the fork's anime host) are ticked; tick any other community catalog to opt in. Community APKs are third-party code — install per-extension from Browse → Extensions.</p>`;
 }
 function animeExtensionsSectionHtml() {
   // Repositories only: the APKs themselves are listed once, in the "Anime"
   // kind group at the top of this tab.
   return `
-    <p class="hint" style="margin-bottom:10px">Aniyomi extensions are Android APKs (AnimeSource). Installing one downloads the APK and registers its sources in Browse; playback routes through the extension server's anime host. Upstream Suwayomi-Server is manga-only today, so APK sources report “no anime host yet” until a server with AnimeSource support is running. Episode playback uses hosters → videos, exactly like Aniyomi.</p>
+    <p class="hint" style="margin-bottom:10px">Aniyomi extensions are Android APKs (AnimeSource). Installing one registers its sources in Browse (the extension server downloads and runs the APK); playback routes through the server's anime host. With a self-run upstream Suwayomi-Server (manga-only), APK sources report “no anime host yet” until an anime-capable server is running. Episode playback uses hosters → videos, exactly like Aniyomi.</p>
     <div id="anime-repos-browse">${animeReposHtml()}</div>`;
 }
 function bindAnimeButtons(root) {
