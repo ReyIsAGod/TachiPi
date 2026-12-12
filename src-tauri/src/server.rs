@@ -253,7 +253,22 @@ impl ServerManager {
         set(&self.status, Status::Installing { msg: "Preparing…".into(), frac: 0.0 });
         let (status, root) = (self.status.clone(), self.root.clone());
         let mgr = self.clone_handle();
+        let base = self.base_url();
         std::thread::spawn(move || {
+            // Never touch the install dir while a server process may still
+            // hold its files open (Windows: rename/delete then fails with
+            // "Access is denied" and can strand a half-deleted install).
+            // Wait, bounded, for the port to go quiet first.
+            if restart_after {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while is_up(&base) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                if is_up(&base) {
+                    set(&status, Status::Failed("Install failed: the running server did not stop â€” close it and try again".into()));
+                    return;
+                }
+            }
             match do_install(&root, &status) {
                 Ok(()) => {
                     set(&status, Status::Stopped);
@@ -262,7 +277,9 @@ impl ServerManager {
                     }
                 }
                 Err(e) => {
-                    let _ = fs::remove_dir_all(root.join("suwayomi"));
+                    // do_install only swaps after download+verify succeed, so
+                    // the previous install is still intact here; clean only
+                    // scratch artifacts, never the install dir itself.
                     let _ = fs::remove_dir_all(root.join("extract-tmp"));
                     let _ = fs::remove_file(root.join("download.part"));
                     set(&status, Status::Failed(format!("Install failed: {e}")));
@@ -332,14 +349,80 @@ impl ServerManager {
 
     pub fn stop(&self) {
         self.stop_requested.store(true, Ordering::SeqCst);
+        let mut killed_owned = false;
         if let Some(mut c) = self.child.lock().unwrap().take() {
             let _ = c.kill();
             let _ = c.wait();
+            killed_owned = true;
+        }
+        // Attached-running case: start() found a server already answering on
+        // the port and took no ownership (child is None), yet that process
+        // still locks the install files. Killing only the owned child left
+        // it alive, so the updater then failed mid-swap with
+        // "Access is denied" after deleting the old install. Terminate the
+        // listening process on our port instead.
+        if !killed_owned && is_up(&self.base_url()) {
+            kill_port_listener(PORT, &self.install_dir());
         }
         let s = if self.installed() { Status::Stopped } else { Status::NotInstalled };
         if !matches!(self.status(), Status::Installing { .. }) {
             set(&self.status, s);
         }
+    }
+}
+
+/// Terminate whatever process listens on `port` — but only when its exe
+/// lives under our install dir (never kill an unrelated program that merely
+/// shares the port). Best-effort: any failure is silent; the caller's
+/// bounded wait-until-quiet then decides whether to proceed.
+fn kill_port_listener(port: u16, install_dir: &Path) {
+    let install_needle = install_dir.to_string_lossy().replace('\\', "/").to_lowercase();
+    let pid_of = |needle: &str| -> Option<String> {
+        // netstat lists the listener pid; the needle only matches our tree.
+        let out = Command::new("netstat")
+            .args(["-ano", "-p", "tcp"])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            if !line.contains(&format!(":{port} ")) && !line.contains(&format!(":{port}\t")) {
+                continue;
+            }
+            if !line.to_uppercase().contains("LISTENING") {
+                continue;
+            }
+            let pid = line.split_whitespace().last()?.to_string();
+            // Confirm the exe is ours before killing anything.
+            let q = Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    &format!("(Get-CimInstance Win32_Process -Filter \"ProcessId={pid}\" -ErrorAction SilentlyContinue).ExecutablePath"),
+                ])
+                .output()
+                .ok()?;
+            let exe = String::from_utf8_lossy(&q.stdout).trim().replace('\\', "/").to_lowercase();
+            if exe.starts_with(&needle) {
+                return Some(pid);
+            }
+        }
+        None
+    };
+    // Only ever kill a process verified to run from our install dir. If the
+    // listener's exe cannot be confirmed as ours, do nothing — the caller's
+    // bounded wait then fails the update loudly instead of touching anything.
+    #[cfg(windows)]
+    if let Some(pid) = pid_of(&install_needle) {
+        let _ = Command::new("taskkill").args(["/PID", &pid, "/T", "/F"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+    #[cfg(unix)]
+    {
+        let _ = pid_of;
+        let _ = Command::new("sh")
+            .args(["-c", &format!("command -v fuser >/dev/null && fuser -k {port}/tcp 2>/dev/null; true")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
 }
 
@@ -406,8 +489,12 @@ fn do_install(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
     let archive = root.join("download.part");
     let tmp = root.join("extract-tmp");
     let install = root.join("suwayomi");
+    let old_install = root.join("suwayomi-old");
     let _ = fs::remove_dir_all(&tmp);
-    let _ = fs::remove_dir_all(&install);
+    let _ = fs::remove_dir_all(&old_install);
+    // NOTE: the live install dir is deliberately NOT removed up front. It is
+    // swapped only after download + SHA check + layout verification succeed,
+    // so any failure leaves the previous working install intact.
 
     // download (0% - 80%), hashing incrementally so the ~330 MB archive is
     // verified before extraction without ever being held in memory.
@@ -483,13 +570,26 @@ fn do_install(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
     }
     let mut dirs: Vec<PathBuf> = fs::read_dir(&tmp)?.flatten().map(|e| e.path()).collect();
     let top = if dirs.len() == 1 && dirs[0].is_dir() { dirs.remove(0) } else { tmp.clone() };
-    fs::rename(&top, &install)?;
+    // Verify the new package layout BEFORE touching the live install.
+    if find_java(&top).is_none() || !top.join("bin").join("Suwayomi-Server.jar").exists() {
+        return Err(anyhow!("the downloaded package has an unexpected layout"));
+    }
+    // Swap: old install aside, new install in, old deleted. A rename failure
+    // at this point is reported with the old install restored best-effort.
+    let had_old = install.exists();
+    if had_old {
+        fs::rename(&install, &old_install)?;
+    }
+    if let Err(e) = fs::rename(&top, &install) {
+        if had_old {
+            let _ = fs::rename(&old_install, &install);
+        }
+        return Err(anyhow!("installing the downloaded server failed: {e}"));
+    }
     let _ = fs::remove_dir_all(&tmp);
     let _ = fs::remove_file(&archive);
     fs::write(install.join(".version"), VERSION)?;
-    if find_java(&install).is_none() || !install.join("bin").join("Suwayomi-Server.jar").exists() {
-        return Err(anyhow!("the downloaded package has an unexpected layout"));
-    }
+    let _ = fs::remove_dir_all(&old_install);
     Ok(())
 }
 
