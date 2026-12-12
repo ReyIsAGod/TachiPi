@@ -2715,6 +2715,12 @@ async function openPlayer(chapterIdx, pin = {}) {
   if (!m) return;
   const ch = S.chapters[chapterIdx];
   if (!ch) return;
+  // Cold-open hygiene: a previous Esc/fullscreen close may have left the
+  // fullscreen chrome classes on; never inherit them into a fresh open.
+  if (!(S.reader && S.reader.kind === "anime")) {
+    document.body.classList.remove("player-fullscreen");
+    $("#view-reader")?.classList.remove("player-fullscreen");
+  }
   const prev = S.reader && S.reader.kind === "anime" ? S.reader : null;
   S.reader = {
     mangaId: m.id, kind: "anime", chapters: S.chapters, idx: chapterIdx,
@@ -3218,6 +3224,39 @@ function patchPlayerChrome(rd) {
     pp.dataset.paused = String(!!ps.paused);
     pp.innerHTML = `${icon(ps.paused ? "play" : "pause")} ${ps.paused ? "Play" : "Pause"}`;
   }
+  // Track pickers: patch in place (never full-render on track-list events —
+  // that rebuilt #player-host and dropped control bindings after pause).
+  for (const kind of ["sub", "audio"]) {
+    const sel = $(`#pl-${kind}-sel`);
+    if (!sel) continue;
+    const items = (ps.trackList || []).filter((t) => t.type === kind && t.id != null && t.id !== false);
+    const cur = kind === "sub" ? ps.sid : ps.aid;
+    const val = cur == null || cur === false ? -1 : Number(cur);
+    const sig = items.map((t) => `${t.id}:${t.title || ""}:${t.lang || ""}`).join("|") + "#" + val;
+    if (sel.dataset.sig !== sig) {
+      sel.dataset.sig = sig;
+      sel.innerHTML = [`<option value="-1">None</option>`, ...items.map((t) => {
+        const name = t.title || t.lang || `${kind} ${t.id}`;
+        return `<option value="${esc(String(t.id))}">${esc(name)}${t.lang && t.title ? ` (${esc(t.lang)})` : ""}</option>`;
+      })].join("");
+    }
+    if (document.activeElement !== sel) sel.value = String(val);
+    sel.style.display = items.length ? "" : "none";
+  }
+  // Skip-segment button: toggle in place instead of re-rendering.
+  const skipBtn = $("#pl-skip");
+  const posNow = Number(ps.timePos ?? ch.progressSecs ?? 0);
+  const activeTs = (rd.timestamps || []).find((t) => posNow >= Number(t.start || 0) && posNow < Number(t.end || 0));
+  if (skipBtn && !activeTs) skipBtn.remove();
+  else if (!skipBtn && activeTs) {
+    const b = document.createElement("button");
+    b.className = "btn small primary"; b.id = "pl-skip";
+    b.title = `Skip to ${fmtSecs(activeTs.end)}`;
+    b.innerHTML = `Skip ${esc(activeTs.name || activeTs.kind || "segment")} ${icon("skipNext")}`;
+    b.addEventListener("click", () => invoke("player_seek", { secs: Number(activeTs.end || 0) }).catch(() => {}));
+    $(".player-chrome")?.before(b);
+  }
+  rd._plInSeg = !!activeTs;
 }
 async function togglePlayerFullscreen(rd) {
   try {
@@ -3271,11 +3310,12 @@ function renderPlayerReader(root, rd) {
   const tsList = rd.timestamps || [];
   const activeTs = tsList.find((t) => pos >= Number(t.start || 0) && pos < Number(t.end || 0));
   // Sub/audio track pickers (from mpv's observed track-list). -1/off = None.
-  const trackItems = (kind) => ((ps.trackList || []).filter((t) => t.type === kind && t.id != null));
+  // mpv sends id:false for "no track" — never treat that as track 0/1.
+  const trackItems = (kind) => ((ps.trackList || []).filter((t) => t.type === kind && t.id != null && t.id !== false));
   const trackPickerHtml = (kind, label, cur) => {
     const items = trackItems(kind);
     if (!items.length) return "";
-    const val = cur != null ? Number(cur) : -1;
+    const val = cur == null || cur === false ? -1 : Number(cur);
     const opts = [`<option value="-1">None</option>`, ...items.map((t) => {
       const name = t.title || t.lang || `${kind} ${t.id}`;
       return `<option value="${esc(t.id)}" ${Number(t.id) === val ? "selected" : ""}>${esc(name)}${t.lang && t.title ? ` (${esc(t.lang)})` : ""}</option>`;
@@ -4846,7 +4886,14 @@ async function boot() {
     const rd = S.reader;
     if (isTypingTarget(e)) return;
     if (keybindMatches(e, "bookmarkChapter")) { e.preventDefault(); toggleReaderBookmark(); return; }
-    if (e.key === "Escape") { e.preventDefault(); closeReader(); return; }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      // In fullscreen, Esc exits fullscreen ONLY — it must not close the
+      // player (that path stopped mpv mid-session and stranded the next
+      // open on "Starting player…").
+      if (rd.kind === "anime" && rd.fullscreen) { togglePlayerFullscreen(rd); return; }
+      closeReader(); return;
+    }
     if (keybindMatches(e, "nextChapter")) { e.preventDefault(); gotoChapter(rd.idx - 1, false); return; }
     if (keybindMatches(e, "prevChapter")) { e.preventDefault(); gotoChapter(rd.idx + 1, false); return; }
     if (rd.kind === "anime") {
@@ -4915,29 +4962,32 @@ async function boot() {
     if (S.reader && S.reader.kind === "anime") renderReader();
   });
   await listen("player-progress", (ev) => {
+    // NEVER let an event-handler exception kill control bindings: bulkhead
+    // the whole handler. (A track-list render throw here was the
+    // "controls dead after pausing" bug.)
+    try {
     const rd = S.reader;
     if (!rd || rd.kind !== "anime") return;
     const ch = rd.chapters[rd.idx];
     if (!ch) return;
     const name = ev?.name || "";
-    // get_property replies arrive as {name, data} without a property-change
-    // wrapper — same handling as observed properties.
+    // mpv reports "no sub/audio track" as data:false (not null/-1).
+    const normId = (v) => (v == null || v === false ? -1 : Number(v));
     if (name === "time-pos") rd.playerState = { ...(rd.playerState || {}), timePos: ev.data };
     if (name === "duration") rd.playerState = { ...(rd.playerState || {}), duration: ev.data };
     if (name === "pause") rd.playerState = { ...(rd.playerState || {}), paused: !!ev.data };
-    if (name === "eof-reached") rd.playerState = { ...(rd.playerState || {}), ended: true };
+    if (name === "eof-reached" && ev.data === true) rd.playerState = { ...(rd.playerState || {}), ended: true };
     if (name === "volume") rd.playerState = { ...(rd.playerState || {}), volume: ev.data };
-    if (name === "sid") rd.playerState = { ...(rd.playerState || {}), sid: ev.data == null ? -1 : ev.data };
-    if (name === "aid") rd.playerState = { ...(rd.playerState || {}), aid: ev.data == null ? -1 : ev.data };
+    if (name === "sid") rd.playerState = { ...(rd.playerState || {}), sid: normId(ev.data) };
+    if (name === "aid") rd.playerState = { ...(rd.playerState || {}), aid: normId(ev.data) };
     if (name === "track-list" && Array.isArray(ev.data)) {
-      const sig = JSON.stringify(ev.data.map((t) => [t.id, t.type, t.title || "", t.lang || "", !!t.selected]));
-      if (sig !== rd._plTrackSig) {
-        rd._plTrackSig = sig;
-        rd.playerState = { ...(rd.playerState || {}), trackList: ev.data };
-        // Track set/choice changed shape: one full render (values preserved).
-        if (!rd.loading && !rd.error) renderReader();
-        return;
-      }
+      rd.playerState = { ...(rd.playerState || {}), trackList: ev.data };
+      // Also reflect the selected flags mpv reports, so pickers show the
+      // active tracks without needing sid/aid events.
+      const selSub = ev.data.find((t) => t.type === "sub" && t.selected);
+      const selAud = ev.data.find((t) => t.type === "audio" && t.selected);
+      if (selSub) rd.playerState.sid = Number(selSub.id);
+      if (selAud) rd.playerState.aid = Number(selAud.id);
     }
     // Progress persistence: throttle to ~2s (still on pause/eof/seek-ish jumps).
     const isPos = name === "time-pos";
@@ -4947,16 +4997,13 @@ async function boot() {
       rd._plLastSaved = nowSecs ?? rd._plLastSaved;
       invoke("set_episode_progress", { chapterId: ch.id, secs: Math.floor(Number(ev.data) || 0), durationSecs: Math.floor(Number(rd.playerState?.duration || ch.durationSecs || 0)), ended: name === "eof-reached" || !!ev.data?.ended, mangaId: rd.mangaId }).catch(() => {});
     }
-    // Skip-segment appearance is a shape change (button appears/disappears) —
-    // re-render at most once per segment boundary, in place otherwise.
-    const posNow = Number(rd.playerState?.timePos ?? ch.progressSecs ?? 0);
-    const inSeg = (rd.timestamps || []).some((t) => posNow >= Number(t.start || 0) && posNow < Number(t.end || 0));
-    if (inSeg !== rd._plInSeg) {
-      rd._plInSeg = inSeg;
-      if (!rd.loading && !rd.error) renderReader();
-      return;
+    // In-place patch ONLY — property events (pause/track-list/volume/…)
+    // must never trigger a full renderReader() during playback: that
+    // rebuilds #player-host mid-gesture and drops every binding.
+    if (!rd.loading && !rd.error) patchPlayerChrome(rd);
+    } catch (err) {
+      console.error("[player-progress] handler error", err, ev);
     }
-    patchPlayerChrome(rd);
   });
   await listen("server-changed", (v) => {
     const prev = S.server;

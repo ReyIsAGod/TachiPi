@@ -378,8 +378,15 @@ impl PlayerManager {
         let bin = self.mpv_binary().ok_or_else(|| anyhow!("mpv player is not installed — install it from Settings → Anime"))?;
         // Kill the previous mpv but KEEP the host window (see stop_child).
         self.stop_child();
+        // Fresh session + fresh pipe name per spawn (Todo.md: after an
+        // Esc-killed fullscreen session the next open sat on "Starting
+        // player…" forever). A wedged previous mpv could still own the
+        // old pipe name, and the old observer could still hold its read
+        // half; a unique name + cleared writer guarantees the new duplex
+        // connects to THIS instance.
         self.stop_requested.store(false, Ordering::SeqCst);
-        let ipc = ipc_address();
+        *self.ipc_writer.lock().unwrap() = None;
+        let ipc = ipc_address_unique();
         self.set_ipc(ipc.clone());
         if let Some(p) = self.log_path().parent() {
             let _ = fs::create_dir_all(p);
@@ -545,15 +552,26 @@ impl PlayerManager {
     }
 }
 
-#[cfg(windows)]
-fn ipc_address() -> String {
-    format!(r"\\.\pipe\tachipi-mpv-{}", std::process::id())
+/// Unique per-spawn IPC address: a fixed name lets a wedged previous mpv
+/// (e.g. after Esc closed the reader mid-fullscreen) keep owning the pipe,
+/// so the new observer connects to a zombie and playback never starts.
+fn ipc_address_unique() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::SeqCst);
+    #[cfg(windows)]
+    {
+        format!(r"\\.\pipe\tachipi-mpv-{}-{}", std::process::id(), n)
+    }
+    #[cfg(not(windows))]
+    {
+        let dir = dirs::runtime_dir().unwrap_or_else(std::env::temp_dir);
+        dir.join(format!("tachipi-mpv-{}-{}.sock", std::process::id(), n)).to_string_lossy().to_string()
+    }
 }
-#[cfg(not(windows))]
-fn ipc_address() -> String {
-    let dir = dirs::runtime_dir().unwrap_or_else(std::env::temp_dir);
-    dir.join(format!("tachipi-mpv-{}.sock", std::process::id())).to_string_lossy().to_string()
-}
+
+// (ipc_address removed: per-spawn unique names supersede the fixed one —
+// see ipc_address_unique.)
 
 /// Open the ONE duplex IPC connection (read+write, synchronous). Returns
 /// (read half for the observer loop, write half for commands) via

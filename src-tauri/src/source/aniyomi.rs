@@ -328,7 +328,21 @@ impl Source for Aniyomi {
                 )
             })
             .collect();
-        out.sort_by(|a, b| b.0.cmp(&a.0)); // highest source order = newest first
+        // Canonical order = newest-first. `sourceOrder` is NOT reliable for
+        // anime: some extensions report it ascending by air date, others
+        // descending by list position, and at least one widely used source
+        // inverts it — sorting by it reversed the whole episode list
+        // (Todo.md: "order of the anime episodes is reversed, throwing
+        // sorting by asc/desc and next/previous out of whack"). Episode
+        // NUMBER is the ground truth users navigate by, so sort by that
+        // (descending); fall back to sourceOrder only for unnumbered rows.
+        out.sort_by(|a, b| {
+            let (an, bn) = (a.1.number, b.1.number);
+            if an >= 0.0 && bn >= 0.0 && an != bn {
+                return bn.partial_cmp(&an).unwrap_or(std::cmp::Ordering::Equal);
+            }
+            b.0.cmp(&a.0)
+        });
         Ok(out.into_iter().map(|x| x.1).collect())
     }
     fn pages(&self, _manga_key: &str, _chapter_key: &str) -> Result<Vec<String>> {
