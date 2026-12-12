@@ -2056,6 +2056,9 @@ function renderGlobalHits(back, hits) {
 function dlJobLabel(j) {
   if (j.kind === "video") return `${Math.round((j.frac || 0) * 100)}%`;
   if (!j.kind && j.total === 100 && j.frac !== undefined) return `${Math.round((j.frac || 0) * 100)}%`;
+  // total is only known once the page list is fetched; before that the job
+  // is still "preparing" (0/0 would read as a broken counter).
+  if (!j.total) return j.kind === "text" ? "Preparing…" : "Fetching pages…";
   return `${j.done}/${j.total} pages`;
 }
 /* Refresh only the running-count badge on the Downloads nav item, in place —
@@ -2804,7 +2807,12 @@ function gotoChapter(newIdx, lastPage = false) {
 }
 function closeReader() {
   readerSaveProgress();
-  if (S.reader && S.reader.kind === "anime") invoke("player_stop").catch(() => {});
+  if (S.reader && S.reader.kind === "anime") {
+    // Hide the embedded video surface first so it never lingers over the
+    // next view if the reader is reopened as manga/novel.
+    if (inTauri()) invoke("player_layout", { x: 0, y: 0, w: 0, h: 0, scale: 1, visible: false }).catch(() => {});
+    invoke("player_stop").catch(() => {});
+  }
   S.reader = null;
   if (S.manga) {
     const id = S.manga.id;
@@ -3052,6 +3060,36 @@ function renderNovelReader(root, rd) {
   if (stage) stage.addEventListener("scroll", debounce(() => onNovelScroll(), 120), { passive: true });
 }
 
+/* Embedded mpv: the native video child window must exactly cover
+   #player-host. Report its rect (CSS px + scale factor) after every
+   player render and on resize; hide it when the host is gone. */
+let playerLayoutRO = null;
+function syncPlayerLayout() {
+  const el = $("#player-host");
+  if (!el) {
+    if (inTauri()) invoke("player_layout", { x: 0, y: 0, w: 0, h: 0, scale: 1, visible: false }).catch(() => {});
+    return;
+  }
+  const r = el.getBoundingClientRect();
+  const scale = window.devicePixelRatio || 1;
+  if (inTauri()) invoke("player_layout", { x: r.x, y: r.y, w: r.width, h: r.height, scale, visible: r.width > 0 && r.height > 0 }).catch(() => {});
+}
+function bindPlayerLayout() {
+  // renderReader replaces #player-host on every render, so (re)observe the
+  // CURRENT node each time; observing a detached node would go silent.
+  const el = $("#player-host");
+  if (!el) return;
+  if (typeof ResizeObserver === "undefined") {
+    if (!bindPlayerLayout._winBound) { bindPlayerLayout._winBound = true; window.addEventListener("resize", syncPlayerLayout); }
+    return;
+  }
+  if (!playerLayoutRO) playerLayoutRO = new ResizeObserver(() => syncPlayerLayout());
+  if (bindPlayerLayout._el !== el) {
+    if (bindPlayerLayout._el) playerLayoutRO.unobserve(bindPlayerLayout._el);
+    playerLayoutRO.observe(el);
+    bindPlayerLayout._el = el;
+  }
+}
 function fmtSecs(s) {
   s = Math.max(0, Math.floor(Number(s) || 0));
   const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
@@ -3155,6 +3193,10 @@ function renderPlayerReader(root, rd) {
   $("#pl-skip", root)?.addEventListener("click", async () => {
     if (activeTs) await invoke("player_seek", { secs: Number(activeTs.end || 0) }).catch(() => {});
   });
+  // Position the native embedded-video window over #player-host (and keep
+  // it tracking on window resizes). rAF: rect is valid after layout.
+  bindPlayerLayout();
+  requestAnimationFrame(() => syncPlayerLayout());
 }
 
 // (tracker tokens are rendered in Settings; see TRACKER_SVCS below)

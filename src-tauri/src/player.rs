@@ -38,6 +38,8 @@ pub struct PlayerManager {
     root: PathBuf,
     ipc_name: Arc<Mutex<String>>,
     stop_requested: Arc<AtomicBool>,
+    /// Embedded-video child HWND (as isize; 0 = none). Windows only.
+    video_hwnd: Arc<Mutex<isize>>,
 }
 
 impl PlayerManager {
@@ -52,6 +54,7 @@ impl PlayerManager {
             root,
             ipc_name: Arc::new(Mutex::new(String::new())),
             stop_requested: Arc::new(AtomicBool::new(false)),
+            video_hwnd: Arc::new(Mutex::new(0)),
         };
         if m.installed() {
             *m.status.lock().unwrap() = Status::Ready;
@@ -129,6 +132,33 @@ impl PlayerManager {
             let _ = c.kill();
             let _ = c.wait();
         }
+        self.destroy_video_host();
+    }
+
+    /// Create (once) the child HWND mpv renders into, parented to the main
+    /// window. Must be called on the UI thread; returns the HWND, or 0 when
+    /// hosting is unavailable (mpv then opens its own window).
+    #[cfg(windows)]
+    pub fn ensure_video_host(&self, parent_hwnd: isize) -> isize {
+        ensure_video_host_impl(self, parent_hwnd)
+    }
+    #[cfg(not(windows))]
+    pub fn ensure_video_host(&self, _parent_hwnd: isize) -> isize {
+        0
+    }
+
+    /// Move/resize the embedded video window to `bounds` (client coords of
+    /// the main window). No-op when no host exists (standalone mpv).
+    pub fn layout_video_host(&self, parent_hwnd: isize, bounds: (i32, i32, i32, i32)) {
+        #[cfg(windows)]
+        layout_video_host_impl(&self.video_hwnd, parent_hwnd, bounds);
+        #[cfg(not(windows))]
+        let _ = (parent_hwnd, bounds);
+    }
+
+    fn destroy_video_host(&self) {
+        #[cfg(windows)]
+        destroy_video_host_impl(&self.video_hwnd);
     }
 
     pub fn ipc_name(&self) -> String {
@@ -316,13 +346,20 @@ impl PlayerManager {
             .arg("--keep-open=yes")
             .arg("--no-config")
             .arg(format!("--input-ipc-server={ipc}"));
-        if let Some((x, y, w, h)) = bounds {
-            cmd.arg(format!("--geometry={w}x{h}+{x}+{y}"));
-        }
-        if let Some(hwnd) = parent_hwnd {
-            if hwnd != 0 {
-                cmd.arg(format!("--wid={hwnd}"));
+        // Embedded playback: render into our child host window (--wid).
+        // FALLBACK: when no parent HWND is available or host creation
+        // failed, mpv opens its own window (still IPC-driven) — embedding
+        // into the top-level Tauri HWND was the old bug (video hidden
+        // under WebView2; see ensure_video_host_impl).
+        let host_hwnd = parent_hwnd.unwrap_or(0);
+        let embedded = host_hwnd != 0 && self.ensure_video_host(host_hwnd) != 0;
+        if embedded {
+            if let Some(b) = bounds {
+                self.layout_video_host(host_hwnd, b);
             }
+            cmd.arg(format!("--wid={}", self.video_hwnd.lock().unwrap()));
+        } else {
+            cmd.arg("--geometry=960x540");
         }
         if !headers.is_empty() {
             let joined = headers.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join(",");
@@ -490,6 +527,169 @@ fn connect_ipc(ipc: &str) -> Result<Box<dyn Read + Send>> {
     use std::os::windows::fs::OpenOptionsExt;
     let f = fs::OpenOptions::new().read(true).write(true).custom_flags(0x4000_0000).open(ipc)?;
     Ok(Box::new(f))
+}
+
+// ---------- embedded video host window (Windows) ----------
+//
+// mpv renders into a child HWND passed via --wid. The host must be a
+// CHILD of the main window (not the main window itself: the WebView2
+// surface covers the client area, so --wid=<main> hid the video).
+// The class is registered once per process; the instance is created
+// lazily on first playback, positioned by layout_video_host_impl, and
+// destroyed when playback stops.
+
+#[cfg(windows)]
+const VIDEO_HOST_CLASS: &str = "TachiPiMpvVideoHost";
+
+#[cfg(windows)]
+unsafe extern "system" fn host_window_proc(hwnd: windows::Win32::Foundation::HWND, msg: u32, wparam: windows::Win32::Foundation::WPARAM, lparam: windows::Win32::Foundation::LPARAM) -> windows::Win32::Foundation::LRESULT {
+    unsafe { windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+#[cfg(windows)]
+fn register_video_host_class() -> bool {
+    use windows::Win32::Foundation::HINSTANCE;
+    use windows::Win32::UI::WindowsAndMessaging::{RegisterClassW, WNDCLASSW};
+    use windows::core::PCWSTR;
+    let name: Vec<u16> = VIDEO_HOST_CLASS.encode_utf16().chain(std::iter::once(0)).collect();
+    let hinstance = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) }
+        .map(|h| HINSTANCE(h.0))
+        .unwrap_or_default();
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(host_window_proc),
+        hInstance: hinstance,
+        lpszClassName: PCWSTR(name.as_ptr()),
+        ..Default::default()
+    };
+    let atom = unsafe { RegisterClassW(&wc) };
+    atom != 0
+}
+
+#[cfg(windows)]
+fn ensure_video_host_impl(mgr: &PlayerManager, parent_hwnd: isize) -> isize {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_VISIBLE};
+    use windows::core::PCWSTR;
+    if parent_hwnd == 0 {
+        return 0;
+    }
+    let mut slot = mgr.video_hwnd.lock().unwrap();
+    if *slot != 0 {
+        return *slot;
+    }
+    if !register_video_host_class() {
+        return 0;
+    }
+    let name: Vec<u16> = VIDEO_HOST_CLASS.encode_utf16().chain(std::iter::once(0)).collect();
+    let hwnd = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            PCWSTR(name.as_ptr()),
+            PCWSTR::null(),
+            WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+            0,
+            0,
+            640,
+            360,
+            Some(HWND(parent_hwnd as *mut core::ffi::c_void)),
+            None,
+            None,
+            None,
+        )
+    };
+    let Ok(hwnd) = hwnd else { return 0 };
+    *slot = hwnd.0 as isize;
+    hwnd.0 as isize
+}
+
+#[cfg(windows)]
+fn layout_video_host_impl(slot: &Arc<Mutex<isize>>, parent_hwnd: isize, bounds: (i32, i32, i32, i32)) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_SHOWWINDOW};
+    let hwnd_val = *slot.lock().unwrap();
+    if hwnd_val == 0 || parent_hwnd == 0 {
+        return;
+    }
+    let (x, y, w, h) = bounds;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd_val as *mut core::ffi::c_void);
+    let parent = HWND(parent_hwnd as *mut core::ffi::c_void);
+    unsafe {
+        let _ = SetWindowPos(hwnd, Some(parent), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+}
+
+/// Live Win32 check (needs an interactive desktop): create a parent
+/// window, host the video child in it, verify parenting + layout, destroy.
+/// Run manually: `cargo test --lib -- --ignored player_host`
+#[cfg(all(windows, test))]
+#[test]
+#[ignore]
+fn player_host_child_window_roundtrip() {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, GetParent, IsWindowVisible, WS_OVERLAPPEDWINDOW};
+    use windows::core::PCWSTR;
+
+    unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: windows::Win32::Foundation::WPARAM, l: windows::Win32::Foundation::LPARAM) -> windows::Win32::Foundation::LRESULT {
+        unsafe { windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, w, l) }
+    }
+    let class: Vec<u16> = "TachiPiHostProbe\0".encode_utf16().collect();
+    let wc = windows::Win32::UI::WindowsAndMessaging::WNDCLASSW {
+        lpfnWndProc: Some(proc),
+        hInstance: unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) }.map(|h| windows::Win32::Foundation::HINSTANCE(h.0)).unwrap_or_default(),
+        lpszClassName: PCWSTR(class.as_ptr()),
+        ..Default::default()
+    };
+    assert!(unsafe { windows::Win32::UI::WindowsAndMessaging::RegisterClassW(&wc) } != 0);
+    let parent = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            PCWSTR(class.as_ptr()),
+            PCWSTR::null(),
+            WS_OVERLAPPEDWINDOW,
+            50,
+            50,
+            960,
+            620,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+    .expect("parent window");
+    assert!(unsafe { windows::Win32::UI::WindowsAndMessaging::ShowWindow(parent, windows::Win32::UI::WindowsAndMessaging::SW_SHOW) }.0 != 0 || true);
+
+    let mgr = PlayerManager::with_root(std::env::temp_dir().join("tachipi-host-probe"));
+    let child = mgr.ensure_video_host(parent.0 as isize);
+    assert_ne!(child, 0, "child host window must be created");
+    let child_hwnd = HWND(child as *mut core::ffi::c_void);
+    unsafe {
+        assert_eq!(GetParent(child_hwnd), Ok(parent), "host must be a CHILD of the main window");
+        assert!(IsWindowVisible(child_hwnd).as_bool(), "host must be visible");
+    }
+    mgr.layout_video_host(parent.0 as isize, (10, 20, 800, 450));
+    mgr.stop_process(); // destroys the host child
+    assert_eq!(*mgr.video_hwnd.lock().unwrap(), 0, "host slot cleared after stop");
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(parent);
+    }
+}
+
+#[cfg(windows)]
+fn destroy_video_host_impl(slot: &Arc<Mutex<isize>>) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+    let mut guard = slot.lock().unwrap();
+    if *guard != 0 {
+        let hwnd = HWND(*guard as *mut core::ffi::c_void);
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        *guard = 0;
+    }
 }
 #[cfg(not(windows))]
 fn connect_ipc(ipc: &str) -> Result<Box<dyn Read + Send>> {

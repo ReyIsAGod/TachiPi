@@ -217,17 +217,34 @@ pub fn download_episode(ffmpeg: &Path, video: &crate::source::VideoEntry, mdir: 
     let mut stderr = child.stderr.take().unwrap();
     let reader = std::io::BufReader::new(&mut stderr);
     let mut last_pct = 0usize;
+    // Total duration (µs) parsed from ffmpeg's input banner
+    // ("Duration: 00:24:27.08, start: ...") — drives a REAL percent from
+    // out_time_ms. Unknown (some HLS/DASH inputs) → keep the old slow
+    // crawl so the bar still moves, capped below done.
+    let mut duration_us: f64 = 0.0;
     for line in reader.lines() {
         if prog.cancel.load(AO::SeqCst) {
             let _ = child.kill();
             return Err(anyhow!("cancelled"));
         }
         let Ok(line) = line else { break };
+        if duration_us <= 0.0 {
+            if let Some(d) = line.split("Duration:").nth(1) {
+                let t = d.trim().split(',').next().unwrap_or("").trim();
+                let parts: Vec<f64> = t.split(':').filter_map(|p| p.parse().ok()).collect();
+                if parts.len() == 3 {
+                    duration_us = ((parts[0] * 3600.0) + (parts[1] * 60.0) + parts[2]) * 1_000_000.0;
+                }
+            }
+        }
         if let Some(v) = line.strip_prefix("out_time_ms=") {
-            // no total duration known; map to a slow crawl so the bar moves
             if let Ok(us) = v.trim().parse::<f64>() {
-                let _ = us;
-                last_pct = (last_pct + 3).min(97);
+                if duration_us > 0.0 {
+                    let pct = ((us / duration_us) * 100.0) as usize;
+                    last_pct = pct.clamp(last_pct, 99);
+                } else {
+                    last_pct = (last_pct + 1).min(97);
+                }
                 prog.done.store(last_pct, AO::SeqCst);
             }
         }

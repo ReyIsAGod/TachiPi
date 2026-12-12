@@ -135,6 +135,7 @@ pub fn run() {
             commands::player_set_volume,
             commands::player_set_track,
             commands::player_stop,
+            commands::player_layout,
             commands::get_recents,
             commands::get_history,
             commands::get_stats,

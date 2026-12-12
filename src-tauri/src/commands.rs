@@ -2482,6 +2482,35 @@ pub async fn player_stop(state: State<'_, Arc<S>>) -> CmdResult<()> {
     Ok(())
 }
 
+/// Position the embedded mpv video window over the reader's `#player-host`
+/// element. The frontend reports the element's bounding rect + the window
+/// scale factor; `visible=false` hides the host (reader closed / navigated
+/// away) without stopping playback. No-ops when mpv runs standalone.
+#[tauri::command]
+pub async fn player_layout(state: State<'_, Arc<S>>, x: f64, y: f64, w: f64, h: f64, scale: f64, visible: bool) -> CmdResult<()> {
+    let st = state.inner().clone();
+    let app = st.app.clone();
+    let app2 = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(parent) = main_window_hwnd(&app2) else { return };
+        if !visible || w <= 0.0 || h <= 0.0 {
+            st.player.layout_video_host(parent, (0, 0, 0, 0));
+            return;
+        }
+        let s = if scale > 0.0 { scale } else { 1.0 };
+        st.player.layout_video_host(
+            parent,
+            (
+                (x * s).round() as i32,
+                (y * s).round() as i32,
+                (w * s).round() as i32,
+                (h * s).round() as i32,
+            ),
+        );
+    });
+    Ok(())
+}
+
 #[cfg(windows)]
 fn main_window_hwnd(app: &tauri::AppHandle) -> Option<isize> {
     use tauri::Manager;

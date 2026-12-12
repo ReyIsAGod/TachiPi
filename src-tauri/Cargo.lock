@@ -3937,6 +3937,7 @@ dependencies = [
  "tar",
  "tauri",
  "tauri-build",
+ "windows",
  "zip",
 ]
 
