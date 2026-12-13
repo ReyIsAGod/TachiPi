@@ -10,6 +10,10 @@ name: Release
 # Multi-platform release: Windows x64, Linux x64, macOS arm64 and x64.
 # Every leg builds and smokes the Tauri binary on its native runner before
 # packaging; publish only runs after those checks pass.
+#
+#   3. Actions -> "Release" -> Run workflow with platforms=macos and
+#      target_tag=vX.Y.Z to rebuild ONLY the macOS assets of an existing
+#      release (no version bump; the tag's other assets are left untouched).
 on:
   push:
     tags:
@@ -27,6 +31,17 @@ on:
         type: string
         required: false
         default: ""
+      platforms:
+        description: "Platforms to build (macos = rebuild only the macOS assets of an existing release)"
+        type: choice
+        options: [all, macos]
+        default: all
+        required: true
+      target_tag:
+        description: "Existing release tag to refresh when platforms=macos, e.g. v3.14.0 (ignored otherwise)"
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -41,7 +56,7 @@ concurrency:
 jobs:
   tag:
     name: Bump + tag
-    if: github.event_name == 'workflow_dispatch'
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.platforms != 'macos' }}
     runs-on: windows-latest
     outputs:
       tag: ${{ steps.v.outputs.tag }}
@@ -107,7 +122,10 @@ jobs:
   build:
     name: ${{ matrix.label }}
     needs: tag
-    if: ${{ always() && (github.event_name == 'push' || needs.tag.result == 'success') }}
+    # macos-only dispatch: the tag job is skipped (no bump) and only the
+    # macOS matrix legs run; the publish job then updates just those assets
+    # on the existing release named by inputs.target_tag.
+    if: ${{ always() && (github.event_name == 'push' || needs.tag.result == 'success' || inputs.platforms == 'macos') && (inputs.platforms != 'macos' || startsWith(matrix.label, 'macOS')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -144,7 +162,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && needs.tag.outputs.tag || github.ref_name }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.platforms == 'macos' && inputs.target_tag || github.event_name == 'workflow_dispatch' && needs.tag.outputs.tag || github.ref_name }}
 
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@stable
@@ -156,7 +174,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ needs.tag.outputs.tag }}" } else { "${{ github.ref_name }}" }
+          $tag = if ("${{ inputs.platforms }}" -eq "macos") { "${{ inputs.target_tag }}" } elseif ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ needs.tag.outputs.tag }}" } else { "${{ github.ref_name }}" }
           $ver = $tag.TrimStart('v')
           $cargo = (Select-String -Path src-tauri/Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
           if ($cargo -ne $ver) { throw "Cargo.toml version $cargo does not match tag $tag - bump Cargo.toml first (or use workflow_dispatch)" }
@@ -168,7 +186,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then tag="${{ needs.tag.outputs.tag }}"; else tag="${{ github.ref_name }}"; fi
+          if [ "${{ inputs.platforms }}" = "macos" ]; then tag="${{ inputs.target_tag }}"; elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then tag="${{ needs.tag.outputs.tag }}"; else tag="${{ github.ref_name }}"; fi
+          if [ -z "$tag" ]; then echo "No release tag resolved (set target_tag for a macos-only rebuild)" >&2; exit 1; fi
           ver="${tag#v}"
           cargo_ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' src-tauri/Cargo.toml | head -n 1)"
           if [ "$cargo_ver" != "$ver" ]; then echo "Cargo.toml version $cargo_ver does not match tag $tag" >&2; exit 1; fi
@@ -249,7 +268,7 @@ jobs:
           BINARY_NAME: ${{ matrix.binary_name }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ needs.tag.outputs.tag }}" } else { "${{ github.ref_name }}" }
+          $tag = if ("${{ inputs.platforms }}" -eq "macos") { "${{ inputs.target_tag }}" } elseif ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ needs.tag.outputs.tag }}" } else { "${{ github.ref_name }}" }
           $version = $tag.TrimStart('v')
           $archiveBase = $env:ARCHIVE_NAME -replace '\.zip$', ''
           $stage = "dist/stage"
@@ -387,7 +406,9 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+          if ("${{ inputs.platforms }}" -eq "macos") {
+            $tag = "${{ inputs.target_tag }}"
+          } elseif ("${{ github.event_name }}" -eq "workflow_dispatch") {
             $tag = "${{ needs.tag.outputs.tag }}"
           } else {
             $tag = "${{ github.ref_name }}"
