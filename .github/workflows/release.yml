@@ -310,7 +310,7 @@ jobs:
           dpkg-deb --build --root-owner-group "$debroot" "TachiPi-$version-linux-x64.deb"
           sha256sum "TachiPi-$version-$ARCHIVE_NAME" "TachiPi-$version-linux-x64.deb"
 
-      - name: Package macOS app bundle and tarball
+      - name: Package macOS app bundle (signed DMG + tarball)
         if: runner.os == 'macOS'
         shell: bash
         env:
@@ -333,8 +333,30 @@ jobs:
           cp src-tauri/icons/icon.icns "$app/Contents/Resources/icon.icns"
           cp README.md "$bundle_root/README.md"
           sed "s/__VERSION__/$version/g" packaging/macos/Info.plist.tmpl > "$app/Contents/Info.plist"
+          # Ad-hoc sign the bundle. The arm64 linker already emits an
+          # ad-hoc signature, but x86_64 binaries get none — and macOS
+          # reports unsigned/quarantined apps as "damaged". This does not
+          # replace Developer ID signing + notarization (Gatekeeper will
+          # still warn on first launch), but it removes the false
+          # "damaged" failure. Prefer a real identity when the secret is
+          # configured; otherwise fall back to ad-hoc ("-").
+          SIGN_IDENTITY="${MACOS_SIGN_IDENTITY:-}"
+          if [ -n "$SIGN_IDENTITY" ]; then
+            codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$app"
+          else
+            codesign --force --sign - "$app"
+          fi
+          codesign --verify --deep --strict --verbose=2 "$app"
+          # DMG is the expected distribution format (and avoids implying
+          # the tarball contents were quarantined before extraction).
+          dmg_stage="dist/dmg-stage-$arch_label"
+          rm -rf "$dmg_stage"
+          mkdir -p "$dmg_stage"
+          cp -R "$app" "$dmg_stage/TachiPi.app"
+          ln -s /Applications "$dmg_stage/Applications"
+          hdiutil create -volname "TachiPi" -srcfolder "$dmg_stage" -ov -format UDZO "TachiPi-$version-macos-$arch_label.dmg"
           tar -czf "TachiPi-$version-$ARCHIVE_NAME" -C dist "TachiPi-$version-$arch_label"
-          shasum -a 256 "TachiPi-$version-$ARCHIVE_NAME"
+          shasum -a 256 "TachiPi-$version-$ARCHIVE_NAME" "TachiPi-$version-macos-$arch_label.dmg"
 
       - name: Upload platform archive
         uses: actions/upload-artifact@v4
@@ -344,6 +366,7 @@ jobs:
             TachiPi-*-${{ matrix.archive_name }}
             TachiPi-*-windows-x64-setup.exe
             TachiPi-*-linux-x64.deb
+            TachiPi-*-macos-*.dmg
           if-no-files-found: error
 
   publish:

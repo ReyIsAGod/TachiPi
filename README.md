@@ -16,11 +16,17 @@ Grab the latest installers from the [**v3.14.0 release**](https://github.com/Rey
 
 - **Windows x64:** `TachiPi-3.14.0-windows-x64-setup.exe` (installer, with the optional first-launch Suwayomi setup) or the portable `TachiPi-3.14.0-windows-x64.zip`
 - **Linux x64:** `TachiPi-3.14.0-linux-x64.deb` or the portable `TachiPi-3.14.0-linux-x64.tar.gz`
-- **macOS:** `TachiPi-3.14.0-macos-arm64.tar.gz` (Apple silicon) or `TachiPi-3.14.0-macos-x64.tar.gz` (Intel) — each contains `TachiPi.app`; move it to `/Applications`
+- **macOS:** `TachiPi-3.14.0-macos-arm64.dmg` (Apple silicon) or `TachiPi-3.14.0-macos-x64.dmg` (Intel) — drag `TachiPi.app` to `/Applications` (the `.tar.gz` archives contain the same app, ad-hoc signed but not notarized)
 
 > **Platform support note:** the app builds and runs on all three platforms. Embedded anime playback (mpv) and episode-download transcoding (ffmpeg) currently ship a pinned player bundle for **Windows x64 only**; on Linux/macOS those two features report “not available on this platform” while everything else (library, reader, chapters, light novels, extensions, sync, backups) works as normal.
 
-Builds are unsigned: Windows SmartScreen will warn — use “More info → Run anyway”. On macOS, Gatekeeper may require right-click → Open the first time. On Linux, the portable tarball needs WebKitGTK 4.1 (`libwebkit2gtk-4.1-0`) at runtime; the `.deb` declares it.
+Builds are unsigned (macOS builds are ad-hoc signed): Windows SmartScreen will warn — use “More info → Run anyway”. On macOS, Gatekeeper may require right-click → Open the first time, or remove quarantine manually:
+
+```
+xattr -dr com.apple.quarantine /Applications/TachiPi.app
+```
+
+On Linux, the portable tarball needs WebKitGTK 4.1 (`libwebkit2gtk-4.1-0`) at runtime; the `.deb` declares it.
 
 ## Features
 
@@ -99,7 +105,7 @@ The current release is **v3.14.0**. To cut a new one, either open **Actions → 
 
 - **Windows:** `TachiPi-<version>-windows-x64-setup.exe` (Inno Setup; optional “Set up Suwayomi-Server on first launch” component) and the portable `TachiPi-<version>-windows-x64.zip`.
 - **Linux:** `TachiPi-<version>-linux-x64.deb` and the portable `TachiPi-<version>-linux-x64.tar.gz`.
-- **macOS:** `TachiPi-<version>-macos-arm64.tar.gz` and `TachiPi-<version>-macos-x64.tar.gz` (each contains `TachiPi.app`).
+- **macOS:** `TachiPi-<version>-macos-arm64.dmg` and `TachiPi-<version>-macos-x64.dmg` (ad-hoc signed app bundles; notarization is not performed).
 
 Choosing the installer’s Suwayomi option only drops a one-shot marker; TachiPi then downloads Suwayomi-Server (\~330 MB) itself on first launch — the same download is always available later in Settings → Extension server. The Windows installer's optional “Enable built-in device sync on first launch” task works the same way (Settings → Sync with other devices afterwards). Unsigned builds: Windows SmartScreen will warn; use “More info → Run anyway”. Pushing a `v*` tag manually also works — the workflow verifies the tag matches `Cargo.toml` first (which holds a single `version = "..."` line, bumped by the automation).
 
