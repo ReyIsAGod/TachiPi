@@ -407,6 +407,11 @@ fn do_install(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
         let src = find_file(&mpv_top, name).unwrap_or_else(|| mpv_top.join(name));
         if src.exists() {
             let _ = fs::copy(&src, install.join(name));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(install.join(name), fs::Permissions::from_mode(0o755));
+            }
         }
     }
     if !install.join(mpv_name).exists() {
@@ -432,6 +437,11 @@ fn do_install(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
             let _ = fs::create_dir_all(p);
         }
         let _ = fs::copy(&src, &dest);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o755));
+        }
     }
     // No in-mpv UI script is installed anymore (round 13: uosc removed;
     // the app's HTML chrome is the only player UI).
@@ -545,7 +555,7 @@ impl PlayerManager {
         if let Some(p) = self.log_path().parent() {
             let _ = fs::create_dir_all(p);
         }
-        let log = File::create(self.log_path()).ok();
+        let log = File::create(self.log_path()).ok().or_else(|| File::create(if cfg!(windows) { "nul" } else { "/dev/null" }).ok());
         // Clean up any uosc bundle left by a pre-round-13 install, then
         // spawn bare: --no-config + --osc=no below means mpv loads NO UI
         // scripts of its own â€” the app's HTML chrome (windowed bar +
@@ -634,7 +644,7 @@ impl PlayerManager {
             // Embedding outcome into the same log mpv writes to â€” makes a
             // silent standalone fallback diagnosable after the fact.
             let _ = writeln!(f, "[tachipi] mpv embedded={} parent_hwnd={} host={}", embedded, host_hwnd, self.video_hwnd.lock().unwrap());
-            let err = f.try_clone().unwrap_or_else(|_| File::create("nul").unwrap());
+            let err = f.try_clone().unwrap_or_else(|_| File::create(if cfg!(windows) { "nul" } else { "/dev/null" }).unwrap());
             cmd.stdout(Stdio::from(f)).stderr(Stdio::from(err));
         } else {
             cmd.stdout(Stdio::null()).stderr(Stdio::null());

@@ -866,6 +866,11 @@ fn do_install_sync(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
     fs::rename(&top, &install)?;
     let _ = fs::remove_dir_all(&tmp);
     let _ = fs::remove_file(&archive);
+    #[cfg(unix)]
+    if let Some(exe) = find_exe(&install) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&exe, fs::Permissions::from_mode(0o755));
+    }
     if find_exe(&install).is_none() {
         return Err(anyhow!("the downloaded package has an unexpected layout"));
     }

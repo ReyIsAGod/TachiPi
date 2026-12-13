@@ -7,9 +7,9 @@ name: Release
 #   2. Push a version tag (e.g. v0.3.0) whose number matches Cargo.toml: builds
 #      the Windows binary and publishes it on one release.
 #
-# Windows-only: macOS/Linux builds were discontinued after v1.2.5 (older
-# releases stay published). No macOS/Linux legs run here anymore; the
-# platform code paths in the tree are kept but produce no future artifacts.
+# Multi-platform release: Windows x64, Linux x64, macOS arm64 and x64.
+# Every leg builds and smokes the Tauri binary on its native runner before
+# packaging; publish only runs after those checks pass.
 on:
   push:
     tags:
@@ -110,14 +110,32 @@ jobs:
     if: ${{ always() && (github.event_name == 'push' || needs.tag.result == 'success') }}
     strategy:
       fail-fast: false
-      # Windows-only since v1.2.5+: no Linux/macOS legs (see header note).
       matrix:
         include:
           - label: Windows x64
             runner: windows-latest
+            target: ""
             archive_name: windows-x64.zip
             binary_name: tachipi.exe
             shell: pwsh
+          - label: Linux x64
+            runner: ubuntu-latest
+            target: ""
+            archive_name: linux-x64.tar.gz
+            binary_name: tachipi
+            shell: bash
+          - label: macOS arm64
+            runner: macos-latest
+            target: aarch64-apple-darwin
+            archive_name: macos-arm64.tar.gz
+            binary_name: tachipi
+            shell: bash
+          - label: macOS x64
+            runner: macos-13
+            target: x86_64-apple-darwin
+            archive_name: macos-x64.tar.gz
+            binary_name: tachipi
+            shell: bash
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -129,27 +147,65 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: Verify Cargo.toml version matches the tag
-        if: matrix.shell == 'pwsh'
-        shell: pwsh
+      - name: Resolve and verify release version
+        shell: ${{ matrix.shell }}
         run: |
-          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ needs.tag.outputs.tag }}" } else { "${{ github.ref_name }}" }
-          $ver = $tag.TrimStart('v')
-          $cargo = (Select-String -Path src-tauri/Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
-          if ($cargo -ne $ver) { throw "Cargo.toml version $cargo does not match tag $tag - bump Cargo.toml first (or use workflow_dispatch)" }
-          Write-Host "Version $ver OK"
+          if [ "${{ matrix.shell }}" = "pwsh" ]; then
+            $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ needs.tag.outputs.tag }}" } else { "${{ github.ref_name }}" }
+            $ver = $tag.TrimStart('v')
+            $cargo = (Select-String -Path src-tauri/Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
+            if ($cargo -ne $ver) { throw "Cargo.toml version $cargo does not match tag $tag - bump Cargo.toml first (or use workflow_dispatch)" }
+            "VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host "Version $ver OK"
+          else
+            if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then tag="${{ needs.tag.outputs.tag }}"; else tag="${{ github.ref_name }}"; fi
+            ver="${tag#v}"
+            cargo_ver="$(sed -n 's/^version = \"\([^\"]*\)\"/\1/p' src-tauri/Cargo.toml | head -n 1)"
+            if [ "$cargo_ver" != "$ver" ]; then echo "Cargo.toml version $cargo_ver does not match tag $tag" >&2; exit 1; fi
+            echo "VERSION=$ver" >> "$GITHUB_ENV"
+            echo "Version $ver OK"
+          fi
 
       - name: Set up Node (Tauri CLI)
         uses: actions/setup-node@v4
         with:
           node-version: 20
 
+      - name: Install Linux Tauri/WebKitGTK dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev patchelf rpm
+
       - name: Install frontend deps
         run: npm install --ignore-scripts
 
+      - name: Test release code on native runner
+        shell: ${{ matrix.shell }}
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
+
       - name: Build release binary
         working-directory: src-tauri
+        shell: ${{ matrix.shell }}
         run: cargo build --release --locked ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
+
+      - name: Verify built binary exists
+        shell: ${{ matrix.shell }}
+        env:
+          BINARY_NAME: ${{ matrix.binary_name }}
+          TARGET_TRIPLE: ${{ matrix.target }}
+        run: |
+          if [ "${{ matrix.shell }}" = "pwsh" ]; then
+            $bin = "src-tauri/target/release/$env:BINARY_NAME"
+            if (-not (Test-Path $bin)) { throw "Built binary not found: $bin" }
+            Write-Host "Built binary verified: $bin"
+          else
+            bin="src-tauri/target/release/${{ matrix.binary_name }}"
+            if [ -n "${{ matrix.target }}" ]; then bin="src-tauri/target/${{ matrix.target }}/release/${{ matrix.binary_name }}"; fi
+            test -x "$bin"
+            file "$bin" || true
+            echo "Built binary verified: $bin"
+          fi
 
       - name: Install Inno Setup (Windows installer)
         if: matrix.shell == 'pwsh'
@@ -187,8 +243,69 @@ jobs:
           if (-not (Test-Path $setupExe)) { throw "Installer $setupExe not produced at repo root - ISCC output dir misconfigured" }
           Get-ChildItem "TachiPi-$version-windows-x64*" | ForEach-Object { Get-FileHash $_.FullName -Algorithm SHA256 | Format-List }
 
-      # (Linux .deb / macOS .pkg packaging removed with the Windows-only
-      # cut; packaging/linux + packaging/macos sources stay in-tree.)
+      - name: Package Linux portable archive and .deb
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          ARCHIVE_NAME: ${{ matrix.archive_name }}
+          BINARY_NAME: ${{ matrix.binary_name }}
+        run: |
+          set -euo pipefail
+          version="$VERSION"
+          stage="dist/stage-linux"
+          portable="dist/TachiPi-$version-linux-x64"
+          rm -rf "$stage" "$portable"
+          mkdir -p "$stage/usr/bin" "$stage/usr/share/applications" "$stage/usr/share/icons/hicolor/512x512/apps" "$stage/usr/share/doc/tachipi" "$portable"
+          cp "src-tauri/target/release/$BINARY_NAME" "$stage/usr/bin/tachipi"
+          cp packaging/linux/tachipi.desktop "$stage/usr/share/applications/tachipi.desktop"
+          cp src-tauri/icons/icon-512.png "$stage/usr/share/icons/hicolor/512x512/apps/tachipi.png"
+          cp README.md "$stage/usr/share/doc/tachipi/README.md"
+          cp "$stage/usr/bin/tachipi" "$portable/tachipi"
+          cp packaging/linux/tachipi.desktop "$portable/tachipi.desktop"
+          cp src-tauri/icons/icon-512.png "$portable/tachipi.png"
+          cp README.md "$portable/README.md"
+          tar -czf "TachiPi-$version-$ARCHIVE_NAME" -C dist "TachiPi-$version-linux-x64"
+
+          debroot="dist/debroot"
+          rm -rf "$debroot"
+          mkdir -p "$debroot/DEBIAN" "$debroot/usr/bin" "$debroot/usr/share/applications" "$debroot/usr/share/icons/hicolor/512x512/apps" "$debroot/usr/share/doc/tachipi" "$debroot/usr/share/debconf"
+          cp "src-tauri/target/release/$BINARY_NAME" "$debroot/usr/bin/tachipi"
+          cp packaging/linux/tachipi.desktop "$debroot/usr/share/applications/tachipi.desktop"
+          cp src-tauri/icons/icon-512.png "$debroot/usr/share/icons/hicolor/512x512/apps/tachipi.png"
+          cp README.md "$debroot/usr/share/doc/tachipi/README.md"
+          cp packaging/linux/templates "$debroot/usr/share/debconf/templates"
+          sed -e "s/__VERSION__/$version/g" -e "s/__ARCH__/amd64/g" packaging/linux/control > "$debroot/DEBIAN/control"
+          cp packaging/linux/postinst "$debroot/DEBIAN/postinst"
+          chmod 755 "$debroot/DEBIAN/postinst"
+          dpkg-deb --build --root-owner-group "$debroot" "TachiPi-$version-linux-x64.deb"
+          sha256sum "TachiPi-$version-$ARCHIVE_NAME" "TachiPi-$version-linux-x64.deb"
+
+      - name: Package macOS app bundle and tarball
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          ARCHIVE_NAME: ${{ matrix.archive_name }}
+          BINARY_NAME: ${{ matrix.binary_name }}
+          TARGET_TRIPLE: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          version="$VERSION"
+          arch_label="${ARCHIVE_NAME%.tar.gz}"
+          arch_label="${arch_label#macos-}"
+          bin="src-tauri/target/$TARGET_TRIPLE/release/$BINARY_NAME"
+          test -x "$bin"
+          bundle_root="dist/TachiPi-$version-$arch_label"
+          app="$bundle_root/TachiPi.app"
+          rm -rf "$bundle_root"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp "$bin" "$app/Contents/MacOS/TachiPi"
+          chmod +x "$app/Contents/MacOS/TachiPi"
+          cp src-tauri/icons/icon.icns "$app/Contents/Resources/icon.icns"
+          cp README.md "$bundle_root/README.md"
+          sed "s/__VERSION__/$version/g" packaging/macos/Info.plist.tmpl > "$app/Contents/Info.plist"
+          tar -czf "TachiPi-$version-$ARCHIVE_NAME" -C dist "TachiPi-$version-$arch_label"
+          shasum -a 256 "TachiPi-$version-$ARCHIVE_NAME"
+
       - name: Upload platform archive
         uses: actions/upload-artifact@v4
         with:
@@ -196,6 +313,7 @@ jobs:
           path: |
             TachiPi-*-${{ matrix.archive_name }}
             TachiPi-*-windows-x64-setup.exe
+            TachiPi-*-linux-x64.deb
           if-no-files-found: error
 
   publish:
@@ -205,10 +323,8 @@ jobs:
     # (this is what silently killed the first v1.2.5 attempt). Resolve the
     # tag from the ref instead.
     needs: build
-    # Publish if the matrix finished (even if one leg flaked): a partial
-    # release beats none. fail_on_unmatched_files below still guarantees
-    # that what we ship matched real files.
-    if: ${{ always() && needs.build.result != 'cancelled' }}
+    # Publish only when every platform leg succeeded.
+    if: ${{ success() }}
     permissions:
       contents: write
     runs-on: windows-latest
