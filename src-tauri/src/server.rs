@@ -10,9 +10,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The TachiPi-fork Suwayomi release this app was built and tested against
-/// (upstream v2.4.2373 `9f8cc818` + Aniyomi anime host F1–F4; its GraphQL API
-/// differs from upstream, so this pin is load-bearing).
-pub const VERSION: &str = "v2.4.2373-tachipi.5";
+/// (slim candidate merged into master; its GraphQL API differs from
+/// upstream, so this pin is load-bearing). This is the git *tag* the release
+/// was published under — part of the download URL path.
+pub const VERSION: &str = "v2.4.2373-tachipi.7";
+
+/// Version string embedded in the release *asset filenames*. The bundler
+/// names assets from the jar (`Suwayomi-Server-<getTachideskVersion()>-…`),
+/// i.e. `v2.4.<commit-count>` of the built tree — which is NOT the tag name
+/// since tachipi.6 (the merge changed the commit count). Keep in sync with
+/// the published assets of [`VERSION`].
+pub const ASSET_VERSION: &str = "v2.4.2565";
 
 /// Repository publishing the managed server archives.
 pub const RELEASE_REPO: &str = "ReyIsAGod/Suwayomi-Server";
@@ -25,17 +33,20 @@ pub const RELEASE_REPO: &str = "ReyIsAGod/Suwayomi-Server";
 /// fork build has its own digest.
 fn pinned_sha256_for(os: &str, arch: &str) -> Option<&'static str> {
     match (os, arch) {
-        // Built 2026-12-13 from tag v2.4.2373-tachipi.5 (shadow jar + Zulu
-        // JRE 25, bin/ + jre/ only — no Electron/launcher).
-        // tachipi.5 is the slimmed candidate: non-§2 GraphQL/REST/
-        // subscriptions/schedulers removed function-level, dead
+        // Built 2026-12-13 from tag v2.4.2373-tachipi.7 on merged master
+        // (shadow jar + Zulu JRE 25, bin/ + jre/ only — no Electron/launcher).
+        // tachipi.7 = slim candidate merged into upstream master: extensions-
+        // lib 14 support (RxJava source API, lib-14 Video compat) alongside
+        // lib 16, anime lateinit-url tolerance, and the slim debloats
+        // (non-§2 GraphQL/REST/subscriptions/schedulers removed, dead
         // backup/updater/SyncYomi/KOReader/download-queue impls and
-        // tray/cron/JTE deps deleted; §2 wire/schema/data contract
-        // verified equivalent to tachipi.4 (see Suwayomi plan.md §4).
-        ("windows", "x86_64") => Some("e5dc82dd4b7a7b931d06e10f2cbaf2fee2cce18510356f2caf31af67b2a27e28"),
-        ("linux", "x86_64") => Some("84d74b155c1354ad52f276be52c880e30ba3664eb9adbb0b3c6f9c7d6a202aea"),
-        ("macos", "aarch64") => Some("3f82da5cfd5f2d921b5574092d4369aaa6000e59ef70f17d56ba76e487c97fcb"),
-        ("macos", "x86_64") => Some("5aac92a3b7d100a41dcab4cd71e52d804dcf64c6d268ab9bc5188bb2bbd883c0"),
+        // tray/cron/JTE deps deleted) preserved. Supersedes tachipi.6,
+        // which crashed on boot: its shadow jar contained stub copies of
+        // android classes that shadowed AndroidCompat's real impls.
+        ("windows", "x86_64") => Some("1742841abf350352471bc6887fec11ed93b5893bbe8dfe8dff733c3b4eae5e21"),
+        ("linux", "x86_64") => Some("587e7cab1b6fbc21ff6d2d9a28e231ce2f5dd042d11d88cdf86a7d70f94ccf0c"),
+        ("macos", "aarch64") => Some("1606bc1eb61a000bf8d4a7754254cbe6ffefd52ef2dc302bacf0708498ddc7c9"),
+        ("macos", "x86_64") => Some("774c680c4d182f55e6639ed5c5c5c4e87777b7ad2b862ddd77474037bdfc42bc"),
         _ => None,
     }
 }
@@ -498,7 +509,7 @@ fn do_install(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
     let suffix = asset_suffix()?;
     let dev_override = std::env::var_os("TACHIPI_SUWAYOMI_URL").is_some();
     let url = std::env::var("TACHIPI_SUWAYOMI_URL")
-        .unwrap_or_else(|_| format!("https://github.com/{RELEASE_REPO}/releases/download/{VERSION}/Suwayomi-Server-{VERSION}-{suffix}"));
+        .unwrap_or_else(|_| format!("https://github.com/{RELEASE_REPO}/releases/download/{VERSION}/Suwayomi-Server-{ASSET_VERSION}-{suffix}"));
     if !dev_override && pinned_sha256_for(std::env::consts::OS, std::env::consts::ARCH).is_none() {
         return Err(anyhow!(
             "there is no pinned TachiPi-fork server artifact for {}/{arch} yet (release {VERSION}); \
@@ -651,11 +662,11 @@ mod tests {
     }
 
     #[test]
-    fn pinned_sha256_matches_fork_tachipi_5_digests() {
-        assert_eq!(pinned_sha256_for("windows", "x86_64"), Some("e5dc82dd4b7a7b931d06e10f2cbaf2fee2cce18510356f2caf31af67b2a27e28"));
-        assert_eq!(pinned_sha256_for("linux", "x86_64"), Some("84d74b155c1354ad52f276be52c880e30ba3664eb9adbb0b3c6f9c7d6a202aea"));
-        assert_eq!(pinned_sha256_for("macos", "aarch64"), Some("3f82da5cfd5f2d921b5574092d4369aaa6000e59ef70f17d56ba76e487c97fcb"));
-        assert_eq!(pinned_sha256_for("macos", "x86_64"), Some("5aac92a3b7d100a41dcab4cd71e52d804dcf64c6d268ab9bc5188bb2bbd883c0"));
+    fn pinned_sha256_matches_fork_tachipi_7_digests() {
+        assert_eq!(pinned_sha256_for("windows", "x86_64"), Some("1742841abf350352471bc6887fec11ed93b5893bbe8dfe8dff733c3b4eae5e21"));
+        assert_eq!(pinned_sha256_for("linux", "x86_64"), Some("587e7cab1b6fbc21ff6d2d9a28e231ce2f5dd042d11d88cdf86a7d70f94ccf0c"));
+        assert_eq!(pinned_sha256_for("macos", "aarch64"), Some("1606bc1eb61a000bf8d4a7754254cbe6ffefd52ef2dc302bacf0708498ddc7c9"));
+        assert_eq!(pinned_sha256_for("macos", "x86_64"), Some("774c680c4d182f55e6639ed5c5c5c4e87777b7ad2b862ddd77474037bdfc42bc"));
         assert_eq!(pinned_sha256_for("windows", "aarch64"), None);
     }
 
@@ -694,7 +705,7 @@ mod tests {
     fn windows_zip_layout() {
         let root = std::env::temp_dir().join(format!("tachipi-zip-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        std::env::set_var("TACHIPI_SUWAYOMI_URL", format!("https://github.com/{RELEASE_REPO}/releases/download/{VERSION}/Suwayomi-Server-{VERSION}-windows-x64.zip"));
+        std::env::set_var("TACHIPI_SUWAYOMI_URL", format!("https://github.com/{RELEASE_REPO}/releases/download/{VERSION}/Suwayomi-Server-{ASSET_VERSION}-windows-x64.zip"));
         let status = Arc::new(Mutex::new(Status::NotInstalled));
         let r = do_install(&root, &status);
         let inst = root.join("suwayomi");
