@@ -2287,15 +2287,16 @@ fn anime_install_extension_inner(state: &AppState, pkg: &str, is_update: bool) -
     // server install leaves no row and no local APK (rollback semantics).
     if anime_fork_present(state) {
         // Pre-flight generation check (fork path only): the fork hosts
-        // extensions-lib 16 exclusively. Installing a lib-14 APK used to
-        // fail deep in the JVM with a raw "Unsupported anime extension
-        // generation 14.0" stack — say so up front instead (index versions
-        // look like "16.10"/"14.15", i.e. generation = major version).
+        // extensions-lib 14 and 16. Installing an unsupported-generation
+        // APK used to fail deep in the JVM with a raw "Unsupported anime
+        // extension generation …" stack — say so up front instead (index
+        // versions look like "16.10"/"14.15", i.e. generation = major version).
         {
             let v = item.version.trim();
-            if !(v == "16" || v.starts_with("16.")) {
-                let gen = v.split('.').next().unwrap_or("?");
-                anyhow::bail!("\"{pkg}\" targets Aniyomi format generation {gen} (version {v}) — the extension server supports extensions-lib 16 only, so this extension can't be installed. Look for a newer build of it in the repository.");
+            let gen = v.split('.').next().unwrap_or("");
+            if !(gen == "14" || gen == "16") {
+                let gen = if gen.is_empty() { "?" } else { gen };
+                anyhow::bail!("\"{pkg}\" targets Aniyomi format generation {gen} (version {v}) — the extension server supports extensions-lib 14 and 16 only, so this extension can't be installed. Look for a newer build of it in the repository.");
             }
         }
         let base = state.base();

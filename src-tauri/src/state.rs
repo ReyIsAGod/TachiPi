@@ -860,8 +860,8 @@ pub fn reconcile_user_stores(state: &AppState) {
 /// every anime click fails with "source not found". When an anime-capable
 /// fork answers: mirror every *enabled* anime repo into its stores, trigger
 /// a store fetch, then install any locally-known package the server reports
-/// no sources for. Packages whose recorded version is not lib 16 are skipped
-/// (the fork only hosts lib-16 APKs; e.g. official-repo Jellyfin/GoogleDrive).
+/// no sources for. Packages whose recorded version is not lib 14 or 16 are
+/// skipped (the fork only hosts lib-14/lib-16 APKs).
 /// Best effort throughout — failures are retried on the next launch and
 /// never block startup.
 fn migrate_anime_extensions(state: &AppState, base: &str) {
@@ -913,12 +913,14 @@ fn migrate_anime_extensions(state: &AppState, base: &str) {
     }
 }
 
-/// Does this recorded extension version target extensions-lib 16 (the only
-/// generation the anime-host fork installs)? Index versions look like
-/// "16.10"; lib-14 APKs (official Jellyfin/GoogleDrive) are correctly
-/// rejected server-side, so skip them quietly here.
+/// Does this recorded extension version target extensions-lib 14 or 16 (the
+/// generations the anime-host fork installs)? Index versions look like
+/// "16.10"/"14.15"; other generations are rejected server-side, so skip
+/// them quietly here.
 fn anime_lib_is_supported(version: &str) -> bool {
-    version.trim().strip_prefix("16.").is_some() || version.trim() == "16"
+    let v = version.trim();
+    let gen = v.split('.').next().unwrap_or("");
+    gen == "14" || gen == "16"
 }
 
 // ---------- server watcher ----------

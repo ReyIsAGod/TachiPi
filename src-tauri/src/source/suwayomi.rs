@@ -55,7 +55,7 @@ fn gql_client() -> &'static reqwest::blocking::Client {
 
 /// Map a raw JVM/GraphQL server error to a user-readable message. The fork
 /// surfaces extension-load failures verbatim ("Exception while fetching
-/// data (/updateExtension) : Unsupported anime extension generation 14.0 …",
+/// data (/updateExtension) : Unsupported anime extension generation 13.0 …",
 /// "Bad type on operand stack", "androidx/preference/PreferenceCategory",
 /// "No such host is known (anichan.net)") — each is really "this extension /
 /// this source site can't run here", which we now say plainly (keeping the
@@ -65,7 +65,15 @@ pub fn friendly_server_error(msg: &str) -> String {
     let clean = |s: &str| s.trim().trim_matches('"').to_string();
     if low.contains("unsupported anime extension generation") {
         let gen = msg.split("generation").nth(1).and_then(|r| r.trim().split_whitespace().next()).unwrap_or("?");
-        return format!("This extension targets an older Aniyomi format (generation {gen}) — the extension server supports the current format (extensions-lib 16) only, so it can't be installed. Look for a newer build of this extension in the repository.");
+        // Quote the server's own supported set (it says "supports
+        // extensions-lib 14 and 16 only" for any rejected generation).
+        let supported = msg
+            .split("supports extensions-lib")
+            .nth(1)
+            .map(|r| r.trim().trim_matches('\"').split("only").next().unwrap_or("").trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("14 and 16");
+        return format!("This extension targets an unsupported Aniyomi format (generation {gen}) — the extension server supports extensions-lib {supported} only, so it can't be installed. Look for a newer build of this extension in the repository.");
     }
     if low.contains("bad type on operand stack") {
         return "This extension is incompatible with the extension server (its code uses instructions the server's loader rejects). It can't be installed on this server build — try a newer version of the extension, or update the extension server in Settings → Extension server.".into();
@@ -389,8 +397,8 @@ mod tests {
     #[test]
     fn fork_extension_errors_are_friendly() {
         // The four Todo.md server errors, verbatim -> plain language.
-        let gen = friendly_server_error("Exception while fetching data (/updateExtension) : Unsupported anime extension generation 14.0 for eu.kanade.tachiyomi.animeextension.en.animekhor; this server supports extensions-lib 16 only");
-        assert!(gen.contains("generation 14.0") && gen.contains("extensions-lib 16"), "{gen}");
+        let gen = friendly_server_error("Exception while fetching data (/updateExtension) : Unsupported anime extension generation 13.0 for eu.kanade.tachiyomi.animeextension.en.animekhor; this server supports extensions-lib 14 and 16 only");
+        assert!(gen.contains("generation 13.0") && gen.contains("extensions-lib 14 and 16"), "{gen}");
         let dns = friendly_server_error("Exception while fetching data (/fetchSourceAnime) : No such host is known (anichan.net)");
         assert!(dns.contains("anichan.net") && dns.contains("couldn't be reached"), "{dns}");
         let stack = friendly_server_error("Exception while fetching data (/updateExtension) : Bad type on operand stack");
