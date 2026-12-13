@@ -438,6 +438,15 @@ fn run_episode_ffmpeg(ffmpeg: &Path, video: &crate::source::VideoEntry, out: &Pa
             cmd.arg(&v);
         }
     }
+    // Re-encode attempts also need input-side error tolerance: `+genpts`
+    // synthesizes timestamps across the demuxer's skipped-segment holes and
+    // `ignore_err` keeps corrupt frames from aborting decode. Verified live
+    // on MissAV 360p (full 2h10m file, exit 0) where plain audio-reencode
+    // died at the AAC decoder.
+    if mode != EpisodeCodecMode::Copy {
+        cmd.arg("-fflags").arg("+genpts");
+        cmd.arg("-err_detect").arg("ignore_err");
+    }
     cmd.arg("-i").arg(&video.url);
     match mode {
         EpisodeCodecMode::Copy => {
