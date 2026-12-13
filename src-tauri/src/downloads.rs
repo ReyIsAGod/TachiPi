@@ -384,6 +384,19 @@ pub fn download_episode(ffmpeg: &Path, video: &crate::source::VideoEntry, mdir: 
     // after `-i` are silently ignored by ffmpeg, so header-gated CDNs 403'd
     // every download while playback (mpv) worked. Headers go first, then the
     // filtered extension stream args, then the input.
+    //
+    // HLS segment-extension gate: many sources (bakayaro `/stream/<token>`,
+    // MissAV's local proxy `/segment?url=…video0.jpeg&…`) serve playlists
+    // whose segment URLs have no whitelisted extension. ffmpeg's HLS demuxer
+    // rejects those with "is not in allowed_segment_extensions" → "Invalid
+    // data found when processing input", while mpv plays them fine. Relaxing
+    // the pickiness (read-only local download; URLs come from the already-
+    // trusted extension resolution) makes ffmpeg accept what mpv accepts.
+    cmd.arg("-extension_picky").arg("0");
+    cmd.arg("-allowed_segment_extensions")
+        .arg("3gp,aac,avi,ac3,eac3,flac,mkv,m3u8,m4a,m4s,m4v,mpg,mov,mp2,mp3,mp4,mpeg,mpegts,ogg,ogv,oga,ts,vob,vtt,wav,webvtt,cmfv,cmfa,ec3,fmp4,html,jpeg,jpg,png,webp,mpd,m4p,264,265");
+    cmd.arg("-allowed_extensions")
+        .arg("3gp,aac,avi,ac3,eac3,flac,mkv,m3u8,m4a,m4s,m4v,mpg,mov,mp2,mp3,mp4,mpeg,mpegts,ogg,ogv,oga,ts,vob,vtt,wav,webvtt,cmfv,cmfa,ec3,fmp4,jpeg,jpg,png,webp,mpd,m4p,264,265");
     for (k, v) in &video.headers {
         cmd.arg("-headers").arg(format!("{k}: {v}\r\n"));
     }
