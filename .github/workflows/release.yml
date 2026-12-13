@@ -189,13 +189,26 @@ jobs:
       - name: Install frontend deps
         run: npm install --ignore-scripts
 
-      - name: Test release code on native runner
-        shell: ${{ matrix.shell }}
+      - name: Test release code on native runner (Windows)
+        if: matrix.shell == 'pwsh'
+        shell: pwsh
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked --target ${{ matrix.test_target }}
 
-      - name: Build release binary
+      - name: Test release code on native runner (Unix)
+        if: matrix.shell != 'pwsh'
+        shell: bash
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --target ${{ matrix.test_target }}
+
+      - name: Build release binary (Windows)
+        if: matrix.shell == 'pwsh'
         working-directory: src-tauri
-        shell: ${{ matrix.shell }}
+        shell: pwsh
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Build release binary (Unix)
+        if: matrix.shell != 'pwsh'
+        working-directory: src-tauri
+        shell: bash
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Verify built binary exists (Windows)
@@ -335,13 +348,13 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    # NOTE: do NOT add `tag` to needs — on a plain tag push that job is
-    # skipped, and a skipped needed job stops publish from ever running
-    # (this is what silently killed the first v1.2.5 attempt). Resolve the
-    # tag from the ref instead.
-    needs: build
-    # Publish only when every platform leg succeeded.
-    if: ${{ success() }}
+    # `tag` is in needs so its output is available on workflow_dispatch;
+    # on a plain tag push that job is skipped, hence `if: always()` plus
+    # explicit result checks (a skipped needed job would otherwise stop
+    # publish from ever running — the bug that killed the first v1.2.5
+    # attempt). Publish only when every platform leg succeeded.
+    needs: [tag, build]
+    if: ${{ always() && needs.build.result == 'success' && (needs.tag.result == 'success' || needs.tag.result == 'skipped') }}
     permissions:
       contents: write
     runs-on: windows-latest
