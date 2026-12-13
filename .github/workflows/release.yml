@@ -119,45 +119,41 @@ jobs:
           git push origin HEAD:master
           git push origin $env:TAG
 
+  # Emit the platform matrix as JSON so a macos-only dispatch can narrow
+  # the build to the two macOS legs (the job-level `if` cannot see the
+  # `matrix` context, so filtering must happen here, before fan-out).
+  prepare:
+    name: Prepare matrix
+    if: ${{ github.event_name == 'push' || inputs.platforms == 'macos' || needs.tag.result == 'success' }}
+    needs: tag
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - id: m
+        shell: pwsh
+        env:
+          PLATFORMS: ${{ inputs.platforms }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $all = @(
+            @{ label = 'Windows x64'; runner = 'windows-latest'; target = 'x86_64-pc-windows-msvc'; test_target = 'x86_64-pc-windows-msvc'; archive_name = 'windows-x64.zip'; binary_name = 'tachipi.exe'; shell = 'pwsh' },
+            @{ label = 'Linux x64'; runner = 'ubuntu-latest'; target = 'x86_64-unknown-linux-gnu'; test_target = 'x86_64-unknown-linux-gnu'; archive_name = 'linux-x64.tar.gz'; binary_name = 'tachipi'; shell = 'bash' },
+            @{ label = 'macOS arm64'; runner = 'macos-latest'; target = 'aarch64-apple-darwin'; test_target = 'aarch64-apple-darwin'; archive_name = 'macos-arm64.tar.gz'; binary_name = 'tachipi'; shell = 'bash' },
+            @{ label = 'macOS x64'; runner = 'macos-latest'; target = 'x86_64-apple-darwin'; test_target = 'aarch64-apple-darwin'; archive_name = 'macos-x64.tar.gz'; binary_name = 'tachipi'; shell = 'bash' }
+          )
+          if ($env:PLATFORMS -eq 'macos') { $sel = @($all | Where-Object { $_.label -like 'macOS*' }) } else { $sel = $all }
+          $json = @{ include = $sel } | ConvertTo-Json -Compress -Depth 5
+          "matrix=$json" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Matrix legs: $($sel.label -join ', ')"
+
   build:
     name: ${{ matrix.label }}
-    needs: tag
-    # macos-only dispatch: the tag job is skipped (no bump) and only the
-    # macOS matrix legs run; the publish job then updates just those assets
-    # on the existing release named by inputs.target_tag.
-    if: ${{ always() && (github.event_name == 'push' || needs.tag.result == 'success' || inputs.platforms == 'macos') && (inputs.platforms != 'macos' || startsWith(matrix.label, 'macOS')) }}
+    needs: [tag, prepare]
+    if: ${{ always() && (github.event_name == 'push' || needs.tag.result == 'success' || inputs.platforms == 'macos') }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - label: Windows x64
-            runner: windows-latest
-            target: x86_64-pc-windows-msvc
-            test_target: x86_64-pc-windows-msvc
-            archive_name: windows-x64.zip
-            binary_name: tachipi.exe
-            shell: pwsh
-          - label: Linux x64
-            runner: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            test_target: x86_64-unknown-linux-gnu
-            archive_name: linux-x64.tar.gz
-            binary_name: tachipi
-            shell: bash
-          - label: macOS arm64
-            runner: macos-latest
-            target: aarch64-apple-darwin
-            test_target: aarch64-apple-darwin
-            archive_name: macos-arm64.tar.gz
-            binary_name: tachipi
-            shell: bash
-          - label: macOS x64
-            runner: macos-latest
-            target: x86_64-apple-darwin
-            test_target: aarch64-apple-darwin
-            archive_name: macos-x64.tar.gz
-            binary_name: tachipi
-            shell: bash
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -390,6 +386,8 @@ jobs:
 
   publish:
     name: Publish GitHub Release
+    # Rebuilt assets replace the same-named files on the existing release;
+    # other platforms' assets on that release are left untouched.
     # `tag` is in needs so its output is available on workflow_dispatch;
     # on a plain tag push that job is skipped, hence `if: always()` plus
     # explicit result checks (a skipped needed job would otherwise stop
