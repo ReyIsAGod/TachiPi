@@ -1,0 +1,18 @@
+#!/bin/sh
+set -e
+case "$1" in
+  configure)
+    # Optional Suwayomi setup chosen at install time (debconf). The app
+    # consumes this one-shot marker on first launch; Settings can do it too.
+    if [ -f /usr/share/debconf/confmodule ]; then
+      . /usr/share/debconf/confmodule
+      db_get tachipi/setup_suwayomi || true
+      if [ "$RET" = "true" ]; then
+        mkdir -p /etc/tachipi
+        printf 'linux:%s:%s\n' "$2" "$(date +%s)" > /etc/tachipi/setup-suwayomi.flag
+      fi
+      db_stop || true
+    fi
+    ;;
+esac
+exit 0

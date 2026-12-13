@@ -1,0 +1,769 @@
+/* TachiPi design system — solid black dark theme, solid light theme.
+   Gold accents use a gradient, never a flat gold fill. */
+:root {
+  --bg: #000000; --bg-2: #0a0a0a; --panel: #141414; --panel-2: #1e1e1e;
+  --border: #262626; --text: #f5f5f5; --muted: #a3a3a3; --faint: #737373;
+  --accent: #ffffff; --accent-2: #d4d4d4;
+  --good: #4ade80; --warn: #fbbf24; --bad: #f87171;
+  /* Gold (gradient, never solid): rich highlight sheen for accents. */
+  --gold-1: #f6e27a; --gold-2: #d4af37; --gold-3: #b8860b; --gold-deep: #8a6512;
+  --gold: linear-gradient(135deg, #f9e79f 0%, #f1d27a 30%, #d4af37 55%, #b8860b 78%, #f3d67b 100%);
+  --gold-soft: linear-gradient(135deg, rgba(249,231,159,.10), rgba(212,175,55,.05) 55%, rgba(184,134,11,.08));
+  --gold-nav-border: rgba(212,175,55,.16);
+  --gold-nav-bar: linear-gradient(180deg, rgba(249,231,159,.55), rgba(212,175,55,.38) 55%, rgba(184,134,11,.5));
+  --gold-border: linear-gradient(135deg, #f9e79f, #d4af37 55%, #b8860b);
+  --gold-text: #d4af37;
+  --sidebar-w: 232px; --sidebar-rail: 72px; --radius: 14px;
+  --shadow: 0 18px 50px rgba(0,0,0,.6);
+  --font: "Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,"Noto Sans CJK SC","Microsoft YaHei",sans-serif;
+}
+[data-theme="light"] {
+  /* Ivory (warm off-white) instead of stark white, with the same gold
+     gradient accents as dark mode. */
+  --bg: #f7f2e7; --bg-2: #fdfaf3; --panel: #f1ead9; --panel-2: #e9dfc6;
+  --border: #ddd2b8; --text: #2b2517; --muted: #6b6250; --faint: #a2937a;
+  --accent: #2b2517; --accent-2: #574d36;
+  --gold-1: #f6e27a; --gold-2: #d4af37; --gold-3: #b8860b; --gold-deep: #8a6512;
+  --gold: linear-gradient(135deg, #f9e79f 0%, #f1d27a 30%, #d4af37 55%, #b8860b 78%, #f3d67b 100%);
+  --gold-soft: linear-gradient(135deg, rgba(249,231,159,.28), rgba(212,175,55,.10) 55%, rgba(184,134,11,.14));
+  --gold-border: linear-gradient(135deg, #f9e79f, #d4af37 55%, #b8860b);
+  --gold-nav-border: rgba(154,116,20,.22);
+  --gold-nav-bar: linear-gradient(180deg, rgba(249,231,159,.65), rgba(212,175,55,.45) 55%, rgba(184,134,11,.55));
+  --gold-text: #9a7414;
+  --shadow: 0 18px 50px rgba(96,78,32,.22);
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { height: 100%; }
+body { font-family: var(--font); background: var(--bg); color: var(--text); overflow: hidden; font-size: 14px; }
+body::before { display: none; }
+#app { position: relative; z-index: 1; display: flex; flex-direction: column; height: 100vh; }
+::-webkit-scrollbar { width: 10px; height: 10px; } ::-webkit-scrollbar-thumb { background: var(--panel-2); border-radius: 6px; border: 2px solid transparent; background-clip: padding-box; }
+::-webkit-scrollbar-thumb:hover { background: var(--faint); }
+::-webkit-scrollbar-track { background: transparent; }
+a { color: var(--accent-2); text-decoration: none; cursor: pointer; }
+button { font-family: inherit; cursor: pointer; }
+input, select, textarea { font-family: inherit; }
+
+/* ---------- titlebar ---------- */
+#titlebar { display: flex; align-items: center; height: 46px; padding: 0 0 0 10px; gap: 8px;
+  background: var(--bg); border-bottom: 1px solid var(--border); -webkit-user-select: none; user-select: none; flex: 0 0 auto; }
+/* Window controls reach the edges: all three (min / max / close) are the
+   same size as the close button — full titlebar height, flush right edge,
+   square on the outer corner; only the close button is red on hover. */
+.tb-controls { align-self: stretch; display: flex; gap: 0; padding-right: 0; margin-left: 0; }
+.tb-controls .tb-btn { align-self: stretch; width: 52px; height: auto; border-radius: 0; }
+.tb-controls .tb-btn .ic { width: 16px; height: 16px; }
+#win-close.tb-close { border-radius: 0; }
+.tb-left { display: flex; align-items: center; gap: 10px; }
+.tb-brand { display: flex; align-items: center; gap: 7px; }
+.tb-logo { display: inline-flex; align-items: center; line-height: 0; }
+.tb-icon { width: 21px; height: 21px; border-radius: 5px; display: block; flex: 0 0 auto; }
+.ic { width: 18px; height: 18px; fill: currentColor; stroke: none; flex: 0 0 auto; vertical-align: -3px; }
+.ic-sm { width: 14px; height: 14px; }
+.ic-xs { width: 12px; height: 12px; vertical-align: -2px; }
+.ic-hero { width: 44px; height: 44px; }
+.ic-faint { color: var(--faint); opacity: .75; }
+.banner-ic { display: inline-flex; align-items: center; color: var(--text); }
+.banner-ic .ic { width: 22px; height: 22px; }
+.thumb-fallback { display: flex; align-items: center; justify-content: center; color: var(--faint); }
+.manga-cover-fallback { display: flex; align-items: center; justify-content: center; }
+.badge.lib .ic { width: 12px; height: 12px; vertical-align: -2px; }
+.bm-mark { display: inline-flex; align-items: center; margin-left: 6px; color: var(--gold-text); vertical-align: -3px; }
+.bm-mark .ic { width: 14px; height: 14px; }
+.menu-ic { display: inline-flex; align-items: center; flex: 0 0 auto; }
+.menu-ic .ic { width: 18px; height: 18px; }
+.reader-error-ic { display: inline-flex; }
+.reader-error .ic { fill: currentColor; }
+.lock-icon { display: flex; justify-content: center; }
+.section-title .ic { width: 18px; height: 18px; }
+.set-section h2 .ic { width: 18px; height: 18px; }
+.tag .ic { vertical-align: -2px; }
+.tb-name { font-family: "Georgia","Times New Roman",serif; font-weight: 800; font-size: 19px; letter-spacing: .6px;
+  background: var(--gold); -webkit-background-clip: text; background-clip: text; color: transparent;
+  text-shadow: 0 1px 0 rgba(0,0,0,.25); }
+.tb-version { font-size: 11px; font-weight: 700; letter-spacing: .3px;
+  background: var(--gold); -webkit-background-clip: text; background-clip: text; color: transparent; }
+/* Custom colour scheme (flat colours only — in a custom scheme the accent
+   tokens resolve to flat colours, so these gradient-clipped texts fall back
+   to the flat tertiary colour via --gold-text / --on-tertiary). */
+[data-icon-variant="light"] .tb-name,
+[data-icon-variant="dark"] .tb-name,
+[data-icon-variant="light"] .tb-version,
+[data-icon-variant="dark"] .tb-version { background: none; -webkit-background-clip: initial; background-clip: initial; color: var(--gold-text); -webkit-text-fill-color: currentColor; }
+/* Icon variant (custom scheme only): "light icons" = the light glyphs used on
+   the default dark scheme (near-white currentColor); "dark icons" = the dark
+   glyphs used on the default light scheme. With custom (flat) colours the
+   [data-icon-variant] attribute on <html> drives the same currentColor
+   inheritance those themes use — muted contexts stay muted either way. */
+[data-icon-variant="dark"] .ic,
+[data-icon-variant="dark"] .nav-svg,
+[data-icon-variant="dark"] #titlebar svg,
+[data-icon-variant="dark"] .banner-ic svg,
+[data-icon-variant="dark"] .tb-btn svg { fill: currentColor; }
+[data-icon-variant="dark"] .ic-faint { color: var(--muted); opacity: 1; }
+[data-icon-variant="dark"] .icon-btn { color: var(--muted); }
+[data-icon-variant="dark"] .icon-btn:hover { color: var(--text); }
+[data-icon-variant="dark"] .tb-btn { color: var(--muted); }
+[data-icon-variant="dark"] .tb-btn:hover { color: var(--text); }
+[data-icon-variant="dark"] .nav-item { color: var(--muted); }
+[data-icon-variant="dark"] .nav-item:hover { color: var(--text); }
+[data-icon-variant="dark"] .nav-item.active { color: var(--text); }
+[data-icon-variant="dark"] .nav-item .nav-svg { fill: currentColor; opacity: .8; }
+[data-icon-variant="dark"] .server-pill { color: var(--muted); }
+[data-icon-variant="dark"] .server-pill:hover { color: var(--text); }
+[data-icon-variant="dark"] .section-title .ic { color: var(--text); }
+[data-icon-variant="dark"] .set-section h2 .ic { color: var(--text); }
+[data-icon-variant="dark"] .thumb-fallback { color: var(--muted); opacity: 1; }
+[data-icon-variant="dark"] .cover-fallback { color: var(--muted); }
+[data-icon-variant="dark"] .manga-cover-fallback { color: var(--muted); }
+[data-icon-variant="dark"] .reader-bar .ic { fill: currentColor; color: inherit; }
+[data-icon-variant="dark"] .bm-mark { color: var(--gold-text); }
+[data-icon-variant="light"] .nav-item { color: var(--muted); }
+[data-icon-variant="light"] .nav-item:hover { color: var(--text); }
+[data-icon-variant="light"] .nav-item.active { color: var(--text); }
+[data-icon-variant="light"] .tb-btn { color: var(--muted); }
+[data-icon-variant="light"] .tb-btn:hover { color: var(--text); }
+[data-icon-variant="light"] .icon-btn { color: var(--muted); }
+[data-icon-variant="light"] .icon-btn:hover { color: var(--text); }
+.tb-drag { flex: 1; height: 100%; }
+.tb-btn { background: transparent; border: none; color: var(--muted); width: 34px; height: 32px; border-radius: 8px;
+  display: inline-flex; align-items: center; justify-content: center; font-size: 13px; transition: background .15s, color .15s; }
+.tb-btn:hover { background: var(--panel-2); color: var(--text); }
+/* Sidebar-toggle glyph is an outline icon (stroke rect + divider). The generic
+   light-theme rule fills every #titlebar SVG, which would turn the rect into a
+   solid block — keep this one outline-only (and following currentColor) always.
+   Specificity must beat `[data-theme="light"] #titlebar svg` (ID+attr+elem),
+   hence the doubled ID and !important. */
+#titlebar #sidebar-toggle svg { fill: none !important; stroke: currentColor; }
+/* Close hover stays red with white X (its own background, theme-independent). */
+.tb-close:hover { background: #e81123; color: #fff; }
+/* Light mode: every icon follows the (dark) text colour — never a hard-coded
+   light fill. `.ic` uses currentColor already; this also covers context
+   colours (muted buttons), outline icons, hero/faint glyphs and the sidebar
+   nav, whose fills were hard-coded white. Reader stays dark in both themes,
+   so its bar is explicitly excluded. */
+[data-theme="light"] .ic,
+[data-theme="light"] .nav-svg,
+[data-theme="light"] #titlebar svg,
+[data-theme="light"] .banner-ic svg,
+[data-theme="light"] .tb-btn svg { fill: currentColor; }
+[data-theme="light"] .ic-faint { color: var(--muted); opacity: 1; }
+[data-theme="light"] .icon-btn { color: var(--muted); }
+[data-theme="light"] .icon-btn:hover { color: var(--text); }
+[data-theme="light"] .tb-btn { color: var(--muted); }
+[data-theme="light"] .tb-btn:hover { color: var(--text); }
+[data-theme="light"] .nav-item { color: var(--muted); }
+[data-theme="light"] .nav-item:hover { color: var(--text); }
+[data-theme="light"] .nav-item.active { color: var(--text); }
+[data-theme="light"] .nav-item .nav-svg { fill: currentColor; opacity: .8; }
+[data-theme="light"] .server-pill { color: var(--muted); }
+[data-theme="light"] .server-pill:hover { color: var(--text); }
+[data-theme="light"] .section-title .ic { color: var(--text); }
+[data-theme="light"] .set-section h2 .ic { color: var(--text); }
+[data-theme="light"] .thumb-fallback { color: var(--muted); opacity: 1; }
+[data-theme="light"] .cover-fallback { color: var(--muted); }
+[data-theme="light"] .manga-cover-fallback { color: var(--muted); }
+[data-theme="light"] .reader-bar .ic { fill: currentColor; color: inherit; }
+[data-theme="light"] .bm-mark { color: var(--gold-text); }
+
+/* ---------- shell + sidebar ---------- */
+#shell { display: flex; flex: 1; min-height: 0; }
+#sidebar { width: var(--sidebar-w); flex: 0 0 auto; display: flex; flex-direction: column; gap: 6px;
+  padding: 14px 10px 10px; background: var(--bg); border-right: 1px solid var(--border);
+  transition: width .22s cubic-bezier(.4,0,.2,1); overflow: hidden; }
+body.sidebar-collapsed #sidebar { width: var(--sidebar-rail); }
+#nav { display: flex; flex-direction: column; gap: 3px; flex: 1; overflow-y: auto; overflow-x: hidden; padding-right: 2px; }
+.nav-item { position: relative; display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 11px;
+  border: 1px solid transparent; background: transparent; color: var(--muted); font-size: 14px; font-weight: 550;
+  text-align: left; width: 100%; white-space: nowrap; transition: background .15s, color .15s; }
+.nav-item:hover { background: var(--panel); color: var(--text); }
+.nav-item.active { background: var(--gold-soft); color: var(--text); border-color: var(--gold-nav-border); }
+.nav-item.active::before { content:""; position:absolute; left:-10px; top:20%; height:60%; width:3px; border-radius:3px; background: var(--gold-nav-bar); }
+.nav-icon { width: 24px; height: 20px; flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; line-height: 0; }
+.nav-svg { width: 20px; height: 20px; display: block; }
+.nav-item .nav-svg { fill: currentColor; stroke: none; opacity: .72; transition: opacity .15s; }
+.nav-item:hover .nav-svg { opacity: .95; }
+.nav-item.active .nav-svg { opacity: 1; }
+.nav-row .nav-svg { fill: currentColor; stroke: none; opacity: .75; }
+.nav-label { overflow: hidden; text-overflow: ellipsis; transition: opacity .15s; }
+body.sidebar-collapsed .nav-label, body.sidebar-collapsed .side-foot-text { display: none; }
+body.sidebar-collapsed .nav-item { justify-content: center; padding: 11px 0; gap: 0; }
+body.sidebar-collapsed .nav-item.active::before { left: 0; }
+.side-foot { border-top: 1px solid var(--border); padding-top: 10px; display: flex; flex-direction: column; gap: 4px; }
+/* Footer icon buttons (theme toggle + Settings): icons only; in the expanded
+   sidebar they're full-width nav-style rows, in the rail they're centered. */
+.side-foot-btn { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 11px;
+  border: 1px solid transparent; background: transparent; color: var(--muted); font-size: 14px; font-weight: 550;
+  text-align: left; width: 100%; white-space: nowrap; transition: background .15s, color .15s; }
+.side-foot-btn:hover { background: var(--panel); color: var(--text); }
+.side-foot-btn.active { background: var(--gold-soft); color: var(--text); border-color: var(--gold-nav-border); }
+/* Footer glyphs follow icon colour like the main nav (the base .nav-svg fill
+   rule is scoped to .nav-item, so without this the settings gear rendered
+   with the SVG default fill — black — in dark mode). */
+.side-foot-btn .nav-svg { fill: currentColor; stroke: none; opacity: .72; transition: opacity .15s; }
+.side-foot-btn:hover .nav-svg { opacity: .95; }
+.side-foot-btn.active .nav-svg { opacity: 1; }
+/* Icons-only footer actions: expanded = theme left, settings right (row with
+   a spacer); collapsed rail = theme above settings (column). */
+.side-foot-actions { display: flex; align-items: center; gap: 4px; }
+.side-foot-actions .spacer { flex: 1; }
+.side-foot-actions .side-foot-btn { width: auto; padding: 10px 11px; }
+body.sidebar-collapsed .side-foot-actions { flex-direction: column; }
+body.sidebar-collapsed .side-foot-actions .spacer { display: none; }
+body.sidebar-collapsed .side-foot-btn { justify-content: center; padding: 11px; }
+.server-pill { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 10px; background: var(--panel);
+  border: 1px solid var(--border); font-size: 12px; color: var(--muted); cursor: pointer; white-space: nowrap; overflow: hidden; }
+.server-pill:hover { color: var(--text); }
+body.sidebar-collapsed .server-pill { justify-content: center; padding: 8px 0; }
+.server-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); flex: 0 0 auto; }
+.server-dot.running { background: var(--good); box-shadow: 0 0 8px var(--good); }
+.server-dot.busy { background: var(--warn); animation: pulse 1.2s infinite; }
+.server-dot.failed { background: var(--bad); }
+
+/* ---------- main / views ---------- */
+#main { flex: 1; min-width: 0; position: relative; }
+.view { position: absolute; inset: 0; overflow-y: auto; padding: 22px 26px 40px; display: none; }
+.view.active { display: block; animation: fadeIn .18s ease; }
+@keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } }
+.view-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }
+/* Browse headers stay pinned while the (long) source/extension/listing
+   lists scroll: the Sources↔Extensions tabs and the listing Back button
+   must always be reachable (.view has 22px top padding, hence top:-22px). */
+.browse-head-sticky { position: sticky; top: -22px; z-index: 7; margin: -22px -26px 16px; padding: 22px 26px 10px;
+  background: linear-gradient(180deg, var(--bg) 82%, transparent); }
+.view-head h1 { font-size: 24px; font-weight: 750; letter-spacing: -.3px; }
+.view-head .spacer { flex: 1; }
+.subtitle { color: var(--muted); font-size: 13px; }
+.muted { color: var(--muted); } .faint { color: var(--faint); } .small { font-size: 12px; }
+strong { font-weight: 650; }
+
+/* toolbar controls */
+.toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+.search-box { position: relative; display: inline-flex; align-items: stretch; }
+.search-box input { width: 240px; }
+/* Library search: field selector at the right end of the search box. */
+.search-box.has-field select { border-left: none; border-radius: 0 999px 999px 0; padding-right: 26px; cursor: pointer; }
+.search-box.has-field input[type="search"] { border-radius: 999px 0 0 999px; }
+.search-box.has-field .sel-chev { right: 8px; }
+/* Pill toggle (e.g. Library "Unread only"): a pill-shaped switch button. */
+.pill-toggle { display: inline-flex; align-items: center; gap: 7px; padding: 6px 14px 6px 12px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--panel); color: var(--muted); font-size: 13px; font-weight: 600;
+  transition: background .15s, color .15s, border-color .15s; }
+.pill-toggle:hover { color: var(--text); border-color: var(--accent-2); }
+.pill-toggle .pill-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--faint); flex: 0 0 auto; transition: background .15s; }
+.pill-toggle.on { background: var(--accent); color: var(--bg); border-color: transparent; }
+.pill-toggle.on .pill-dot { background: var(--bg); }
+/* Library kind pills (Manga | Light novel | Anime): shared library, one kind at a time. */
+.kind-pills { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+.kind-pills .n { opacity: .7; font-weight: 600; }
+/* Novel (text) reader */
+.novel-stage { overflow-y: auto; background: var(--bg); }
+.novel-text { margin: 0 auto; padding: 28px 20px 8px; color: var(--text); }
+.novel-text p { margin: 0 0 1em; }
+.novel-text h1, .novel-text h2, .novel-text h3, .novel-text h4, .novel-text h5, .novel-text h6 { margin: 1.1em 0 .5em; line-height: 1.3; }
+.novel-text img { max-width: 100%; height: auto; border-radius: 8px; display: block; margin: 12px auto; }
+.novel-text a { color: var(--accent-2); }
+.novel-text blockquote { border-left: 3px solid var(--border); margin: 1em 0; padding-left: 14px; color: var(--muted); }
+.novel-text table { border-collapse: collapse; margin: 1em auto; }
+.novel-text td, .novel-text th { border: 1px solid var(--border); padding: 6px 10px; }
+/* Anime player host + chrome: follows the theme tokens like every other
+   reader (no hard-coded blacks — the video content itself stays as-is). */
+.player-stage { display: flex; flex-direction: column; }
+.player-host { flex: 1; min-height: 0; background: var(--bg); }
+.player-chrome { display: flex; align-items: center; gap: 10px; padding: 10px 14px; background: var(--bg-2); border-top: 1px solid var(--border); color: var(--text); flex-wrap: wrap; }
+.player-chrome .chk { color: var(--muted); }
+.player-chrome .chk input[type="range"], .player-fs-bar .chk input[type="range"] { cursor: pointer; }
+.player-settings-btn { flex: 0 0 auto; }
+.player-settings-pop { position: fixed; z-index: 75; width: 280px; max-width: calc(100vw - 16px);
+  background: var(--bg-2); border: 1px solid var(--border); border-radius: var(--radius);
+  box-shadow: var(--shadow); padding: 10px; animation: fadeIn .12s ease; }
+.player-settings-pop .seg { display: flex; flex-wrap: wrap; margin-bottom: 10px; }
+.player-settings-pop .seg button { flex: 1 1 auto; }
+.player-settings-label { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .6px;
+  color: var(--faint); line-height: 1.2; margin: 2px 0 6px; }
+.player-settings-empty { color: var(--muted); font-size: 12.5px; padding: 4px 2px 10px; }
+.ep-preview { width: 72px; height: 40px; object-fit: cover; border-radius: 6px; margin-left: 8px; vertical-align: middle; }
+input[type="text"], input[type="password"], input[type="search"], input[type="number"], select, textarea {
+  background: var(--panel); border: 1px solid var(--border); color: var(--text); border-radius: 10px;
+  padding: 8px 12px; font-size: 13.5px; outline: none; transition: border-color .15s, box-shadow .15s; }
+input:focus, select:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--panel-2); }
+input::placeholder { color: var(--faint); }
+/* Number inputs (colour RGB/HSL fields): hide the browser spinners so they
+   match the other text fields, and keep the height consistent. */
+input[type="number"]::-webkit-outer-spin-button,
+input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
+/* All dropdowns get curved edges. Native <select> popups are OS-rendered
+   (WebView2/Chromium ignores border-radius there), so the closed control is
+   fully rounded and the app-drawn menus (.menu) are rounded to match. */
+select { border-radius: 999px; }
+select option { background: var(--bg-2); color: var(--text); }
+.menu { border-radius: 14px; }
+/* App-wide dropdown buttons: fully rounded pill controls opening the rounded
+   menu above (native <select> popups are OS-rendered and stay square). */
+.select-btn { border-radius: 999px; padding: 8px 14px; justify-content: space-between; gap: 10px; min-width: 0; }
+.select-btn .select-btn-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.select-btn .sel-chev-static { display: inline-flex; color: var(--muted); flex: 0 0 auto; }
+.select-btn .sel-chev-static .ic { width: 18px; height: 18px; }
+.select-btn:hover .sel-chev-static { color: var(--text); }
+/* Search-box field selector attached to the input's right edge. */
+.search-box.has-field .select-btn { border-radius: 0 999px 999px 0; border-left: none; flex: 0 0 auto; }
+.search-box.has-field input[type="search"] { border-radius: 999px 0 0 999px; }
+.btn { display: inline-flex; align-items: center; gap: 6px; padding: 8px 14px; border-radius: 10px; font-size: 13px; font-weight: 600;
+  border: 1px solid var(--border); background: var(--panel); color: var(--text); transition: background .15s, transform .1s; }
+.btn:hover { background: var(--panel-2); } .btn:active { transform: scale(.97); }
+.btn:disabled { opacity: .45; cursor: default; }
+.btn.primary { background: var(--accent); color: var(--bg); border: none; }
+.btn.primary:hover { filter: brightness(.88); }
+/* Gold sheen on the primary action buttons (download/setup, resume, save…).
+   Kept monochrome-adjacent: a faint gold edge + tiny gradient wash so it
+   reads as an accent, not a colour change. */
+.btn.primary { box-shadow: inset 0 0 0 1px rgba(212,175,55,.35), inset 0 -6px 12px rgba(212,175,55,.06); }
+.btn.danger { color: #fca5a5; border-color: rgba(248,113,113,.35); }
+.btn.danger:hover { background: rgba(248,113,113,.12); }
+.btn.small { padding: 5px 10px; font-size: 12px; border-radius: 8px; }
+.btn.ghost { background: transparent; border-color: transparent; color: var(--muted); }
+.btn.ghost:hover { background: var(--panel); color: var(--text); }
+.chk { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; color: var(--muted); cursor: pointer; }
+/* Themed checkbox (design system): a real custom box drawn from theme
+   tokens instead of the OS-native control — WebView2 ignores the custom
+   scheme's --accent for native boxes, so `accent-color` alone left the
+   box unthemed. The native input stays (opacity 0, focusable) so keyboard
+   and screen-reader behavior is unchanged; the visible box is ::before
+   and the tick is a ::after check drawn in the accent's on-color. */
+.chk input[type="checkbox"] { position: relative; appearance: none; -webkit-appearance: none; width: 17px; height: 17px; flex: 0 0 auto; margin: 0; cursor: pointer;
+  border: 1.5px solid var(--border); border-radius: 5px; background: var(--panel-2); transition: background .12s, border-color .12s; }
+.chk input[type="checkbox"]:hover { border-color: var(--accent); }
+.chk input[type="checkbox"]:checked { background: var(--accent); border-color: var(--accent); }
+.chk input[type="checkbox"]:checked::after { content: ""; position: absolute; left: 4.5px; top: 1.5px; width: 4px; height: 8px;
+  border: solid var(--bg); border-width: 0 2px 2px 0; transform: rotate(42deg); }
+.chk input[type="checkbox"]:indeterminate { background: var(--accent); border-color: var(--accent); }
+.chk input[type="checkbox"]:indeterminate::after { content: ""; position: absolute; left: 3px; right: 3px; top: 7px; height: 2px; background: var(--bg); }
+.chk input[type="checkbox"]:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 2px; }
+.chk input[type="checkbox"]:disabled { opacity: .45; cursor: default; }
+/* Checkbox-first chip (Todo.md: box before the label text, themed):
+   the box is the first element in the cell, then the text. */
+.chk.chk-first { flex-direction: row; color: var(--text); }
+.chk.chk-first input { order: -1; flex: 0 0 auto; }
+.seg { display: inline-flex; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 3px; gap: 2px; }
+.seg button { border: none; background: transparent; color: var(--muted); padding: 5px 12px; border-radius: 8px; font-size: 12.5px; font-weight: 600; }
+.seg button.active { background: var(--panel-2); color: var(--text); box-shadow: 0 1px 4px rgba(0,0,0,.25); }
+
+/* progress */
+.progress { height: 8px; border-radius: 5px; background: var(--panel-2); overflow: hidden; min-width: 120px; }
+.progress > div { height: 100%; background: var(--accent); border-radius: 5px; transition: width .3s; }
+/* Loading spinner: WHITE arc everywhere (dark theme: near-white ring;
+   light/custom themes keep the white ring readable via a soft shadow —
+   the spinner must stay white in every theme). */
+.spinner { width: 20px; height: 20px; border-radius: 50%; display: inline-block; flex: 0 0 auto;
+  background: conic-gradient(from 0deg, transparent 0deg, #ffffff 40deg, #ffffff 200deg, transparent 280deg);
+  filter: drop-shadow(0 0 1px rgba(0,0,0,.55));
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 2px));
+          mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 2px));
+  animation: spin .9s linear infinite; }
+.spinner.lg { width: 34px; height: 34px; }
+.spinner.sm { width: 15px; height: 15px; }
+@keyframes spin { to { transform: rotate(360deg); } }
+/* Full-view loading block: shimmering placeholder bars + label, used instead
+   of a lone spinner in empty states. */
+.loading-block { display: flex; flex-direction: column; align-items: center; gap: 16px; padding: 60px 20px; color: var(--muted); }
+.loading-block .bars { width: min(420px, 80%); display: flex; flex-direction: column; gap: 10px; }
+.loading-block .bar { height: 14px; border-radius: 7px; background: var(--panel-2); position: relative; overflow: hidden; }
+.loading-block .bar::after { content: ""; position: absolute; inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(255,255,255,.85), transparent);
+  animation: shimmer 1.4s infinite; }
+.loading-block .bar:nth-child(2) { width: 78%; }
+.loading-block .bar:nth-child(3) { width: 55%; }
+@keyframes shimmer { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
+
+/* ---------- cover cards ---------- */
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 14px 12px; }
+.card { position: relative; cursor: pointer; border-radius: var(--radius); -webkit-user-select: none; user-select: none; }
+.card .cover-wrap { position: relative; aspect-ratio: 2/3; border-radius: var(--radius); overflow: hidden;
+  background: var(--panel-2); border: 1px solid var(--border); box-shadow: 0 8px 24px rgba(0,0,0,.3); }
+.card img.cover { width: 100%; height: 100%; object-fit: cover; display: block; }
+.card:hover .cover-wrap { border-color: var(--accent-2); }
+.cover-fallback { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 34px; color: var(--faint); }
+.badge { position: absolute; top: 8px; left: 8px; min-width: 24px; height: 22px; padding: 0 7px; border-radius: 7px;
+  /* Unread-count badge: follows the theme — theme-raised background with
+     gold text (--gold-text tracks light/dark and the custom scheme). */
+  background: var(--bg-2); color: var(--gold-text); font-size: 12px; font-weight: 800;
+  box-shadow: 0 2px 8px rgba(0,0,0,.35), inset 0 0 0 1px rgba(212,175,55,.45);
+  display: flex; align-items: center; justify-content: center; }
+.badge.lib { left: auto; right: 8px; background: #059669; font-size: 11px; }
+/* Unread count: pinned to the card's top-right, raised slightly above the
+   cover's top edge with a small right inset. It lives on .card (not inside
+   .cover-wrap, whose overflow:hidden would clip the raise). */
+.badge.unread { left: auto; right: 8px; top: -6px; z-index: 4; }
+/* Continue-reading button (Library covers with unread chapters): circular
+   open-book button pinned bottom-right. No border; the circle fill is the
+   theme background (black in dark, ivory/white in light) and the glyph uses
+   the theme text colour, like other icons. */
+.continue-btn { position: absolute; right: 8px; bottom: 8px; z-index: 3; width: 34px; height: 34px;
+  border-radius: 50%; display: flex; align-items: center; justify-content: center;
+  background: var(--bg); color: var(--text); border: none;
+  box-shadow: 0 2px 8px rgba(0,0,0,.35); transition: transform .12s ease, filter .15s; }
+.continue-btn:hover { transform: scale(1.1); filter: brightness(.92); }
+.continue-btn:active { transform: scale(.96); }
+.continue-btn .ic { width: 18px; height: 18px; }
+.card .card-title { margin-top: 7px; font-size: 12.5px; font-weight: 600; line-height: 1.3; display: -webkit-box;
+  -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; min-height: 32px; }
+.card .card-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+.card.dragging { opacity: .45; } .card.drop-target .cover-wrap { outline: 3px solid var(--accent-2); outline-offset: 2px; }
+img.cover-broken { display: none !important; }
+
+
+/* empty / banner states */
+.empty { text-align: center; padding: 70px 20px; color: var(--muted); }
+.empty .big { font-size: 44px; margin-bottom: 14px; }
+.empty h3 { color: var(--text); margin-bottom: 6px; font-size: 17px; }
+.banner { display: flex; align-items: center; gap: 14px; padding: 15px 18px; border-radius: var(--radius);
+  border: 1px solid var(--border); background: var(--panel); margin-bottom: 16px; }
+.banner.warn { border-color: rgba(251,191,36,.4); background: rgba(251,191,36,.07); }
+.banner.err { border-color: rgba(248,113,113,.4); background: rgba(248,113,113,.07); }
+.banner .grow { flex: 1; }
+.banner-progress { margin-top: 8px; }
+
+/* shelf chips */
+.chips { display: flex; gap: 7px; flex-wrap: wrap; margin-bottom: 16px; }
+.chip { padding: 6px 13px; border-radius: 999px; border: 1px solid var(--border); background: var(--panel);
+  color: var(--muted); font-size: 12.5px; font-weight: 600; }
+.chip:hover { color: var(--text); }
+.chip.active { background: var(--accent); color: var(--bg); border: none; box-shadow: inset 0 0 0 1px rgba(212,175,55,.45); }
+.chip .n { opacity: .7; font-weight: 500; margin-left: 4px; }
+
+/* lists (history / chapters / extensions / downloads) */
+.list { display: flex; flex-direction: column; }
+.row { display: flex; align-items: center; gap: 14px; padding: 11px 12px; border-radius: 12px; border: 1px solid transparent; }
+.row:hover { background: var(--panel); }
+.row + .row { border-top: 1px solid var(--border); }
+.thumb { width: 46px; height: 66px; border-radius: 8px; object-fit: cover; background: var(--panel-2); flex: 0 0 auto; border: 1px solid var(--border); }
+.row-main { flex: 1; min-width: 0; }
+.row-title { font-weight: 600; font-size: 14px; cursor: pointer; }
+.row-title:hover { color: var(--accent-2); }
+.row-sub { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
+.tag { font-size: 10.5px; font-weight: 700; padding: 2px 8px; border-radius: 999px; letter-spacing: .3px; }
+.tag.lang { background: var(--panel-2); color: var(--muted); border: 1px solid var(--border); }
+.tag.nsfw { background: rgba(248,113,113,.15); color: #fca5a5; border: 1px solid rgba(248,113,113,.4); }
+.tag.warn { background: rgba(251,191,36,.13); color: #fcd34d; border: 1px solid rgba(251,191,36,.4); }
+.tag.ok { background: rgba(52,211,153,.12); color: #6ee7b7; border: 1px solid rgba(52,211,153,.35); }
+.tag.read { background: var(--panel); color: var(--faint); border: 1px solid var(--border); }
+.icon-btn { background: transparent; border: 1px solid transparent; color: var(--muted); border-radius: 8px;
+  width: 32px; height: 32px; display: inline-flex; align-items: center; justify-content: center; font-size: 15px; flex: 0 0 auto; }
+.icon-btn:hover { background: var(--panel-2); color: var(--text); }
+.icon-btn.on { color: var(--gold-text); }
+/* Pin button on source rows: fixed square box so the glyph never stretches.
+   (.row is flex; without flex:0 0 auto the button could be squeezed.) */
+.pin-btn { width: 34px; height: 34px; flex: 0 0 34px; overflow: hidden; padding: 0; }
+.pin-btn .ic { width: 20px; height: 20px; flex: 0 0 auto; display: block; }
+/* Collapsible extension language groups. */
+.ext-group-head { display: flex; align-items: center; gap: 8px; width: 100%; background: none; border: none;
+  color: var(--text); font-size: 15px; font-weight: 700; text-align: left; padding: 6px 2px; cursor: pointer; }
+.ext-group-head:hover { color: var(--accent-2); }
+.ext-group-head .chev { display: inline-flex; color: var(--muted); transition: transform .15s; }
+.ext-group-head .chev .ic { width: 20px; height: 20px; }
+.ext-group-head.collapsed .chev { transform: rotate(-90deg); }
+/* Language dropdown next to the source filter: padded custom select with
+   the chevron inset from the edge (native arrow sits too close to the text). */
+.select-wrap { position: relative; display: inline-flex; }
+.select-wrap select { appearance: none; -webkit-appearance: none; padding: 9px 34px 9px 12px; border-radius: 999px; cursor: pointer; }
+.select-wrap .sel-chev { position: absolute; right: 11px; top: 50%; transform: translateY(-50%); color: var(--muted); pointer-events: none; display: inline-flex; }
+.select-wrap .sel-chev .ic { width: 18px; height: 18px; }
+.select-wrap select:hover { border-color: var(--accent-2); }
+/* Bookmarked chapter: gold-gradient outline. The row has a transparent
+   border by default, so this never shifts layout. */
+.chapter-row.bookmarked { border-color: rgba(212,175,55,.55); background: linear-gradient(90deg, rgba(212,175,55,.10), transparent 55%); }
+.chapter-row.bookmarked .icon-btn[data-bm] .ic { fill: url(#goldGrad); }
+.chapter-row.bookmarked .row-title { color: var(--text); }
+
+/* ---------- manga page ---------- */
+/* Manga back button stays reachable while the chapter list scrolls. */
+.manga-back-bar { position: sticky; top: -22px; z-index: 6; margin: -22px -26px 12px; padding: 22px 26px 10px;
+  background: linear-gradient(180deg, var(--bg) 82%, transparent); }
+.manga-hero { display: flex; gap: 18px; margin-bottom: 10px; align-items: stretch; }
+.manga-cover { width: 140px; align-self: stretch; border-radius: 12px; object-fit: cover; border: 1px solid var(--border);
+  box-shadow: var(--shadow); flex: 0 0 auto; background: var(--panel-2); }
+.manga-info { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.manga-info .action-row { margin-top: auto; }
+.manga-info #m-remove-box { margin-top: 2px; margin-bottom: -2px; }
+.manga-info h1 { font-size: 22px; font-weight: 780; letter-spacing: -.4px; margin-bottom: 6px; }
+.meta-line { color: var(--muted); font-size: 13.5px; margin-bottom: 5px; }
+.meta-line button.linkish { background: none; border: none; color: var(--text); font-weight: 600; font-size: 13.5px; padding: 0; }
+.meta-line button.linkish:hover { color: var(--accent-2); text-decoration: underline; }
+.desc { color: var(--muted); font-size: 13.5px; line-height: 1.65; max-height: 150px; overflow-y: auto; margin: 8px 0 12px; padding-right: 6px; }
+.genre-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 14px; }
+.genre-chips button { padding: 5px 11px; border-radius: 999px; border: 1px solid var(--border); background: var(--panel); color: var(--muted); font-size: 12px; font-weight: 600; }
+.genre-chips button:hover { color: var(--text); border-color: var(--accent); }
+.action-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 12px 0 6px; }
+.detail-grid { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.detail-cell { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 5px 9px;
+  display: inline-flex; align-items: center; gap: 7px; font-size: 12px; line-height: 1.35; }
+.detail-cell .k { font-size: 10px; text-transform: uppercase; letter-spacing: .6px; color: var(--faint); flex: 0 0 auto; }
+.detail-cell .v { font-size: 12px; font-weight: 600; }
+.detail-cell select { padding: 3px 7px; font-size: 12px; border-radius: 7px; }
+.detail-cell .chk { font-size: 12px; margin: 0; }
+/* Auto-download cell: the themed checkbox is the FIRST element in the
+   cell (before the "Auto-download" caption and its text). */
+.detail-cell .chk.chk-first { gap: 8px; }
+.detail-cell .chk.chk-first input[type="checkbox"] { width: 16px; height: 16px; }
+.detail-cell .btn.small { padding: 2px 8px; font-size: 11.5px; }
+/* Genre/tag chips: many tags collapse behind "Show more". */
+.genre-chips button.more-toggle { color: var(--gold-text); border-color: rgba(212,175,55,.5); background: var(--gold-soft); font-weight: 700; }
+/* Disabled buttons don't show tooltips — wrap carries the title instead. */
+.btn-wrap-disabled { display: inline-flex; cursor: not-allowed; }
+.chapter-row.read .row-title { color: var(--faint); font-weight: 500; }
+.chapter-row { cursor: pointer; }
+.chapter-row:focus-visible { outline: 2px solid var(--accent-2); outline-offset: -2px; }
+.section-title { font-size: 16px; font-weight: 700; margin: 20px 0 10px; display: flex; align-items: center; gap: 10px; }
+
+
+/* ---------- reader ---------- */
+/* Flex column: bar (auto height, may wrap) + progressbar + stage (flex:1,
+   min-height:0). The old layout pinned the stage at a hard-coded top:52px,
+   so a wrapped two-line bar (novel Font/Width inputs!) overlapped the top
+   of the text and the stage read as unscrollable. */
+#view-reader { padding: 0; overflow: hidden; background: var(--bg); }
+#view-reader.active { display: flex; flex-direction: column; }
+#view-reader .reader-bar { flex: 0 0 auto; }
+#view-reader .reader-progressbar { flex: 0 0 auto; }
+.reader-bar { display: flex; align-items: center; gap: 10px; padding: 10px 16px; background: var(--bg-2);
+  border-bottom: 1px solid var(--border); color: var(--text); flex-wrap: wrap; }
+.reader-bar .btn { background: var(--panel); border-color: var(--border); color: var(--text); }
+.reader-bar .btn:hover { background: var(--panel-2); }
+.reader-bar .btn.on { background: var(--panel-2); color: var(--accent); border-color: var(--border); }
+/* Reader toggles (RTL / two-pages): full-strength text like the rest of the
+   bar — `--muted` washed out in light mode — and a checkbox that follows the
+   theme accent instead of the dark-token box. */
+.reader-bar .chk { color: var(--text); font-weight: 600; }
+.reader-bar .btn.on .ic { fill: currentColor; }
+/* Centered group: prev chapter | "Title — Chapter · page" | next chapter. */
+.reader-center { display: flex; align-items: center; gap: 10px; flex: 1; justify-content: center; min-width: 0; }
+.reader-title { font-weight: 700; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.reader-page-ind { color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.reader-stage { position: relative; flex: 1; min-height: 0; overflow: hidden; }
+.reader-stage.webtoon, .reader-stage.novel-stage { overflow-y: auto; overscroll-behavior: contain; }
+.paged-wrap { display: flex; align-items: center; justify-content: center; gap: 0; height: 100%; padding: 14px; position: relative; }
+.paged-wrap img { max-height: 100%; max-width: 100%; object-fit: contain; border-radius: 4px; box-shadow: 0 10px 40px rgba(0,0,0,.5); }
+.paged-wrap img.side { max-width: 49%; }
+/* Two-page spread reads as one image: no gap, no inner rounding/shadow seam. */
+.paged-wrap img.side.left-page { border-radius: 4px 0 0 4px; box-shadow: none; }
+.paged-wrap img.side.right-page { border-radius: 0 4px 4px 0; box-shadow: none; }
+.paged-zone { position: absolute; top: 0; bottom: 0; width: 33%; z-index: 2; cursor: pointer; }
+.paged-zone.left { left: 0; } .paged-zone.right { right: 0; }
+.paged-zone.center { left: 33%; width: 34%; cursor: default; }
+.webtoon-col { display: flex; flex-direction: column; align-items: center; padding: 10px 0 30px; }
+.webtoon-col img { width: min(820px, 94%); display: block; }
+.reader-loading, .reader-error { position: absolute; inset: 0; display: flex; flex-direction: column; gap: 14px;
+  align-items: center; justify-content: center; color: var(--muted); }
+.reader-error { color: var(--bad); }
+.reader-progressbar { height: 3px; background: var(--panel-2); }
+.reader-progressbar > div { height: 100%; background: var(--accent); transition: width .25s; }
+/* Player fullscreen (Todo.md): the app chrome (titlebar, sidebar) and
+   the windowed HTML bar/chrome disappear; the reader goes edge-to-edge
+   and the video takes the entire screen. The fs slim bar below (sibling
+   after the stage, never covered by the native video HWND) is the
+   fullscreen control surface — uosc was removed in round 13, the app's
+   own UI is the only one in both modes. */
+body.player-fullscreen #titlebar,
+body.player-fullscreen #sidebar { display: none; }
+/* Manga/light-novel reader fullscreen (window fullscreen + app chrome
+   hidden; the reader bar stays so Back / Exit fullscreen remain reachable). */
+body.reader-fullscreen #titlebar,
+body.reader-fullscreen #sidebar { display: none; }
+#view-reader.reader-fullscreen { position: fixed; inset: 0; z-index: 50; display: flex; flex-direction: column; }
+.player-stage { position: relative; }
+/* Seekbar hover preview (Thumbfast): fixed-position popup above the seekbar. */
+.pl-thumb { position: fixed; z-index: 60; pointer-events: none; transform: translateX(-50%);
+  background: var(--bg-2); border: 1px solid var(--border); border-radius: 8px; padding: 4px;
+  box-shadow: var(--shadow); line-height: 0; }
+.pl-thumb img { display: block; width: 220px; height: 130px; object-fit: cover; border-radius: 5px; }
+/* Fixed-size placeholder while the Thumbfast render is in flight: the
+   popup (and therefore the window-region cutout over the video) always
+   has its final size, so the thumbnail never appears cropped. */
+.pl-thumb .pl-thumb-box { display: block; width: 220px; height: 130px; border-radius: 5px; background: var(--panel-2); }
+.pl-thumb .pl-thumb-time { text-align: center; font-size: 11px; line-height: 1.5; color: var(--text); font-variant-numeric: tabular-nums; }
+/* "Downloaded" pill on the series page: a button opening the delete menu. */
+button.tag.ok.dl-pill-btn { cursor: pointer; font: inherit; font-size: 10.5px; font-weight: 700; border: none; }
+button.tag.ok.dl-pill-btn:hover { filter: brightness(1.15); }
+body.player-fullscreen #view-reader.player-fullscreen { inset: 0; padding: 0; }
+#view-reader.player-fullscreen { position: fixed; inset: 0; z-index: 50; display: flex; flex-direction: column; }
+#view-reader.player-fullscreen .reader-bar.player-bar,
+#view-reader.player-fullscreen .player-chrome,
+#view-reader.player-fullscreen #pl-skip { display: none !important; }
+#view-reader.player-fullscreen .reader-progressbar { display: none; }
+#view-reader.player-fullscreen .player-stage { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+#view-reader.player-fullscreen .player-host { position: absolute; inset: 0; }
+/* Fullscreen slim bar: the guaranteed-visible HTML affordance. It is a
+   SIBLING after .player-stage in the reader's flex column (never inside
+   the stage, whose fullscreen .player-host is inset:0 under the native
+   video HWND raised HWND_TOP — anything inside the stage is covered),
+   so it always gets its own reserved strip and stays clickable:
+   Back, play/pause, seek, time, Exit fullscreen. It collapses to a 3px
+   progress sliver a few seconds after the last mouse move; moving the
+   mouse revives it. (uosc removed round 13 — this bar plus the windowed
+   chrome are the only player UI.) */
+.player-fs-bar { display: none; }
+#view-reader.player-fullscreen .player-fs-bar { display: flex; align-items: center; gap: 10px; padding: 8px 14px;
+  background: var(--bg-2); border-top: 1px solid var(--border); color: var(--text); flex: 0 0 auto; }
+#view-reader.player-fullscreen .player-fs-bar.fs-dim { padding: 2px 14px; }
+#view-reader.player-fullscreen .player-fs-bar.fs-dim .fs-bar-row { display: none; }
+#view-reader.player-fullscreen .player-fs-bar .fs-bar-row { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; }
+.player-fs-bar .fs-seek { flex: 1; min-width: 80px; height: 20px; accent-color: var(--accent); cursor: pointer; }
+.player-fs-bar .fs-vol { color: var(--muted); font-weight: 600; flex: 0 0 auto; }
+.player-fs-bar .fs-vol input[type="range"] { width: 90px; height: 18px; accent-color: var(--accent); cursor: pointer; }
+/* Windowed player chrome: slim bar, prominent seekbar. */
+.player-chrome { padding: 8px 12px; gap: 8px; }
+.player-chrome #pl-seek { height: 22px; accent-color: var(--accent); cursor: pointer; }
+.player-chrome #pl-vol { height: 18px; accent-color: var(--accent); cursor: pointer; }
+.player-chrome .btn.small { padding: 4px 9px; }
+.reader-bar.player-bar { padding: 8px 12px; }
+/* RTL paged mode: the bar fills from the right edge (reading starts right). */
+.reader-progressbar.rtl > div { margin-left: auto; }
+
+/* ---------- settings ---------- */
+/* Settings layout: own context menu (section list) pinned left, sections
+   scroll in the right pane. The nav is sticky within the view's scroll. */
+.settings-layout { display: flex; gap: 18px; align-items: flex-start; }
+.settings-nav { flex: 0 0 210px; width: 210px; position: sticky; top: 0; align-self: flex-start;
+  max-height: calc(100vh - 150px); overflow-y: auto; display: flex; flex-direction: column; gap: 3px;
+  background: var(--bg-2); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px; }
+.settings-nav-search { margin-bottom: 8px; }
+.settings-nav-search input { width: 100%; }
+.settings-nav-item { display: flex; align-items: center; gap: 9px; width: 100%; padding: 8px 10px;
+  border-radius: 9px; border: 1px solid transparent; background: transparent; color: var(--muted);
+  font-size: 13px; font-weight: 600; text-align: left; transition: background .15s, color .15s; }
+.settings-nav-item:hover { background: var(--panel); color: var(--text); }
+.settings-nav-item.active { background: var(--gold-soft); color: var(--text); border-color: var(--gold-nav-border); }
+.settings-nav-item .n { margin-left: auto; font-size: 11px; color: var(--faint); font-weight: 600; }
+.settings-nav-empty { color: var(--faint); font-size: 12.5px; padding: 8px 10px; }
+.settings-main { flex: 1; min-width: 0; }
+.set-section { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 20px 22px; margin-bottom: 16px; scroll-margin-top: 14px; }
+.set-section.set-hidden { display: none; }
+.set-section.set-flash { outline: 2px solid var(--accent); outline-offset: 2px; }
+.set-section h2 { font-size: 16px; font-weight: 700; margin-bottom: 4px; display: flex; align-items: center; gap: 8px; }
+.set-section .hint { color: var(--muted); font-size: 12.5px; line-height: 1.55; margin-bottom: 14px; }
+.field { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
+.field label { min-width: 150px; color: var(--muted); font-size: 13px; font-weight: 600; }
+.field input[type="text"], .field input[type="password"] { flex: 1; min-width: 200px; max-width: 420px; }
+.nav-row { position: relative; display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 10px; }
+.nav-row:hover { background: var(--panel-2); }
+.nav-row .grow { flex: 1; display: flex; align-items: center; gap: 10px; font-weight: 600; }
+/* Settings → Sidebar: drag to reorder (grip handle on the left). */
+.nav-row.dragging { opacity: .45; }
+/* Drop indicator: thin gold-gradient line across the row, tapering to
+   points at both ends (clip-path) with the gradient fading at the tips. */
+.nav-row.drop-before::after, .nav-row.drop-after::after {
+  content: ""; position: absolute; left: 6px; right: 6px; height: 2px;
+  background: linear-gradient(90deg, transparent 0%, #f9e79f 10%, #d4af37 50%, #b8860b 90%, transparent 100%);
+  clip-path: polygon(0 50%, 6% 0, 94% 0, 100% 50%, 94% 100%, 6% 100%);
+  pointer-events: none; }
+.nav-row.drop-before::after { top: -1px; }
+.nav-row.drop-after::after { bottom: -1px; }
+.nav-grip { display: inline-flex; align-items: center; color: var(--faint); cursor: grab; flex: 0 0 auto; padding: 4px 6px; border-radius: 6px; touch-action: none; }
+.nav-grip .ic { width: 20px; height: 20px; }
+.nav-grip:hover { color: var(--text); }
+.nav-grip:active { cursor: grabbing; }
+.nav-row[draggable="true"] { cursor: grab; }
+.code { font-family: ui-monospace, Consolas, monospace; font-size: 12px; color: var(--muted); word-break: break-all; }
+/* Keybind capture rows (Settings → Keybinds): label takes the room, buttons stay compact. */
+.keybind-row { align-items: flex-start; }
+.keybind-row > label { flex: 1; min-width: 220px; }
+.keybind-row > .btn { flex: 0 0 auto; min-width: 132px; justify-content: center; }
+/* Settings → Sync: QR pairing code (SVG scales losslessly). */
+.sync-qr { background: #fff; padding: 10px; border-radius: 10px; line-height: 0; flex: 0 0 auto; }
+.sync-qr svg { width: 172px; height: 172px; display: block; }
+/* Custom colour scheme pickers (Settings → Appearance): colour wheel +
+   hex / RGB / HSL fields, kept in sync. Height matches text inputs. */
+.color-field { align-items: flex-start; }
+/* Colour wheel: a design-system swatch button opening a compact in-app
+   picker popover (.color-pop below) — never the oversized native dialog.
+   Aligned with the labelled Hex/RGB/HSL inputs beside it. */
+.color-swatch-btn { width: 44px; height: 34px; padding: 0; border: 1px solid var(--border); border-radius: 10px;
+  cursor: pointer; flex: 0 0 auto; margin-top: 16px; transition: border-color .15s, box-shadow .15s; }
+.color-swatch-btn:hover { border-color: var(--accent-2); }
+.color-swatch-btn:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--panel-2); outline: none; }
+/* In-app colour picker popover: compact (232px), menu-styled with the design
+   tokens — saturation/value square + rainbow hue bar. */
+.color-pop { position: fixed; z-index: 70; width: 232px; background: var(--bg-2); border: 1px solid var(--border);
+  border-radius: 14px; box-shadow: var(--shadow); padding: 12px; animation: fadeIn .12s ease; }
+.color-pop-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px;
+  font-size: 12.5px; font-weight: 600; color: var(--text); }
+.color-pop-hex { color: var(--muted); text-transform: lowercase; }
+.color-sv { position: relative; height: 120px; border-radius: 10px; border: 1px solid var(--border); cursor: crosshair; touch-action: none; }
+.color-sv-thumb { position: absolute; width: 14px; height: 14px; margin: -7px 0 0 -7px; border-radius: 50%;
+  border: 2px solid #fff; box-shadow: 0 1px 4px rgba(0,0,0,.5); pointer-events: none; }
+.color-hue { position: relative; height: 12px; margin-top: 10px; border-radius: 999px; border: 1px solid var(--border);
+  background: linear-gradient(90deg, #f00 0%, #ff0 17%, #0f0 33%, #0ff 50%, #00f 67%, #f0f 83%, #f00 100%);
+  cursor: ew-resize; touch-action: none; }
+.color-hue-thumb { position: absolute; top: 50%; width: 14px; height: 14px; margin: -7px 0 0 -7px; border-radius: 50%;
+  border: 2px solid #fff; box-shadow: 0 1px 4px rgba(0,0,0,.5); pointer-events: none; }
+.color-pop-foot { display: flex; justify-content: flex-end; margin-top: 12px; }
+.color-hex { width: 92px; font-family: ui-monospace, Consolas, monospace; }
+/* Each input kind (Hex/RGB/HSL) is labelled ABOVE its boxes. */
+.color-kind-wrap { display: inline-flex; flex-direction: column; gap: 2px; }
+.color-kind { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .6px; color: var(--faint); line-height: 1.2; }
+.color-kind-inputs { display: inline-flex; gap: 4px; align-items: center; }
+.color-kind-inputs input { width: 52px; text-align: center; }
+.color-kind-inputs input.color-hex { width: 92px; text-align: left; }
+.color-rgb, .color-hsl { display: inline-flex; gap: 4px; align-items: center; }
+.color-rgb input, .color-hsl input { width: 52px; text-align: center; }
+/* Saved custom-scheme presets. */
+.scheme-preset-list { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.scheme-preset { display: inline-flex; align-items: center; gap: 8px; padding: 6px 8px 6px 12px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--panel); font-size: 12.5px; font-weight: 600; }
+.scheme-preset-dots { display: inline-flex; gap: 3px; }
+.scheme-dot { width: 12px; height: 12px; border-radius: 50%; border: 1px solid var(--border); display: inline-block; }
+.scheme-preset-name { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.scheme-preview { display: flex; flex-wrap: wrap; gap: 8px 14px; margin: 4px 0 12px; }
+.scheme-swatch { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+.scheme-swatch-chip { width: 18px; height: 18px; border-radius: 6px; border: 1px solid var(--border); display: inline-block; flex: 0 0 auto; }
+
+
+/* ---------- stats ---------- */
+.stat-grid { display: grid; grid-template-columns: repeat(auto-fill,minmax(200px,1fr)); gap: 14px; }
+.stat-card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 20px; }
+.stat-card .num { font-size: 30px; font-weight: 800; letter-spacing: -.5px; color: var(--accent); }
+.stat-card.gold .num { background: var(--gold); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.stat-card .lbl { color: var(--muted); font-size: 12.5px; margin-top: 4px; }
+.ring-wrap { display: flex; align-items: center; gap: 22px; margin-top: 18px; background: var(--panel);
+  border: 1px solid var(--border); border-radius: var(--radius); padding: 20px 22px; }
+
+/* ---------- modals & toasts ---------- */
+.modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,.7);
+  display: flex; align-items: center; justify-content: center; z-index: 50; animation: fadeIn .15s; }
+.modal { width: min(640px, 92vw); max-height: 86vh; display: flex; flex-direction: column;
+  background: var(--bg-2); border: 1px solid var(--border); border-radius: 18px; box-shadow: var(--shadow); overflow: hidden; }
+.modal-head { display: flex; align-items: center; gap: 10px; padding: 18px 22px 12px; }
+.modal-head h2 { font-size: 18px; font-weight: 750; flex: 1; }
+.modal-body { padding: 4px 22px 18px; overflow-y: auto; color: var(--muted); font-size: 13.5px; line-height: 1.6; }
+.modal-body .row { border-top: 1px solid var(--border); }
+.modal-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 14px 22px; border-top: 1px solid var(--border); }
+#toast-root { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); z-index: 80;
+  display: flex; flex-direction: column; gap: 8px; align-items: center; pointer-events: none; }
+.toast { pointer-events: auto; display: flex; align-items: center; gap: 12px; max-width: min(640px, 90vw);
+  background: var(--bg-2); border: 1px solid var(--border); color: var(--text); border-radius: 12px;
+  padding: 12px 16px; font-size: 13.5px; box-shadow: var(--shadow); animation: toastIn .2s ease; }
+.toast.err { border-color: rgba(248,113,113,.5); }
+@keyframes toastIn { from { opacity: 0; transform: translateY(8px); } }
+.toast.out { opacity: 0; transition: opacity .3s; }
+.menu { position: absolute; z-index: 60; min-width: 210px; background: var(--bg-2); border: 1px solid var(--border);
+  border-radius: 12px; box-shadow: var(--shadow); padding: 6px; }
+.menu button.item { display: flex; width: 100%; align-items: center; gap: 9px; padding: 9px 11px; border-radius: 8px;
+  background: none; border: none; color: var(--text); font-size: 13px; text-align: left; }
+.menu button.item:hover { background: var(--panel-2); }
+/* Library sort dropdown: direction arrow pinned to the right edge. */
+.menu button.item .sort-dir { margin-left: auto; color: var(--gold-text); display: inline-flex; align-items: center; padding-left: 18px; }
+.menu button.item .sort-dir .ic { width: 16px; height: 16px; }
+/* Fixed-width sort button: widest label + arrow, so the toolbar never
+   reflows when the selection changes. */
+#lib-sort { width: 210px; min-width: 210px; justify-content: flex-start; }
+#lib-sort .sort-arrow { margin-left: auto; display: inline-flex; align-items: center; }
+#lib-sort .sort-arrow .ic { width: 16px; height: 16px; }
+.menu button.item.sort-selected { background: var(--gold-soft); }
+.menu button.item.danger { color: #fca5a5; }
+.menu .sep { height: 1px; background: var(--border); margin: 5px 4px; }
+.lock-icon { font-size: 56px; margin-bottom: 16px; }
+.spin-row { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 13px; }
+@media (prefers-reduced-motion: reduce) { * { animation-duration: .01ms !important; transition-duration: .01ms !important; } }
+
+@keyframes pulse { 50% { opacity: .35; } }

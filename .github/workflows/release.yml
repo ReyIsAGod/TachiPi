@@ -1,0 +1,243 @@
+name: Release
+
+# Automated releases. Two ways to cut one:
+#   1. Actions -> "Release" -> Run workflow, pick patch/minor (or type a version):
+#      bumps Cargo.toml + Cargo.lock, commits, tags vX.Y.Z — the tag build below
+#      then compiles and publishes the GitHub Release.
+#   2. Push a version tag (e.g. v0.3.0) whose number matches Cargo.toml: builds
+#      the Windows binary and publishes it on one release.
+#
+# Windows-only: macOS/Linux builds were discontinued after v1.2.5 (older
+# releases stay published). No macOS/Linux legs run here anymore; the
+# platform code paths in the tree are kept but produce no future artifacts.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump (ignored when version override is set)"
+        type: choice
+        options: [patch, minor]
+        default: minor
+        required: true
+      version:
+        description: "Explicit version override, e.g. 0.3.0 (leave empty to bump)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+# Tags are unique, so group runs by ref. NEVER cancel a tag build in
+# progress: queue tag runs instead (a re-pushed tag must not cancel a build
+# already running); still cancel superseded branch/workflow_dispatch runs.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  tag:
+    name: Bump + tag
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute next version
+        id: v
+        shell: pwsh
+        env:
+          BUMP: ${{ inputs.bump }}
+          OVERRIDE: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cur = (Select-String -Path src-tauri/Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
+          $override = ($env:OVERRIDE -replace '[\s]', '')
+          if ($override) {
+            $next = $override.TrimStart('v')
+            if ($next -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw "Version must be numeric X.Y.Z (got $next)" }
+          } else {
+            $parts = $cur -split '\.'
+            $major = [int]$parts[0]; $minor = [int]$parts[1]; $patch = [int]$parts[2]
+            if ($env:BUMP -eq 'minor') { $minor++; $patch = 0 } else { $patch++ }
+            $next = "$major.$minor.$patch"
+          }
+          "tag=v$next" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Bumping $cur -> $next"
+
+      - name: Bump Cargo.toml + Cargo.lock and commit
+        shell: pwsh
+        env:
+          TAG: ${{ steps.v.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:TAG.TrimStart('v')
+          (Get-Content src-tauri/Cargo.toml) -replace '^version = ".*"', "version = `"$ver`"" | Set-Content src-tauri/Cargo.toml
+          # The root-package entry in Cargo.lock must move with it, or every
+          # `--locked` build leg aborts ("cannot update the lock file").
+          $lock = Get-Content src-tauri/Cargo.lock
+          $done = $false
+          for ($i = 0; $i -lt $lock.Count; $i++) {
+            if (-not $done -and $lock[$i] -match '^name = "tachipi"$') {
+              for ($j = $i + 1; $j -lt $lock.Count; $j++) {
+                if ($lock[$j] -match '^version = ') { $lock[$j] = "version = `"$ver`""; $done = $true; break }
+              }
+            }
+          }
+          $lock | Set-Content src-tauri/Cargo.lock
+          foreach ($f in 'src-tauri/tauri.conf.json', 'package.json') {
+            (Get-Content $f) -replace '"version": ".*"', "`"version`": `"$ver`"" | Set-Content $f
+          }
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/tauri.conf.json package.json
+          git commit -m "Release $env:TAG"
+          if ($LASTEXITCODE -ne 0) { Write-Host "Nothing to commit (version already at $ver)" }
+          git tag $env:TAG
+          git push origin HEAD:master
+          git push origin $env:TAG
+
+  build:
+    name: ${{ matrix.label }}
+    needs: tag
+    if: ${{ always() && (github.event_name == 'push' || needs.tag.result == 'success') }}
+    strategy:
+      fail-fast: false
+      # Windows-only since v1.2.5+: no Linux/macOS legs (see header note).
+      matrix:
+        include:
+          - label: Windows x64
+            runner: windows-latest
+            archive_name: windows-x64.zip
+            binary_name: tachipi.exe
+            shell: pwsh
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && needs.tag.outputs.tag || github.ref_name }}
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Verify Cargo.toml version matches the tag
+        if: matrix.shell == 'pwsh'
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ needs.tag.outputs.tag }}" } else { "${{ github.ref_name }}" }
+          $ver = $tag.TrimStart('v')
+          $cargo = (Select-String -Path src-tauri/Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
+          if ($cargo -ne $ver) { throw "Cargo.toml version $cargo does not match tag $tag - bump Cargo.toml first (or use workflow_dispatch)" }
+          Write-Host "Version $ver OK"
+
+      - name: Set up Node (Tauri CLI)
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install frontend deps
+        run: npm install --ignore-scripts
+
+      - name: Build release binary
+        working-directory: src-tauri
+        run: cargo build --release --locked ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
+
+      - name: Install Inno Setup (Windows installer)
+        if: matrix.shell == 'pwsh'
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+
+      - name: Package Windows installer (+ portable zip)
+        if: matrix.shell == 'pwsh'
+        shell: pwsh
+        env:
+          ARCHIVE_NAME: ${{ matrix.archive_name }}
+          BINARY_NAME: ${{ matrix.binary_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ needs.tag.outputs.tag }}" } else { "${{ github.ref_name }}" }
+          $version = $tag.TrimStart('v')
+          $archiveBase = $env:ARCHIVE_NAME -replace '\.zip$', ''
+          $stage = "dist/stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          # (Windows builds are native: no --target, binary at src-tauri/target/release/)
+          # The Tauri binary is named after the Cargo package ("tachipi").
+          $srcBin = "src-tauri/target/release/$env:BINARY_NAME"
+          if (-not (Test-Path $srcBin)) { throw "Build binary not found at $srcBin - cargo build output: $(Get-ChildItem src-tauri/target/release -Filter '*.exe' -ErrorAction SilentlyContinue | ForEach-Object Name | Out-String)" }
+          Copy-Item $srcBin "$stage/TachiPi.exe"
+          Copy-Item README.md $stage/
+          $portableStage = "dist/TachiPi-$version-$archiveBase"
+          New-Item -ItemType Directory -Force -Path $portableStage | Out-Null
+          Copy-Item "$stage/*" $portableStage/
+          Compress-Archive -Path "$portableStage/*" -DestinationPath "TachiPi-$version-$env:ARCHIVE_NAME"
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" packaging/windows/TachiPi.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with $LASTEXITCODE" }
+          # The installer must land at the repo root (OutputDir=..\.. in the .iss),
+          # where the upload-artifact patterns look for it.
+          $setupExe = "TachiPi-$version-windows-x64-setup.exe"
+          if (-not (Test-Path $setupExe)) { throw "Installer $setupExe not produced at repo root - ISCC output dir misconfigured" }
+          Get-ChildItem "TachiPi-$version-windows-x64*" | ForEach-Object { Get-FileHash $_.FullName -Algorithm SHA256 | Format-List }
+
+      # (Linux .deb / macOS .pkg packaging removed with the Windows-only
+      # cut; packaging/linux + packaging/macos sources stay in-tree.)
+      - name: Upload platform archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.label }}
+          path: |
+            TachiPi-*-${{ matrix.archive_name }}
+            TachiPi-*-windows-x64-setup.exe
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    # NOTE: do NOT add `tag` to needs — on a plain tag push that job is
+    # skipped, and a skipped needed job stops publish from ever running
+    # (this is what silently killed the first v1.2.5 attempt). Resolve the
+    # tag from the ref instead.
+    needs: build
+    # Publish if the matrix finished (even if one leg flaked): a partial
+    # release beats none. fail_on_unmatched_files below still guarantees
+    # that what we ship matched real files.
+    if: ${{ always() && needs.build.result != 'cancelled' }}
+    permissions:
+      contents: write
+    runs-on: windows-latest
+    steps:
+      - name: Resolve release tag
+        id: reltag
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $tag = "${{ needs.tag.outputs.tag }}"
+          } else {
+            $tag = "${{ github.ref_name }}"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Publishing release $tag"
+
+      - name: Download all platform archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.reltag.outputs.tag }}
+          name: TachiPi ${{ steps.reltag.outputs.tag }}
+          files: release-assets/TachiPi-*
+          fail_on_unmatched_files: true
+          generate_release_notes: true

@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>TachiPi</title>
+<link rel="icon" type="image/png" href="app-icon.png" />
+<link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+<div id="app">
+  <!-- custom titlebar (frameless window) -->
+  <header id="titlebar">
+    <div class="tb-left">
+      <button id="sidebar-toggle" class="tb-btn" title="Toggle sidebar" aria-label="Toggle sidebar">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9.5" y1="4" x2="9.5" y2="20"/></svg>
+      </button>
+      <div class="tb-brand">
+        <span class="tb-logo"><img class="tb-icon" src="app-icon.png" alt="" aria-hidden="true" draggable="false" /></span>
+        <span class="tb-name">TachiPi</span>
+        <span id="tb-version" class="tb-version"></span>
+      </div>
+    </div>
+    <div class="tb-drag" data-tauri-drag-region></div>
+    <div class="tb-controls">
+      <button id="win-min" class="tb-btn" title="Minimize" aria-label="Minimize"><svg class="ic ic-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 11H5v2h14v-2z"/></svg></button>
+      <button id="win-max" class="tb-btn" title="Restore down / maximize (the app always opens maximized)" aria-label="Toggle maximized"><svg class="ic ic-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 5H5v14h14V5zm-2 12H7V7h10v10z"/></svg></button>
+      <button id="win-close" class="tb-btn tb-close" title="Close" aria-label="Close"><svg class="ic ic-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg></button>
+    </div>
+  </header>
+
+  <div id="shell">
+    <!-- collapsible sidebar -->
+    <aside id="sidebar" aria-label="Main navigation">
+      <nav id="nav"></nav>
+      <div class="side-foot" id="side-foot">
+        <div id="server-pill" class="server-pill" title="Extension server status"></div>
+      </div>
+    </aside>
+
+    <main id="main">
+      <section id="view-library" class="view"></section>
+      <section id="view-recents" class="view"></section>
+      <section id="view-history" class="view"></section>
+      <section id="view-browse" class="view"></section>
+      <section id="view-downloads" class="view"></section>
+      <section id="view-stats" class="view"></section>
+      <section id="view-hidden" class="view"></section>
+      <section id="view-settings" class="view"></section>
+      <section id="view-manga" class="view"></section>
+      <section id="view-reader" class="view"></section>
+    </main>
+  </div>
+</div>
+
+<!-- modals + toasts -->
+<div id="modal-root"></div>
+<div id="toast-root" aria-live="polite"></div>
+
+<!-- shared gold gradient for bookmark glyphs / stats ring (referenced as url(#goldGrad)) -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+<linearGradient id="goldGrad" x1="0" y1="0" x2="1" y2="1">
+  <stop offset="0%" stop-color="#f9e79f"/><stop offset="35%" stop-color="#f1d27a"/>
+  <stop offset="60%" stop-color="#d4af37"/><stop offset="82%" stop-color="#b8860b"/>
+  <stop offset="100%" stop-color="#f3d67b"/>
+</linearGradient>
+</defs></svg>
+<script src="app.js"></script>
+</body>
+</html>

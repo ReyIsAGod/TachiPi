@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: cargo test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Tauri build prerequisites (frontendDist must exist)
+        run: npm ci --ignore-scripts || npm install --ignore-scripts
+      - run: cargo test --manifest-path src-tauri/Cargo.toml --locked

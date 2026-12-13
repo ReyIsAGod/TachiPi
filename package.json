@@ -1,0 +1,15 @@
+{
+  "name": "tachipi",
+  "private": true,
+  "version": "1.3.0",
+  "description": "TachiPi Tauri frontend (vanilla HTML/CSS/JS, no bundler)",
+  "license": "MPL-2.0",
+  "scripts": {
+    "dev": "npx --yes serve ui -l 1420",
+    "build": "node -e \"console.log('no frontend build step')\"",
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
+  }
+}
