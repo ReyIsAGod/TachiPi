@@ -415,9 +415,19 @@ fn run_episode_ffmpeg(ffmpeg: &Path, video: &crate::source::VideoEntry, out: &Pa
     // a few times covers transient blips; the demuxer then skips the hole
     // instead of aborting the whole episode with "Invalid data".
     cmd.arg("-seg_max_retry").arg("5");
-    for (k, v) in &video.headers {
-        cmd.arg("-headers").arg(format!("{k}: {v}\r\n"));
+    // All headers in ONE `-headers` argument. ffmpeg's string options are
+    // last-one-wins: passing `-headers` per header silently dropped every
+    // header except the last (Anikage sends Referer + User-Agent; only the
+    // UA reached bakayaro → 403 on every attempt while curl/mpv, which send
+    // both, worked). Verified live against og.bakayaro.live.
+    if !video.headers.is_empty() {
+        let joined: String = video.headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+        cmd.arg("-headers").arg(joined);
     }
+    // Bound any single read/write stall (proxy/CDN hang) so a wedged segment
+    // fails the attempt instead of sitting forever — the queue would
+    // otherwise never advance and the job looks "restarting"/frozen.
+    cmd.arg("-rw_timeout").arg("60000000");
     // Extension-supplied ffmpeg args (Aniyomi `ffmpegStreamArgs`/`ffmpegVideoArgs`), filtered:
     // never let them override the input/output path or inject filters. These are
     // INPUT-side too — `-c:s srt` etc. belong before `-i` here; output-only flags
@@ -434,10 +444,13 @@ fn run_episode_ffmpeg(ffmpeg: &Path, video: &crate::source::VideoEntry, out: &Pa
             cmd.arg("-c").arg("copy");
         }
         EpisodeCodecMode::AudioReencode => {
-            cmd.arg("-c:v").arg("copy").arg("-c:a").arg("aac").arg("-b:a").arg("160k").arg("-c:s").arg("copy");
+            // `-copyts` off (default) + `make_zero` re-anchors timestamps after
+            // the demuxer's skipped-segment holes; without it the muxer can die
+            // with "Invalid argument" mid-file (seen on MissAV proxies).
+            cmd.arg("-c:v").arg("copy").arg("-c:a").arg("aac").arg("-b:a").arg("160k").arg("-c:s").arg("copy").arg("-avoid_negative_ts").arg("make_zero");
         }
         EpisodeCodecMode::FullReencode => {
-            cmd.arg("-c:v").arg("libx264").arg("-preset").arg("veryfast").arg("-crf").arg("18").arg("-c:a").arg("aac").arg("-b:a").arg("160k").arg("-c:s").arg("copy");
+            cmd.arg("-c:v").arg("libx264").arg("-preset").arg("veryfast").arg("-crf").arg("18").arg("-c:a").arg("aac").arg("-b:a").arg("160k").arg("-c:s").arg("copy").arg("-avoid_negative_ts").arg("make_zero");
         }
     }
     cmd.arg("-progress").arg("pipe:2").arg(out);
