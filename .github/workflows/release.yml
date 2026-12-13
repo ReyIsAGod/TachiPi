@@ -124,7 +124,7 @@ jobs:
   # `matrix` context, so filtering must happen here, before fan-out).
   prepare:
     name: Prepare matrix
-    if: ${{ github.event_name == 'push' || inputs.platforms == 'macos' || needs.tag.result == 'success' }}
+    if: ${{ always() && (github.event_name == 'push' || inputs.platforms == 'macos' || needs.tag.result == 'success') }}
     needs: tag
     runs-on: ubuntu-latest
     outputs:
