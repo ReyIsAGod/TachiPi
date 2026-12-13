@@ -230,13 +230,19 @@ pub fn chapter_dtos(state: &AppState, manga_id: i64, downloaded: &HashSet<i64>) 
                 match j.state.as_str() {
                     "failed" => d.queued = Some("failed".into()),
                     "running" => {
-                        // Every kind shows MB (never % / page counts).
+                        // Anime + novels show MB; manga shows page counts.
+                        let done = j.prog.done.load(AO::SeqCst);
+                        let total = j.prog.total.load(AO::SeqCst);
                         let bd = j.prog.bytes_done.load(AO::SeqCst);
                         let bt = j.prog.bytes_total.load(AO::SeqCst);
-                        d.progress = Some(if bd > 0 || bt > 0 {
-                            downloads::format_mb_progress(bd, bt)
-                        } else if j.src.is_text() {
-                            "Preparing…".into()
+                        d.progress = Some(if j.src.is_video() || j.src.is_text() {
+                            if bd > 0 || bt > 0 {
+                                downloads::format_mb_progress(bd, bt)
+                            } else {
+                                "Preparing…".into()
+                            }
+                        } else if total > 0 {
+                            format!("{done}/{total}")
                         } else {
                             "Fetching pages…".into()
                         });
@@ -349,15 +355,21 @@ pub async fn refresh_manga(state: State<'_, Arc<S>>, id: i64, with_cover: bool) 
     run_blocking(move || {
         let m = st.db().manga(id).ok_or_else(|| anyhow::anyhow!("series not found"))?;
         let src = st.source(&m.source).ok_or_else(|| anyhow::anyhow!("source not available"))?;
-        let (e, _) = if with_cover {
-            logic::refresh_meta_title(&*src, &m.key, &m.title, m.cover.clone())?
-        } else {
-            (src.details(&m.key)?, false)
-        };
+        // Heal a dead/crashing key by title on both paths (the cover
+        // download inside refresh_meta_title is best-effort).
+        let _ = with_cover;
+        let (e, _) = logic::refresh_meta_title(&*src, &m.key, &m.title, m.cover.clone())?;
         apply_details(&st, id, &e);
-        // refresh chapters too (details refresh in the old app fetched both)
-        let chs = src.chapters(&e.key)?;
-        let _ = st.db().save_chapters(id, &chs);
+        // Refresh chapters too (details refresh in the old app fetched
+        // both) — best-effort: a crashing episode fetch (e.g. extension
+        // "lateinit url" bug) must not fail the whole refresh or leave
+        // the series page stuck; keep whatever episodes are already saved.
+        match src.chapters(&e.key) {
+            Ok(chs) => {
+                let _ = st.db().save_chapters(id, &chs);
+            }
+            Err(_) => {}
+        }
         Ok(())
     })
     .await

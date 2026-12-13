@@ -290,6 +290,65 @@ pub fn download_text_chapter(html: &str, mdir: &Path, dirname: &str, prog: &Prog
 }
 
 /// Downloads one anime episode with ffmpeg into `<mdir>/<dirname>_tmp/episode.mkv`, then rename into place.
+/// Parse a whole-number bitrate ("1498 kb/s", "8 Mb/s", "1200kbits/s")
+/// out of ffmpeg stderr/banner text; bits-per-second, 0 = none found.
+fn parse_bitrate_bps(text: &str) -> f64 {
+    const UNITS: &[(&str, f64)] = &[
+        ("gbps", 1_000_000_000.0),
+        ("gb/s", 1_000_000_000.0),
+        ("mbps", 1_000_000.0),
+        ("mb/s", 1_000_000.0),
+        ("kbps", 1_000.0),
+        ("kb/s", 1_000.0),
+        ("bps", 1.0),
+        ("gbit/s", 1_000_000_000.0),
+        ("mbit/s", 1_000_000.0),
+        ("kbit/s", 1_000.0),
+        ("bit/s", 1.0),
+    ];
+    let low = text.to_lowercase();
+    for (unit, mult) in UNITS {
+        let mut from = 0usize;
+        while let Some(pos) = low[from..].find(unit) {
+            let at = from + pos;
+            // walk back over the number (" 1498.5 kb/s"), allowing a
+            // space between the number and the unit
+            let mut end = at;
+            while end > 0 && low.as_bytes()[end - 1] == b' ' {
+                end -= 1;
+            }
+            let mut start = end;
+            while start > 0 && matches!(low.as_bytes()[start - 1], b'0'..=b'9' | b'.') {
+                start -= 1;
+            }
+            if start < end {
+                if let Ok(n) = low[start..end].trim().parse::<f64>() {
+                    if n > 0.0 {
+                        return n * mult;
+                    }
+                }
+            }
+            from = at + unit.len();
+        }
+    }
+    0.0
+}
+
+/// Estimated total episode size in bytes from ffmpeg's input banner
+/// (duration × overall bitrate). 0 = unknown. The estimate is only a
+/// display total; the byte-growth fallback in `download_episode` refines
+/// it once muxing is under way.
+fn episode_total_estimate(duration_us: f64, banner: &str) -> u64 {
+    if duration_us <= 0.0 {
+        return 0;
+    }
+    let bps = parse_bitrate_bps(banner);
+    if bps <= 0.0 {
+        return 0;
+    }
+    ((duration_us / 1_000_000.0) * bps / 8.0) as u64
+}
+
 pub fn download_episode(ffmpeg: &Path, video: &crate::source::VideoEntry, mdir: &Path, dirname: &str, prog: &Progress) -> Result<()> {
     prog.total.store(100, AO::SeqCst);
     prog.done.store(0, AO::SeqCst);
@@ -309,7 +368,9 @@ pub fn download_episode(ffmpeg: &Path, video: &crate::source::VideoEntry, mdir: 
         // track URLs/headers so a retried job still ends up with sidecars.
         let _ = download_subtitle_sidecars(video, &tmp);
         prog.done.store(100, AO::SeqCst);
-        prog.bytes_done.store(out.metadata().map(|m| m.len()).unwrap_or(0), AO::SeqCst);
+        let existing = out.metadata().map(|m| m.len()).unwrap_or(0);
+        prog.bytes_done.store(existing, AO::SeqCst);
+        prog.bytes_total.store(existing, AO::SeqCst);
         let dest = mdir.join(dirname);
         if dest.exists() {
             std::fs::remove_dir_all(&dest)?;
@@ -350,18 +411,35 @@ pub fn download_episode(ffmpeg: &Path, video: &crate::source::VideoEntry, mdir: 
     // out_time_ms. Unknown (some HLS/DASH inputs) → keep the old slow
     // crawl so the bar still moves, capped below done.
     let mut duration_us: f64 = 0.0;
+    // Display-total estimation for streamed inputs (the API gives no
+    // Content-Length): seeded from the banner's duration × bitrate,
+    // then refined by extrapolating bytes-so-far over media-time-so-far
+    // (bytes_done × duration / out_time). Stored totals never shrink
+    // below bytes already written, so "120 / 300 MB" stays monotonic.
+    let mut banner = String::new();
+    let mut est_total: u64 = 0;
     for line in reader.lines() {
         if prog.cancel.load(AO::SeqCst) {
             let _ = child.kill();
             return Err(anyhow!("cancelled"));
         }
         let Ok(line) = line else { break };
+        if duration_us <= 0.0 && banner.len() < 64 * 1024 {
+            if !line.is_empty() {
+                banner.push_str(&line);
+                banner.push('\n');
+            }
+        }
         if duration_us <= 0.0 {
             if let Some(d) = line.split("Duration:").nth(1) {
                 let t = d.trim().split(',').next().unwrap_or("").trim();
                 let parts: Vec<f64> = t.split(':').filter_map(|p| p.parse().ok()).collect();
                 if parts.len() == 3 {
                     duration_us = ((parts[0] * 3600.0) + (parts[1] * 60.0) + parts[2]) * 1_000_000.0;
+                    est_total = episode_total_estimate(duration_us, &banner);
+                    if est_total > 0 {
+                        prog.bytes_total.store(est_total.max(last_bytes.get()), AO::SeqCst);
+                    }
                 }
             }
         }
@@ -378,6 +456,18 @@ pub fn download_episode(ffmpeg: &Path, video: &crate::source::VideoEntry, mdir: 
                 if duration_us > 0.0 {
                     let pct = ((us / duration_us) * 100.0) as usize;
                     last_pct = pct.clamp(last_pct, 99);
+                    // Refine the display total from actual muxed bytes:
+                    // bytes_done so far covers `us` of media time, so the
+                    // whole episode is bytes × duration / us. Keep it
+                    // monotonic and never below what's already downloaded.
+                    let done = last_bytes.get();
+                    if done > 0 && us > 0.0 {
+                        let extrapolated = (done as f64 * duration_us / us) as u64;
+                        if extrapolated > est_total {
+                            est_total = extrapolated;
+                        }
+                        prog.bytes_total.store(est_total.max(done), AO::SeqCst);
+                    }
                 } else {
                     last_pct = (last_pct + 1).min(97);
                 }
@@ -394,6 +484,7 @@ pub fn download_episode(ffmpeg: &Path, video: &crate::source::VideoEntry, mdir: 
     }
     prog.done.store(100, AO::SeqCst);
     prog.bytes_done.store(last_bytes.get(), AO::SeqCst);
+    prog.bytes_total.store(last_bytes.get(), AO::SeqCst);
     // Subtitle sidecars next to the video (Aniyomi downloads keep subs beside
     // the episode file so offline mpv picks them up by name/lang). Sent with
     // the video's headers + retries — header-less fetches 403 on gated CDNs
@@ -697,6 +788,20 @@ mod tests {
         let mut v = vec!["10.jpg", "2.jpg", "001.jpg"];
         v.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(v, ["001.jpg", "2.jpg", "10.jpg"]);
+    }
+
+    #[test]
+    fn ffmpeg_banner_bitrate_and_total_estimate() {
+        // Typical ffmpeg input banner (overall bitrate on the Duration line).
+        let banner = "Input #0, matroska,webm, from 'https://cdn.example/ep.mkv':\n  Duration: 00:24:27.08, start: 0.000000, bitrate: 1498 kb/s\n    Stream #0:0: Video: h264, 1920x1080, 1300 kb/s, 23.98 fps\n    Stream #0:1: Audio: aac, 48000 Hz, 128 kb/s\n";
+        let dur_us = (24.0 * 60.0 + 27.08) * 1_000_000.0; // 00:24:27.08 = 1467.08 s
+        let total = episode_total_estimate(dur_us, banner);
+        // 1467.08s × 1498 kb/s ÷ 8 ≈ 274.7 MB
+        assert!((274_000_000..276_000_000).contains(&total), "total={total}");
+        assert_eq!(parse_bitrate_bps("8 Mb/s"), 8_000_000.0);
+        assert_eq!(parse_bitrate_bps("no bitrate here"), 0.0);
+        assert_eq!(episode_total_estimate(0.0, banner), 0);
+        assert_eq!(episode_total_estimate(dur_us, "Duration: 00:24:27.08"), 0);
     }
 
     struct Fake(String);

@@ -1,14 +1,12 @@
 ﻿Complete each of the following tasks one by one and cross off each completed one. do not type how or why you fixed it. all you should do in this file is cross of completed tasks.
 
   
-- [x] i want anime/manga/light novel downloads to always show progress in MB not %
-- [x] On the very first launch of tachipi, install suwayomi by default, show the download progress to the user and thank them for their patience
-- [x] ...animekhor... Unsupported anime extension generation 14.0... — **Fixed (client):** pre-flight lib-16 generation check + friendly gql error mapping. (Lib-14 APK cannot run on the fork; needs a newer extension build.)
-- [x] ...anihq... Bad type on operand stack — **Fixed:** plain incompatible-extension message (newer build / server update suggested).
-- [x] ...anikoto... androidx/preference/PreferenceCategory — **Fixed:** plain AndroidX-Preference-missing message. (All three: fork limits surfaced as raw JVM stacks; TachiPi now explains, no double "failed to install" prefix.)
-- [x] Add a default quality selector for anime in reader/player defaults settings which control the global default quality for streaming and downloading. make 1080p the default.
-- [x] add per a quality selector on the anime series page to override the global default
-- [x] sometime anime player asks users to "Choose a server to play this episode:" to start playing, the app should choose the first server on screen without showing that to the user, if that fails, try the next one till all servers are tried. if all fail show that sources are not working
-- [x] "Exception while fetching data (/fetchAnimeAndEpisodes) : lateinit property url has not been initialized"
+- [x] download progress of anime doesnt show the total MB to be downloaded only how much has been downloaded, it should be (downloaded MB/total MB)
+- [x] manga should show (pages downloaded/ total pages)
+- [x] ...animekhor... Extension action failed: "eu.kanade.tachiyomi.animeextension.en.animekhor" targets Aniyomi format generation 14 (version 14.31) — the extension server supports extensions-lib 16 only, so this extension can't be installed. Look for a newer build of it in the repository.
+- [x] ...anihq... Extension action failed: "eu.kanade.tachiyomi.animeextension.en.anihq": This extension is incompatible with the extension server (its code uses instructions the server's loader rejects). It can't be installed on this server build — try a newer version of the extension, or update the extension server in Settings → Extension server.
+- [x] ...anikoto... Extension action failed: "eu.kanade.tachiyomi.animeextension.all.anikoto": This extension needs AndroidX Preference classes that the extension server doesn't provide, so it can't be installed here. Try a newer version of the extension, or update the extension server in Settings → Extension server.
+- [x] This source couldn't load this anime — one of its episodes has no playable URL yet (the extension returned it without one). Try another episode or a different source.
+- [x] This source couldn't load this anime — one of its episodes has no playable URL yet (the extension returned it without one). Try another episode or a different source.
 - [x] Once done test the app. If tests pass, commit changes, do not push or merge
 - [x] Run the app

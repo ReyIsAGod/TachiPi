@@ -1923,6 +1923,15 @@ async function loadStores() {
   try { S.stores = (await invoke("list_stores")) || []; } catch { S.stores = []; }
   return S.stores;
 }
+/* Extension install/update failures already arrive as plain, complete
+   sentences from the backend ("\"pkg\": This extension …", "\"pkg\" targets
+   Aniyomi format generation 14 …"). Don't bury them under a generic
+   "Extension action failed:" prefix; keep that prefix only for raw errors. */
+function plainExtensionError(err) {
+  const msg = String(err ?? "");
+  const plain = /targets Aniyomi format generation|This extension (is incompatible|needs|targets)|The source's site/.test(msg);
+  return plain ? msg : `Extension action failed: ${msg}`;
+}
 function extensionRowHtml(e) {
   return `
       <div class="row">
@@ -2012,7 +2021,7 @@ function bindExtensions(root) {
       const action = extBtn.dataset.ext, pkg = extBtn.dataset.pkg;
       S.extBusy.add(pkg); renderBrowse();
       try { await invoke("extension_action", { pkg, action }); toast(`Extension ${action}ed`); }
-      catch (err) { toast(`Extension action failed: ${err}`, { err: true }); }
+      catch (err) { toast(plainExtensionError(err), { err: true }); }
       S.extBusy.delete(pkg);
       await loadExts(); await loadSources(true); renderBrowse();
       return;
@@ -2081,18 +2090,21 @@ function renderGlobalHits(back, hits) {
 }
 
 /* ---- downloads view ---- */
-/* Every download (anime/manga/light novel) shows progress in MB — never
-   percentages or page counts. "87.4 / 312.0 MB" when the total size is
-   known (page Content-Lengths, novel HTML); just "87.4 MB" for streamed
-   video whose total isn't known up front. */
+/* Anime + light-novel downloads show MB ("87.4 / 312.0 MB"); manga shows
+   page counts ("4/20"). Never percentages. */
 function fmtMB(bytes) {
   return `${((Number(bytes) || 0) / 1048576).toFixed(1)} MB`;
 }
 function dlJobLabel(j) {
-  const bd = Number(j.bytesDone) || 0;
-  const bt = Number(j.bytesTotal) || 0;
-  if (bd > 0 || bt > 0) return bt > 0 ? `${fmtMB(bd).replace(/ MB$/, "")} / ${fmtMB(bt)}` : fmtMB(bd);
-  return j.kind === "text" ? "Preparing…" : "Fetching pages…";
+  if (j.kind === "video" || j.kind === "text") {
+    const bd = Number(j.bytesDone) || 0;
+    const bt = Number(j.bytesTotal) || 0;
+    if (bd > 0 || bt > 0) return bt > 0 ? `${fmtMB(bd).replace(/ MB$/, "")} / ${fmtMB(bt)}` : fmtMB(bd);
+    return "Preparing…";
+  }
+  // Manga (pages): the page list total is known once fetched.
+  if (j.total > 0) return `${j.done}/${j.total}`;
+  return "Fetching pages…";
 }
 /* Refresh only the running-count badge on the Downloads nav item, in place —
    the button node itself must survive download ticks so clicks always land
@@ -4388,7 +4400,7 @@ function bindAnimeButtons(root) {
       }
       toast(`Extension ${verbs[action] || action + "ed"}`);
     }
-    catch (e) { toast(`Extension action failed: ${e}`, { err: true }); }
+    catch (e) { toast(plainExtensionError(e), { err: true }); }
     S.animeBusy.delete(pkg);
     await loadAnimeExts(); await loadSources(true); renderBrowse();
   }));

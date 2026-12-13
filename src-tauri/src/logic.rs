@@ -103,10 +103,14 @@ pub fn refresh_meta_title(src: &dyn Source, key: &str, title: &str, current_cove
     let mut e = match src.details(key) {
         Ok(e) => e,
         Err(err) => {
-            // dead key: try to heal it by exact-title search before giving up
+            // dead key (or a detail fetch that crashes — e.g. an extension
+            // choking on an uninitialized episode URL): try to heal it by
+            // exact-title search before giving up. A same-key hit still
+            // refreshes the entry (its listing data may be complete when
+            // the detail fetch is not).
             if !title.trim().is_empty() {
                 if let Ok(Some(found)) = src.resolve_by_title(title) {
-                    if !found.key.is_empty() && found.key != key {
+                    if !found.key.is_empty() {
                         found
                     } else {
                         return Err(err);
@@ -541,6 +545,31 @@ mod tests {
         let (e, _) = refresh_meta_title(&DeadKey, "34", "Mushoku Tensei - Jobless Reincarnation", Some("http://127.0.0.1:4567/api/v1/manga/34/thumbnail".into())).unwrap();
         assert_eq!(e.key, "65"); // healed to the live key…
         assert_eq!(e.cover.as_deref(), Some("http://127.0.0.1:4567/api/v1/manga/65/thumbnail")); // …and its cover
+    }
+
+    /// Extension detail fetch crashes ("lateinit property url …") but the
+    /// series is still reachable by title search with the SAME key: the
+    /// refresh must succeed from the listing entry instead of failing.
+    struct CrashingDetails;
+    impl Source for CrashingDetails {
+        fn popular(&self, _: u32) -> Result<Listing> { unimplemented!() }
+        fn latest(&self, _: u32) -> Result<Listing> { unimplemented!() }
+        fn search(&self, _: &str, _: u32) -> Result<Listing> { unimplemented!() }
+        fn details(&self, _: &str) -> Result<MangaEntry> {
+            Err(anyhow::anyhow!("This source couldn't load this anime — one of its episodes has no playable URL yet (the extension returned it without one). Try another episode or a different source."))
+        }
+        fn resolve_by_title(&self, title: &str) -> anyhow::Result<Option<MangaEntry>> {
+            Ok(Some(MangaEntry { key: "42".into(), title: title.into(), ..Default::default() }))
+        }
+        fn chapters(&self, _: &str) -> Result<Vec<ChapterEntry>> { unimplemented!() }
+        fn pages(&self, _: &str, _: &str) -> Result<Vec<String>> { unimplemented!() }
+    }
+
+    #[test]
+    fn refresh_meta_heals_crashing_details_by_title() {
+        let (e, _) = refresh_meta_title(&CrashingDetails, "42", "Some Anime", Some("old-cover".into())).unwrap();
+        assert_eq!(e.key, "42"); // same key, refreshed from the listing hit
+        assert_eq!(e.cover.as_deref(), Some("old-cover")); // old cover kept
     }
 }
 

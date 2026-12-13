@@ -623,18 +623,18 @@ let proc = null;
     S.categories = []; S.bookmarkedOnly = false; S.chapterQuery = '';
     renderManga();
     const pctOk = document.body.textContent.includes('42% watched');
-    // 4)+6) downloads: MB labels for every kind (never % / page counts),
-    // and the nav button survives in-place ticks (same DOM node = click lands).
+    // 4)+6) downloads: anime shows MB with a TOTAL, manga shows page
+    // counts, novels show MB; never percentages. Nav button survives ticks.
     S.downloads = { jobs: [
-      { id: 1, mangaTitle: 'Anime Show', chapterName: 'Ep 2', state: 'running', done: 37, total: 100, frac: 0.37, kind: 'video', bytesDone: 87.4 * 1048576, bytesTotal: 0 },
+      { id: 1, mangaTitle: 'Anime Show', chapterName: 'Ep 2', state: 'running', done: 37, total: 100, frac: 0.37, kind: 'video', bytesDone: 87.4 * 1048576, bytesTotal: 274.7 * 1048576 },
       { id: 2, mangaTitle: 'Manga One', chapterName: 'Ch 3', state: 'running', done: 4, total: 20, frac: 0.2, kind: 'pages', bytesDone: 5.2 * 1048576, bytesTotal: 26.0 * 1048576 },
       { id: 3, mangaTitle: 'Novel One', chapterName: 'Ch 1', state: 'running', done: 0, total: 1, frac: 0, kind: 'text', bytesDone: 0.3 * 1048576, bytesTotal: 0.8 * 1048576 },
     ], paused: false, dlDir: '' };
     S.tab = 'downloads'; S.manga = null; S.reader = null;
     renderDownloads();
     const dlHtml = document.querySelector('#view-downloads').textContent;
-    const pctLabelOk = dlHtml.includes('87.4 MB') && dlHtml.includes('5.2 / 26.0 MB') && dlHtml.includes('0.3 / 0.8 MB')
-      && !dlHtml.includes('37%') && !dlHtml.includes('4/20 pages');
+    const pctLabelOk = dlHtml.includes('87.4 / 274.7 MB') && dlHtml.includes('4/20') && dlHtml.includes('0.3 / 0.8 MB')
+      && !dlHtml.includes('37%') && !dlHtml.includes('5.2 / 26.0 MB');
     renderNav();
     const navBtn = document.querySelector('#nav [data-tab="downloads"]');
     const navBefore = navBtn;
@@ -642,7 +642,7 @@ let proc = null;
     const navAfter = document.querySelector('#nav [data-tab="downloads"]');
     S.downloads.jobs[0] = { ...S.downloads.jobs[0], bytesDone: 92.0 * 1048576 };
     const inPlaceOk = updateDownloadsInPlace() === true
-      && document.querySelector('[data-dl-text]').textContent === '92.0 MB';
+      && document.querySelector('[data-dl-text]').textContent === '92.0 / 274.7 MB';
     // Filler badge + preview thumb on the series page (Aniyomi metadata).
     S.chapters = [{ id: 92, name: 'Episode 92', read: false, lastPage: 0, bookmark: false, progressSecs: 0, durationSecs: 0, filler: true, previewUrl: 'https://img.example/p.jpg', downloaded: false }];
     S.manga = { id: 9, title: 'Anime Show', kind: 'anime', source: 'anime:1', favorite: true, categoryId: 0, autoDownload: true };
@@ -691,7 +691,7 @@ let proc = null;
   check("aniyomi player: servers auto-tried silently (no picker), then quality + OP skip", todoFix.pickerShown && todoFix.pickerNoPlay && todoFix.qualityShown && todoFix.skipShown, JSON.stringify(todoFix));
   check("anime metadata: FILLER badge + preview thumbnail", todoFix.fillerOk === true, JSON.stringify(todoFix));
   check("anime tab: watched % from progressSecs/durationSecs", todoFix.pctOk === true, JSON.stringify(todoFix));
-  check("downloads: every kind shows MB progress (never % / page counts)", todoFix.pctLabelOk === true, JSON.stringify(todoFix));
+  check("downloads: anime MB with total, manga page counts, novels MB (never %)", todoFix.pctLabelOk === true, JSON.stringify(todoFix));
   check("downloads tick: nav button node survives (clicks land), rows update in place", todoFix.navSameNode === true && todoFix.inPlaceOk === true, JSON.stringify(todoFix));
   check("fullscreen: slim bar (back/pause/seek/vol/skip/episodes/exit, no progress sliver) hidden windowed, shown as sibling-after-stage", todoFix.fsBarPresent === true && todoFix.fsBarWindowedHidden === true && todoFix.fsShown === true && todoFix.fsInFlow === true && todoFix.fsExitShown === true, JSON.stringify(todoFix));
   check("anime player: no top progress bar in windowed mode (bottom seek only)", todoFix.noTopProgress === true, JSON.stringify(todoFix));
