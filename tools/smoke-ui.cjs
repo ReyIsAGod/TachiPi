@@ -78,7 +78,7 @@ let proc = null;
       sections: document.querySelectorAll('.set-section[data-set-section]').length,
     };
   })()`);
-  check("settings: context menu + search + sections", set1.settingsActive && set1.navPresent && set1.searchPresent && set1.layout && set1.navCount >= 11 && set1.sections >= 12, JSON.stringify(set1));
+  check("settings: context menu + search + sections", set1.settingsActive && set1.navPresent && set1.searchPresent && set1.layout && set1.navCount >= 11 && set1.sections >= 11, JSON.stringify(set1));
   const scrollRes = await evaluate(cdp, `(async () => {
     const btn = document.querySelector('[data-set-nav="keybinds"]');
     if (!btn) return { ok: false, why: 'no keybinds nav item' };
@@ -273,13 +273,282 @@ let proc = null;
     return { ok: true, lClicks, rClicks };
   })()`);
   check("LTR: ArrowRight = next (right zone), ArrowLeft = back", ltr.ok && ltr.rClicks === 1 && ltr.lClicks === 1, JSON.stringify(ltr));
+  const kinds = await evaluate(cdp, `(async () => {
+    // libFiltered() is the unit under test; renderLibrary() re-fetches and
+    // would replace these fixtures with the real (empty) library.
+    const orig = invoke;
+    const patched = async (cmd, args) => {
+      if (cmd === 'get_library') return [
+        { id: 1, title: 'Manga One', unread: 1, categoryId: 0, kind: 'manga' },
+        { id: 2, title: 'Novel One', unread: 2, categoryId: 0, kind: 'novel' },
+        { id: 3, title: 'Anime One', unread: 0, categoryId: 0, kind: 'anime' },
+      ];
+      if (cmd === 'get_categories') return [];
+      return orig(cmd, args);
+    };
+    eval('invoke = patched');
+    S.categories = [];
+    S.libQuery = ''; S.libCat = 0; S.onlyUnread = false; S.libKind = 'manga';
+    await renderLibrary();
+    eval('invoke = orig');
+    const pills = [...document.querySelectorAll('[data-lib-kind]')].map(b => b.dataset.libKind + ':' + (b.classList.contains('on') ? 'on' : 'off'));
+    const mangaCards = document.querySelectorAll('#lib-body .card').length;
+    // Drive via the state setter + body re-render (click handlers re-render and
+    // first re-fetch the real library, which would clobber the fixtures).
+    S.libKind = 'novel'; renderLibraryBodyOnly();
+    const novelCards = document.querySelectorAll('#lib-body .card').length;
+    const novelOn = !!document.querySelector('[data-lib-kind="novel"]');
+    S.libKind = 'anime'; renderLibraryBodyOnly();
+    const animeCards = document.querySelectorAll('#lib-body .card').length;
+    S.libKind = 'manga'; renderLibraryBodyOnly();
+    return { pills, mangaCards, novelCards, novelOn, animeCards, kind: S.libKind };
+  })()`);
+  check("library: kind pills default to Manga and filter the shared grid", kinds.pills.join('|') === 'manga:on|novel:off|anime:off' && kinds.mangaCards === 1 && kinds.novelCards === 1 && kinds.animeCards === 1, JSON.stringify(kinds));
+  // Todo.md #3 regressions: REAL pill clicks (not state poking) must switch
+  // kind + landing shelf, including with per-kind default shelves present —
+  // the production shape (manga@0, novel@1, anime@2) that the fixture above
+  // (all on shelf 0) didn't cover.
+  const pillClicks = await evaluate(cdp, `(async () => {
+    const orig = invoke;
+    const lib = [
+      { id: 1, title: 'Manga One', unread: 1, categoryId: 0, kind: 'manga' },
+      { id: 2, title: 'Novel One', unread: 2, categoryId: 1, kind: 'novel' },
+      { id: 3, title: 'Anime One', unread: 0, categoryId: 2, kind: 'anime' },
+    ];
+    const patched = async (cmd, args) => {
+      if (cmd === 'get_library') return lib;
+      if (cmd === 'get_categories') return [
+        { id: 1, name: 'Default Light Novels' },
+        { id: 2, name: 'Default Anime' },
+      ];
+      return orig(cmd, args);
+    };
+    eval('invoke = patched');
+    S.libQuery = ''; S.libCat = 0; S.onlyUnread = false; S.libKind = 'manga';
+    renderLibrary._kind = 'manga';
+    await renderLibrary();
+    const titles = () => [...document.querySelectorAll('#lib-body .card-title')].map(e => e.textContent);
+    const step = async (kind) => {
+      document.querySelector('[data-lib-kind="' + kind + '"]')?.click();
+      await new Promise(r => setTimeout(r, 500));
+      return { kind: S.libKind, cat: S.libCat, titles: titles(), on: document.querySelector('[data-lib-kind="' + kind + '"]')?.classList.contains('on') };
+    };
+    const toNovel = await step('novel');
+    const toAnime = await step('anime');
+    const toManga = await step('manga');
+    eval('invoke = orig');
+    return { toNovel, toAnime, toManga };
+  })()`);
+  check("library pills: real clicks switch kind+shelf manga->novel->anime->manga",
+    pillClicks.toNovel.kind === 'novel' && pillClicks.toNovel.cat === 1 && pillClicks.toNovel.titles.join('|') === 'Novel One' && pillClicks.toNovel.on === true
+    && pillClicks.toAnime.kind === 'anime' && pillClicks.toAnime.cat === 2 && pillClicks.toAnime.titles.join('|') === 'Anime One' && pillClicks.toAnime.on === true
+    && pillClicks.toManga.kind === 'manga' && pillClicks.toManga.cat === 0 && pillClicks.toManga.titles.join('|') === 'Manga One' && pillClicks.toManga.on === true,
+    JSON.stringify(pillClicks));
+  // Todo.md #2 regression: remove-from-library buttons must invoke the
+  // backend (both variants) and flip the series page to "Add to library".
+  const removeRes = await evaluate(cdp, `(async () => {
+    const orig = invoke;
+    const calls = [];
+    const patched = async (cmd, args) => {
+      calls.push(cmd);
+      if (cmd === 'remove_from_library') return null;
+      if (cmd === 'get_manga') return { manga: { id: 3, title: 'Anime One', favorite: false, kind: 'anime', categoryId: 2, genres: [] }, chapters: [], defaults: { mode: 'paged', rtl: false, dual: true }, novelDefaults: {} };
+      if (cmd === 'get_library') return [];
+      if (cmd === 'get_categories') return [];
+      return orig(cmd, args).catch(() => null);
+    };
+    eval('invoke = patched');
+    S.manga = { id: 3, title: 'Anime One', favorite: true, kind: 'anime', source: 'anime:4383278740715532790', categoryId: 2, genres: [], autoDownload: true };
+    S.chapters = []; S.categories = []; S.bookmarkedOnly = false; S.chapterQuery = '';
+    renderManga();
+    document.querySelector('#m-fav')?.click();
+    await new Promise(r => setTimeout(r, 200));
+    document.querySelector('.menu .item:last-child')?.click();
+    await new Promise(r => setTimeout(r, 200));
+    const boxShown = !!document.querySelector('#m-remove-keep');
+    document.querySelector('#m-remove-del')?.click();
+    await new Promise(r => setTimeout(r, 600));
+    const afterDel = document.body.textContent.includes('Add to library');
+    // Re-open (now not favorite) — go through keep-files path on a fresh favorite page.
+    S.manga = { id: 3, title: 'Anime One', favorite: true, kind: 'anime', source: 'anime:4383278740715532790', categoryId: 2, genres: [], autoDownload: true };
+    renderManga();
+    document.querySelector('#m-fav')?.click();
+    await new Promise(r => setTimeout(r, 200));
+    document.querySelector('.menu .item:last-child')?.click();
+    await new Promise(r => setTimeout(r, 200));
+    document.querySelector('#m-remove-keep')?.click();
+    await new Promise(r => setTimeout(r, 600));
+    const afterKeep = document.body.textContent.includes('Add to library');
+    eval('invoke = orig');
+    return { boxShown, afterDel, afterKeep, removes: calls.filter(c => c === 'remove_from_library').length };
+  })()`);
+  check("manga page: remove (delete + keep files) invokes backend and updates page",
+    removeRes.boxShown === true && removeRes.removes === 2 && removeRes.afterDel === true && removeRes.afterKeep === true, JSON.stringify(removeRes));
+  const novel = await evaluate(cdp, `(async () => {
+    const orig = invoke;
+    const longHtml = '<p>Hello novel world</p>' + '<p>' + ('Lorem ipsum dolor sit amet. '.repeat(30)) + '</p>'.repeat(60);
+    const patched = async (cmd, args) => {
+      if (cmd === 'get_novel_chapter') return { html: longHtml, downloaded: false };
+      if (cmd === 'set_chapter_progress') return null;
+      return orig(cmd, args);
+    };
+    eval('invoke = patched');
+    S.manga = { id: 2, title: 'Novel One', kind: 'novel', source: 'lnreader:test' };
+    S.chapters = [{ id: 21, name: 'Ch 1', read: false, lastPage: 0, bookmark: false }];
+    S.defaults = { mode: 'paged', rtl: false, dual: false };
+    S.novelDefaults = { fontSize: 19, lineHeight: 1.75, width: 720 };
+    S.reader = null;
+    openReader(0);
+    for (let w = 0; w < 30; w++) {
+      await new Promise(r => setTimeout(r, 200));
+      if (document.querySelector('.novel-text')) break;
+    }
+    const art = document.querySelector('.novel-text');
+    const ok = !!art && art.textContent.includes('Hello novel world');
+    const hasModeSeg = !!document.querySelector('#rd-mode');
+    // Scroll probe: the stage must actually scroll (overflow computed, heights
+    // sane) and a wheel/scrollTop change must fire the saved progress path.
+    const stage = document.querySelector('#rd-stage');
+    const cs = stage ? getComputedStyle(stage) : null;
+    // Layout probe: the stage must start at/below the reader bar's bottom
+    // edge (flex column) — the old hard-coded top:52px overlapped a wrapped
+    // two-line bar and hid the top of the text.
+    const bar = document.querySelector('.reader-bar');
+    const stageTopOk = !!stage && !!bar && stage.getBoundingClientRect().top >= bar.getBoundingClientRect().bottom - 1;
+    const before = stage ? stage.scrollTop : -1;
+    let scrolled = false;
+    if (stage) {
+      stage.scrollTop = 600;
+      stage.dispatchEvent(new Event('scroll', { bubbles: true }));
+      await new Promise(r => setTimeout(r, 400));
+      scrolled = stage.scrollTop > 0;
+    }
+    eval('invoke = orig');
+    return {
+      ok, hasModeSeg: !!hasModeSeg, kind: S.reader && S.reader.kind,
+      hasStage: !!stage,
+      overflowY: cs ? cs.overflowY : '',
+      stageTopOk,
+      scrollH: stage ? stage.scrollHeight : 0,
+      clientH: stage ? stage.clientHeight : 0,
+      before, after: stage ? stage.scrollTop : -1, scrolled,
+      page: S.reader ? S.reader.page : null,
+    };
+  })()`);
+  check("novel reader: text renders, no paged/webtoon seg", novel.ok && !novel.hasModeSeg && novel.kind === 'novel', JSON.stringify(novel));
+  check("novel reader: stage scrolls (overflow auto, tall content, permille saved)", novel.hasStage && novel.overflowY === 'auto' && novel.scrollH > novel.clientH + 100 && novel.scrolled && novel.page > 0, JSON.stringify(novel));
+  check("novel reader: stage sits below the (possibly wrapped) bar, no overlap", novel.stageTopOk === true, JSON.stringify(novel));
+  // Anime now comes from the Aniyomi engine (replaces the old Jellyfin fields).
+  const animeUi = await evaluate(cdp, `(async () => {
+    const orig = invoke;
+    const patched = async (cmd, args) => {
+      if (cmd === 'anime_list_available_extensions') return [
+        { pkg: 'eu.kanade.tachiyomi.animeextension.all.test', name: 'TestAnime', lang: 'all', version: '1.0', nsfw: false, installed: true, hasUpdate: false, sources: [{ id: '123', name: 'Test Source', lang: 'en', baseUrl: 'https://example.com' }] },
+        { pkg: 'eu.kanade.tachiyomi.animeextension.all.other', name: 'OtherAnime', lang: 'all', version: '2.0', nsfw: false, installed: false, hasUpdate: false, sources: [{ id: '456', name: 'Other Source', lang: 'en', baseUrl: '' }] },
+      ];
+      if (cmd === 'anime_list_repositories') return [
+        { url: 'https://raw.githubusercontent.com/aniyomiorg/aniyomi-extensions/repo/index.min.json', enabled: true, name: 'Official Aniyomi', note: 'Archived official repo.', builtin: true },
+        { url: 'https://raw.githubusercontent.com/salmanbappi/extensions-repo/repo/index.min.json', enabled: false, name: 'Salmanbappi', note: 'English-heavy community catalog.', builtin: true },
+        { url: 'https://example.com/index.min.json', enabled: true, name: 'Custom repository', note: '', builtin: false },
+      ];
+      if (cmd === 'get_settings') return orig('get_settings', args).catch(() => ({}));
+      return orig(cmd, args);
+    };
+    eval('invoke = patched');
+    const prevEngine = S.engine;
+    S.engine = { state: 'running', installed: true, apksDir: 'C:\\\\x\\\\anime-exts', logPath: 'C:\\\\x\\\\engine.log' };
+    await renderSettings();
+    const sec = document.querySelector('#set-sec-anime');
+    const engBody = document.querySelector('#set-eng-body');
+    const engOk = !!sec && !!engBody && engBody.textContent.includes('Running');
+    const noJellyfinFields = !document.querySelector('#set-jellyfin-url,#set-jellyfin-key,#set-jellyfin-user,#set-jellyfin-save'); // kept for the return shape; Jellyfin fields now live in Extension servers (asserted below)
+    const serversGrouped = !!document.querySelector('#set-sec-server') && !!document.querySelector('#set-sec-lightnovels') && !!document.querySelector('#set-sec-anime') && !document.querySelector('[data-set-section="lightnovels"],[data-set-section="anime"]');
+    const updatesInAbout = !!document.querySelector('[data-set-section="about"] #set-check-updates') && !!document.querySelector('[data-set-section="about"] #set-updates-check') && !document.querySelector('[data-set-section="updates"]');
+    const hasEngInstallState = !!document.querySelector('#set-eng-stop,#set-eng-restart');
+    // Plug-and-play catalog: built-ins render name+note+tag with NO Remove;
+    // the custom row keeps Remove. Only ticked repos serve extensions.
+    const repoHost = document.querySelector('#set-anime-repos');
+    const repoHtmlTxt = repoHost ? repoHost.textContent : '';
+    const catalogOk = repoHtmlTxt.includes('Official Aniyomi') && repoHtmlTxt.includes('OFFICIAL')
+      && repoHtmlTxt.includes('Salmanbappi') && repoHtmlTxt.includes('BUILT-IN')
+      && repoHtmlTxt.includes('Custom repository') && repoHtmlTxt.includes('only ticked repositories serve');
+    const catalogDelCount = repoHost ? (repoHost.innerHTML.match(/data-anime-repo-del=/g) || []).length : -1;
+    eval('invoke = orig');
+    S.engine = prevEngine;
+    S.tab = 'browse'; S.browseTab = 'extensions';
+    S.extCollapsed = new Set(); // expanded: this fixture asserts on rendered rows
+    S.animeExts = [{ pkg: 'eu.kanade.tachiyomi.animeextension.all.test', name: 'TestAnime', lang: 'all', version: '1.0', nsfw: false, installed: true, hasUpdate: false, sources: [{ id: '123', name: 'Test Source', lang: 'en', baseUrl: '' }] }];
+    const browse = (typeof extensionsHtml === 'function') ? extensionsHtml() : '';
+    const browseOk = browse.includes('Anime') && browse.includes('TestAnime') && browse.includes('Test Source');
+    // Each extension must be listed exactly once (kind groups only — the old
+    // duplicate LN/anime sections below the groups rendered them twice).
+    const testCount = (browse.match(/TestAnime/g) || []).length;
+    const singleListOk = testCount === 1;
+    // Sources tab: uninstall button only where extPkg is set.
+    S.sources = [
+      { id: 'mangadex', name: 'MangaDex', lang: 'en', latest: true, nsfw: false, extPkg: '' },
+      { id: 'anime:123', name: 'Test Source', lang: 'en', latest: true, nsfw: false, extPkg: 'eu.test.anime' },
+      { id: 'lnreader:novel1', name: 'Novel EN', lang: 'en', latest: true, nsfw: false, extPkg: 'novel1' },
+    ];
+    const srcHtml = sourcesHtml(S.sources, ['en']);
+    const uninstallOk = (srcHtml.match(/data-uninstall-src=/g) || []).length === 2 && srcHtml.includes('data-uninstall-src="anime:123"') && srcHtml.includes('data-uninstall-src="lnreader:novel1"');
+    // WebView switch present in engine settings.
+    const engHtml = engSettingsHtml({ state: 'running', installed: true, webviewOn: true, apksDir: 'x', logPath: 'y' });
+    const webviewOk = engHtml.includes('id="set-eng-webview"') && engHtml.includes('checked');
+    // Grouping: three collapsible kind groups, en/all only.
+    const prevExts = S.exts; const prevLn = S.lnPlugins; const prevAnime = S.animeExts; const prevColl = S.extCollapsed;
+    S.exts = [
+      { pkg: 'eu.kanade.tachiyomi.extension.en.test', name: 'Comic EN', lang: 'en', version: '1', installed: true, hasUpdate: false, obsolete: false, nsfw: false },
+      { pkg: 'eu.kanade.tachiyomi.extension.ja.test', name: 'Comic JA', lang: 'ja', version: '1', installed: false, hasUpdate: false, obsolete: false, nsfw: false },
+    ];
+    S.lnPlugins = [
+      { id: 'novel1', name: 'Novel EN', lang: 'English', version: '1', installed: true, hasUpdate: false, iconUrl: '' },
+      { id: 'novel2', name: 'Novel JA', lang: 'Japanese', version: '1', installed: false, hasUpdate: false, iconUrl: '' },
+    ];
+    S.animeExts = [{ pkg: 'eu.kanade.tachiyomi.animeextension.all.test', name: 'Anime ALL', lang: 'all', version: '1', nsfw: false, installed: false, hasUpdate: false, sources: [{ id: '9', name: 'SrcAll', lang: 'all', baseUrl: '' }] }];
+    S.extCollapsed = new Set();
+    const grp = extensionsHtml();
+    const groupsOk = grp.includes('>Comics<') || grp.includes('Comics') && grp.includes('Light novels') && grp.includes('Anime (') || (grp.includes('Comics') && grp.includes('Light novels') && grp.includes('Anime'));
+    const toggles = (grp.match(/data-ext-toggle=/g) || []).length;
+    const showsEN = grp.includes('Comic EN') && grp.includes('Novel EN') && grp.includes('Anime ALL');
+    const hidesJA = !grp.includes('Comic JA') && !grp.includes('Novel JA');
+    S.extCollapsed = new Set(['anime']);
+    const grp2 = extensionsHtml();
+    const collapseOk = grp2.includes('data-ext-toggle="anime"') && !grp2.includes('Anime ALL');
+    S.exts = prevExts; S.lnPlugins = prevLn; S.animeExts = prevAnime; S.extCollapsed = prevColl;
+    return { engOk, noJellyfinFields, serversGrouped, updatesInAbout, hasEngInstallState, browseOk, secFound: !!sec, groupsOk, toggles, showsEN, hidesJA, collapseOk, uninstallOk, webviewOk, singleListOk, catalogOk, catalogDelCount };
+  })()`);
+  // Hybrid architecture (anime.md): Jellyfin stays as the native source
+  // alongside the Aniyomi engine, so its fields remain in Settings.
+  check("anime UI: engine in Settings, Jellyfin removed, ext listed in Browse", animeUi.engOk && animeUi.hasEngInstallState && animeUi.browseOk && animeUi.noJellyfinFields === true, JSON.stringify(animeUi));
+  check("settings regroup: LN+Anime inside Extension servers, Updates inside About", animeUi.serversGrouped === true && animeUi.updatesInAbout === true, JSON.stringify(animeUi));
+  check("extensions tab: each extension listed exactly once (kind groups only)", animeUi.singleListOk === true, JSON.stringify(animeUi));
+  check("extensions tab: Comics/Light novels/Anime collapsible groups, en+all only", animeUi.groupsOk && animeUi.toggles >= 3 && animeUi.showsEN && animeUi.hidesJA && animeUi.collapseOk, JSON.stringify(animeUi));
+  check("sources tab: uninstall button only for uninstallable sources; engine webview switch present", animeUi.uninstallOk && animeUi.webviewOk, JSON.stringify(animeUi));
+  check("settings anime catalog: built-ins named/tagged without Remove, custom removable, only-ticked-serve copy", animeUi.catalogOk === true && animeUi.catalogDelCount === 1, JSON.stringify(animeUi));
+  // Regression: binders re-run on every watcher tick; repeated binding must
+  // not stack handlers (one click = one install + one toast).
+  const bindOnceRes = await evaluate(cdp, `(() => {
+    let clicks = 0;
+    const btn = document.createElement('button');
+    const handler = () => { clicks++; };
+    bindOnce(btn, 'click', handler, 'boundOnce');
+    bindOnce(btn, 'click', handler, 'boundOnce');
+    bindOnce(btn, 'click', handler, 'boundOnce');
+    btn.click();
+    const toastsBefore = document.querySelectorAll('#toast-root .toast').length;
+    toast('dup-check'); toast('dup-check'); toast('dup-check');
+    const toastsAfter = document.querySelectorAll('#toast-root .toast').length;
+    return { clicks, toastsBefore, toastsAfter };
+  })()`);
+  check("binders: repeated bind + identical toasts do not stack", bindOnceRes.clicks === 1 && bindOnceRes.toastsAfter === bindOnceRes.toastsBefore + 1, JSON.stringify(bindOnceRes));
   const cont = await evaluate(cdp, `(async () => {
     S.library = [
       { id: 7, title: 'Unread Series', unread: 3, categoryId: 0 },
       { id: 8, title: 'Finished Series', unread: 0, categoryId: 0 },
     ];
     S.categories = [];
-    S.libQuery = ''; S.libCat = 0; S.onlyUnread = false;
+    S.libQuery = ''; S.libCat = 0; S.onlyUnread = false; S.libKind = 'manga';
     await renderLibrary();
     const btns = document.querySelectorAll('.continue-btn');
     const finished = document.querySelector('.card[data-id="8"] .continue-btn');
@@ -307,6 +576,305 @@ let proc = null;
   })()`);
   check("manga page: no duplicate bookmark glyph beside chapter title", bm.dup === 0, JSON.stringify(bm));
   check("manga page: Bookmarked only is a pill toggle (filters to bookmarked)", bm.isPill && bm.bmState === true && bm.onlyMarked === 1 && bm.onlyTotal === 1, JSON.stringify(bm));
+  // Todo.md regressions: anime player wiring, watched %, downloads labels,
+  // and nav clicks surviving download ticks.
+  const todoFix = await evaluate(cdp, `(async () => {
+    const orig = invoke;
+    const calls = [];
+    const patched = async (cmd, args) => {
+      calls.push(cmd);
+      if (cmd === 'player_open') return null;
+      if (cmd === 'player_set_bounds') return null;
+      if (cmd === 'set_episode_progress') return null;
+      if (cmd === 'get_episode_streams') return { hosters: [
+        { name: 'VidCloud', lazy: false, videos: [
+          { url: 'https://cdn.example/720.m3u8', title: '720p', resolution: 720, preferred: false, timestamps: [{ start: 0, end: 90, name: 'OP', kind: 'Opening' }] },
+          { url: 'https://cdn.example/1080.m3u8', title: '1080p', resolution: 1080, preferred: false, timestamps: [{ start: 0, end: 90, name: 'OP', kind: 'Opening' }] },
+        ]},
+        { name: 'StreamTape', lazy: true, videos: null },
+      ], downloaded: false, progressSecs: 0 };
+      if (cmd === 'get_hoster_videos') return [
+        { url: 'https://cdn.example/st-1080.m3u8', title: '1080p', resolution: 1080, preferred: true, timestamps: [] },
+      ];
+      if (cmd === 'player_toggle_fullscreen') return true;
+      if (cmd === 'player_pause' || cmd === 'player_seek') return null;
+      return orig(cmd, args).catch(() => null);
+    };
+    eval('invoke = patched');
+    // 1) openPlayer passes bounds + creates the host.
+    S.manga = { id: 9, title: 'Anime Show', kind: 'anime', source: 'anime:1' };
+    S.chapters = [{ id: 91, name: 'Episode 1', read: false, lastPage: 0, bookmark: false, progressSecs: 0, durationSecs: 0 }];
+    S.reader = null;
+    await openPlayer(0);
+    await new Promise(r => setTimeout(r, 300));
+    // Aniyomi flow: servers are tried silently in order — NO picker is
+    // shown; the first server plays directly (quality picker + skip remain).
+    const pickerShown = !document.querySelector('[data-pl-hoster="0"]') && !document.body.textContent.includes('Choose a server');
+    const pickerNoPlay = calls.includes('player_open');
+    await new Promise(r => setTimeout(r, 300));
+    const host = document.querySelector('#player-host');
+    const boundsOk = !!host && host.getBoundingClientRect().width > 16 && host.getBoundingClientRect().height > 16;
+    const openCalled = calls.includes('player_open');
+    const qualityShown = !!document.querySelector('[data-pl-quality]');
+    const skipShown = !!document.querySelector('#pl-skip');
+    // 3) watched-% rendering on the series page.
+    S.chapters = [{ id: 91, name: 'Episode 1', read: false, lastPage: 0, bookmark: false, progressSecs: 600, durationSecs: 1415, downloaded: false }];
+    S.manga = { id: 9, title: 'Anime Show', kind: 'anime', source: 'anime:1', favorite: true, categoryId: 0, autoDownload: true };
+    S.categories = []; S.bookmarkedOnly = false; S.chapterQuery = '';
+    renderManga();
+    const pctOk = document.body.textContent.includes('42% watched');
+    // 4)+6) downloads: MB labels for every kind (never % / page counts),
+    // and the nav button survives in-place ticks (same DOM node = click lands).
+    S.downloads = { jobs: [
+      { id: 1, mangaTitle: 'Anime Show', chapterName: 'Ep 2', state: 'running', done: 37, total: 100, frac: 0.37, kind: 'video', bytesDone: 87.4 * 1048576, bytesTotal: 0 },
+      { id: 2, mangaTitle: 'Manga One', chapterName: 'Ch 3', state: 'running', done: 4, total: 20, frac: 0.2, kind: 'pages', bytesDone: 5.2 * 1048576, bytesTotal: 26.0 * 1048576 },
+      { id: 3, mangaTitle: 'Novel One', chapterName: 'Ch 1', state: 'running', done: 0, total: 1, frac: 0, kind: 'text', bytesDone: 0.3 * 1048576, bytesTotal: 0.8 * 1048576 },
+    ], paused: false, dlDir: '' };
+    S.tab = 'downloads'; S.manga = null; S.reader = null;
+    renderDownloads();
+    const dlHtml = document.querySelector('#view-downloads').textContent;
+    const pctLabelOk = dlHtml.includes('87.4 MB') && dlHtml.includes('5.2 / 26.0 MB') && dlHtml.includes('0.3 / 0.8 MB')
+      && !dlHtml.includes('37%') && !dlHtml.includes('4/20 pages');
+    renderNav();
+    const navBtn = document.querySelector('#nav [data-tab="downloads"]');
+    const navBefore = navBtn;
+    updateDownloadsBadge();
+    const navAfter = document.querySelector('#nav [data-tab="downloads"]');
+    S.downloads.jobs[0] = { ...S.downloads.jobs[0], bytesDone: 92.0 * 1048576 };
+    const inPlaceOk = updateDownloadsInPlace() === true
+      && document.querySelector('[data-dl-text]').textContent === '92.0 MB';
+    // Filler badge + preview thumb on the series page (Aniyomi metadata).
+    S.chapters = [{ id: 92, name: 'Episode 92', read: false, lastPage: 0, bookmark: false, progressSecs: 0, durationSecs: 0, filler: true, previewUrl: 'https://img.example/p.jpg', downloaded: false }];
+    S.manga = { id: 9, title: 'Anime Show', kind: 'anime', source: 'anime:1', favorite: true, categoryId: 0, autoDownload: true };
+    S.categories = []; S.bookmarkedOnly = false; S.chapterQuery = '';
+    renderManga();
+    const fillerOk = document.body.textContent.includes('FILLER') && !!document.querySelector('.ep-preview');
+    // Todo round 10 — (1) fullscreen slim bar: present in the player DOM,
+    // hidden in windowed mode, visible + in-flow (below the stage, never
+    // covered by the native video HWND) once fullscreen is on.
+    const fsBarPresent = !!document.querySelector('.player-fs-bar')
+      && !!document.querySelector('#fs-back') && !!document.querySelector('#fs-exit')
+      && !!document.querySelector('#fs-seek') && !!document.querySelector('#fs-playpause')
+      && !!document.querySelector('#fs-vol') && !!document.querySelector('#fs-back10')
+      && !!document.querySelector('#fs-fwd10') && !!document.querySelector('#fs-prevch')
+      && !!document.querySelector('#fs-nextch')
+      && !document.querySelector('#fs-progress-fill') && !document.querySelector('.fs-progress');
+    const fsBarWindowedHidden = fsBarPresent && getComputedStyle(document.querySelector('.player-fs-bar')).display === 'none';
+    // Re-open the player, then enter fullscreen via the real toggle.
+    S.chapters = [{ id: 91, name: 'Episode 1', read: false, lastPage: 0, bookmark: false, progressSecs: 0, durationSecs: 1415 }];
+    S.manga = { id: 9, title: 'Anime Show', kind: 'anime', source: 'anime:1', favorite: true, categoryId: 0, autoDownload: true };
+    S.reader = null; S.playerInfo = null;
+    await openPlayer(0);
+    await new Promise(r => setTimeout(r, 300));
+    await togglePlayerFullscreen(S.reader);
+    await new Promise(r => setTimeout(r, 300));
+    const fsBar = document.querySelector('.player-fs-bar');
+    const fsShown = !!fsBar && getComputedStyle(fsBar).display !== 'none'
+      && document.body.classList.contains('player-fullscreen')
+      && !!document.querySelector('#view-reader.player-fullscreen');
+    // Round 11: the bar must be a SIBLING after .player-stage (the stage's
+    // fullscreen .player-host is inset:0 under the native video HWND, so
+    // anything inside the stage is covered and unclickable).
+    const fsInFlow = !!fsBar && !!document.querySelector('#player-host')
+      && !document.querySelector('.player-stage')?.contains(fsBar)
+      && fsBar.parentElement === document.querySelector('#view-reader')
+      && (fsBar.compareDocumentPosition(document.querySelector('#player-host')) & Node.DOCUMENT_POSITION_PRECEDING) !== 0;
+    // Round 11: no top progress bar in the anime player.
+    const noTopProgress = !document.querySelector('#view-reader .reader-progressbar');
+    const fsExitShown = !!document.querySelector('#fs-exit') && /Exit fullscreen/.test(document.querySelector('#fs-exit').textContent);
+    await togglePlayerFullscreen(S.reader); // exit again for later tests
+    await new Promise(r => setTimeout(r, 200));
+    eval('invoke = orig');
+    return { boundsOk, openCalled, pctOk, pctLabelOk, navSameNode: navBefore === navAfter, inPlaceOk, pickerShown, pickerNoPlay, qualityShown, skipShown, fillerOk, fsBarPresent, fsBarWindowedHidden, fsShown, fsInFlow, fsExitShown, noTopProgress };
+  })()`);
+  check("player: openPlayer passes bounds and renders host", todoFix.openCalled && todoFix.boundsOk, JSON.stringify(todoFix));
+  check("aniyomi player: servers auto-tried silently (no picker), then quality + OP skip", todoFix.pickerShown && todoFix.pickerNoPlay && todoFix.qualityShown && todoFix.skipShown, JSON.stringify(todoFix));
+  check("anime metadata: FILLER badge + preview thumbnail", todoFix.fillerOk === true, JSON.stringify(todoFix));
+  check("anime tab: watched % from progressSecs/durationSecs", todoFix.pctOk === true, JSON.stringify(todoFix));
+  check("downloads: every kind shows MB progress (never % / page counts)", todoFix.pctLabelOk === true, JSON.stringify(todoFix));
+  check("downloads tick: nav button node survives (clicks land), rows update in place", todoFix.navSameNode === true && todoFix.inPlaceOk === true, JSON.stringify(todoFix));
+  check("fullscreen: slim bar (back/pause/seek/vol/skip/episodes/exit, no progress sliver) hidden windowed, shown as sibling-after-stage", todoFix.fsBarPresent === true && todoFix.fsBarWindowedHidden === true && todoFix.fsShown === true && todoFix.fsInFlow === true && todoFix.fsExitShown === true, JSON.stringify(todoFix));
+  check("anime player: no top progress bar in windowed mode (bottom seek only)", todoFix.noTopProgress === true, JSON.stringify(todoFix));
+  // Todo.md (new) regressions:
+  //  #1 installed anime sources visible in Sources, badged needsServer
+  //  #2 Extensions tab opens collapsed + lazy-loads per group on expand
+  //  #3 legacy-key anime series page explains instead of bare "No chapters."
+  //  #4 Settings anime description reworded
+  const todo2 = await evaluate(cdp, `(async () => {
+    // #1: needsServer source listed, badged, banner explains, no open button.
+    const prevSources = S.sources;
+    S.sources = [
+      { id: 'mangadex', name: 'MangaDex', lang: 'en', latest: true, nsfw: false, extPkg: '' },
+      { id: 'anime:4383278740715532790', name: 'AniWave (Unoriginal)', lang: 'en', latest: true, nsfw: false, extPkg: 'eu.test.aniwave', needsServer: true },
+    ];
+    const needsHtml = sourcesHtml(S.sources, ['en'], S.sources);
+    const needsShown = needsHtml.includes('AniWave (Unoriginal)') && needsHtml.includes('needs server') && needsHtml.includes('data-needs-server="anime:4383278740715532790"') && !needsHtml.includes('data-open-src="anime:');
+    const bannerOk = needsHtml.includes('Anime sources installed');
+    S.sources = prevSources;
+    // #2: default state collapsed; expanding comics loads only comics data.
+    const orig = invoke;
+    const calls = [];
+    const patched = async (cmd, args) => {
+      calls.push(cmd);
+      if (cmd === 'list_extensions') return [{ pkg: 'eu.test.comic', name: 'Comic EN', lang: 'en', version: '1', installed: true, hasUpdate: false, obsolete: false, nsfw: false }];
+      if (cmd === 'ln_list_available_plugins') return [{ id: 'novel1', name: 'Novel EN', lang: 'English', version: '1', installed: false, hasUpdate: false }];
+      if (cmd === 'ln_list_repositories') return [];
+      if (cmd === 'anime_list_available_extensions') return [{ pkg: 'eu.test.anime', name: 'Anime EN', lang: 'en', version: '1', nsfw: false, installed: false, hasUpdate: false, sources: [{ id: '9', name: 'Src', lang: 'en', baseUrl: '' }] }];
+      if (cmd === 'anime_list_repositories') return [];
+      if (cmd === 'list_stores') return [];
+      return orig(cmd, args).catch(() => null);
+    };
+    eval('invoke = patched');
+    const prevColl2 = S.extCollapsed, prevLoaded = S.extLoaded;
+    const prevExts2 = S.exts, prevLn2 = S.lnPlugins, prevAnime2 = S.animeExts;
+    S.extCollapsed = new Set(['comics', 'novels', 'anime']);
+    S.extLoaded = { comics: false, novels: false, anime: false };
+    S.exts = []; S.lnPlugins = []; S.animeExts = [];
+    S.tab = 'browse'; S.browseTab = 'extensions'; S.curSource = null;
+    const t0 = Date.now();
+    renderBrowse();
+    const openMs = Date.now() - t0;
+    const collapsedOk = [...document.querySelectorAll('[data-ext-toggle]')].every(b => b.classList.contains('collapsed') && b.getAttribute('aria-expanded') === 'false');
+    // bindExtensions fires one background list_stores fetch — that's fine;
+    // the point is no comics/LN/anime data fetch blocks opening the tab.
+    const noFetchOnOpen = !calls.includes('list_extensions') && !calls.includes('ln_list_available_plugins') && !calls.includes('anime_list_available_extensions');
+    document.querySelector('[data-ext-toggle="comics"]')?.click();
+    await new Promise(r => setTimeout(r, 700));
+    const comicsLoaded = calls.includes('list_extensions') && !calls.includes('ln_list_available_plugins') && !calls.includes('anime_list_available_extensions');
+    const comicsShown = document.body.textContent.includes('Comic EN');
+    document.querySelector('[data-ext-toggle="anime"]')?.click();
+    await new Promise(r => setTimeout(r, 700));
+    const animeLoaded = calls.includes('anime_list_available_extensions') && !calls.includes('ln_list_available_plugins');
+    const animeShown = document.body.textContent.includes('Anime EN');
+    S.extCollapsed = prevColl2; S.extLoaded = prevLoaded;
+    S.exts = prevExts2; S.lnPlugins = prevLn2; S.animeExts = prevAnime2;
+    eval('invoke = orig');
+    // #3: anime with no episodes yet (first open): plain "No episodes yet"
+    // + a Load episodes button — NOT the old "no anime host" server copy
+    // (that message was the Todo.md bug). Manga-only chrome must also be
+    // absent on the anime page (mark-all / reader / auto-download / search /
+    // count), while the Asc/Desc sort toggle is present.
+    S.manga = { id: 26, title: 'One Piece', kind: 'anime', source: 'anime:4383278740715532790', key: '/watch/one-piece-odmau#1642', favorite: true, categoryId: 2, genres: [], autoDownload: true };
+    S.chapters = []; S.categories = []; S.bookmarkedOnly = false; S.chapterQuery = ''; S.chapterAsc = false;
+    renderManga();
+    const legacyTxt = document.querySelector('#m-chapters')?.textContent || '';
+    const mangaTxt = document.querySelector('#view-manga')?.textContent || '';
+    const legacyOk = legacyTxt.includes('No episodes yet')
+      && document.querySelector('#m-ch-fetch') != null
+      && !/no anime host/i.test(legacyTxt)
+      && !document.querySelector('#m-markall')
+      && document.querySelector('#m-ch-q') != null
+      && /0 episodes/.test(mangaTxt)
+      && document.querySelector('#m-autodl') != null
+      && !document.querySelector('#m-reader-reset')
+      && !/Paged \(defaults\)/.test(mangaTxt)
+      && document.querySelector('#m-ch-sort') != null
+      && /Desc/.test(document.querySelector('#m-ch-sort')?.textContent || '');
+    // Todo round 10 — checkbox FIRST in the auto-download cell (before the
+    // caption + text) with the themed design-system box.
+    const autodlCell = document.querySelector('#m-autodl')?.closest('.detail-cell');
+    const chkFirstOk = !!autodlCell
+      && autodlCell.querySelector(':scope > label.chk-first > input[type="checkbox"]#m-autodl') !== null
+      && /Auto-download/.test(autodlCell.textContent || '');
+    const chkThemed = (() => {
+      const inp = document.querySelector('#m-autodl');
+      if (!inp) return false;
+      const cs = getComputedStyle(inp);
+      return cs.appearance === 'none' && cs.borderTopWidth !== '0px' && cs.backgroundColor !== 'rgba(0, 0, 0, 0)';
+    })();
+    // Todo round 14 — per-series Sub/Dub toggle on the anime series page:
+    // Default/Sub/Dub/Auto segmented control in a detail cell; Default is
+    // active when no override is set, and the global hint is shown.
+    const audioSeg = document.querySelector('#m-audiopref');
+    const audioCellOk = !!audioSeg
+      && audioSeg.querySelectorAll('button').length === 4
+      && audioSeg.querySelector('button.active[data-mpref=""]') !== null
+      && /Audio/.test(audioSeg.closest('.detail-cell')?.textContent || '')
+      && /global:/.test(audioSeg.closest('.detail-cell')?.textContent || '');
+    // Todo round 16 — per-series quality toggle + global default quality
+    // (1080p): series cell first, global hint, and the JS picker honours
+    // the 1080p default (closest at-or-below, never the 4K above it).
+    const qualSeg = document.querySelector('#m-qualitypref');
+    const qualCellOk = !!qualSeg
+      && qualSeg.querySelectorAll('button').length === 7
+      && qualSeg.querySelector('button.active[data-mqpref=""]') !== null
+      && /Quality/.test(qualSeg.closest('.detail-cell')?.textContent || '')
+      && /global: 1080p/.test(qualSeg.closest('.detail-cell')?.textContent || '');
+    const pickList = [
+      { url: 'u4k', title: '2160p', resolution: 2160, preferred: false },
+      { url: 'u1080', title: '1080p', resolution: 1080, preferred: false },
+      { url: 'u720', title: '720p', resolution: 720, preferred: false },
+      { url: 'u480', title: '480p', resolution: 480, preferred: true },
+    ];
+    const pickOk = pickVideoBoth(pickList, 'auto', '1080')?.url === 'u1080'
+      && pickVideoBoth(pickList, 'auto', '720')?.url === 'u720'
+      && pickVideoBoth(pickList, 'auto', '360')?.url === 'u480'
+      && pickVideoBoth(pickList, 'auto', 'auto')?.url === 'u480'
+      && pickVideoBoth([{ url: 'a', title: 'Sub - 2160p', resolution: 0 }, { url: 'b', title: 'Sub - 720p', resolution: 0 }, { url: 'c', title: 'Dub - 1080p', resolution: 0 }], 'sub', '1080')?.url === 'b';
+    // Todo round 10 — explicit per-series sort persistence: toggling writes
+    // "asc"/"desc" strings (Desc is data, not absence), settleChapterSorts
+    // restores them, and a boot-time toggle is never clobbered.
+    const sortBtn = document.querySelector('#m-ch-sort');
+    sortBtn?.click();
+    const ascOk = /Asc/.test(sortBtn?.textContent || '') || /Asc/.test(document.querySelector('#m-ch-sort')?.textContent || '');
+    const sortStoredAsc = S.chapterSorts && S.chapterSorts['26'] === 'asc';
+    document.querySelector('#m-ch-sort')?.click();
+    const sortStoredDesc = S.chapterSorts && S.chapterSorts['26'] === 'desc';
+    // Restore from a settings payload (legacy true also reads as Asc).
+    // Reset the dirty flag first: this simulates a FRESH boot settling
+    // after app_meta, not the race exercised below.
+    S._chapterSortsDirty = false;
+    settleChapterSorts(JSON.stringify({ '26': 'asc', '7': 'desc' }));
+    const settleAsc = S.chapterAsc === true && S.chapterSorts['26'] === 'asc' && S.chapterSorts['7'] === 'desc';
+    settleChapterSorts(JSON.stringify({ '26': true }));
+    const settleLegacy = S.chapterAsc === true;
+    // Boot race: user toggles (dirty) then a stale settings payload lands —
+    // the user's choice must win.
+    S._chapterSortsDirty = true;
+    S.chapterAsc = true; S.chapterSorts = { '26': 'asc' };
+    settleChapterSorts(JSON.stringify({ '26': 'desc' }));
+    const settleNoClobber = S.chapterAsc === true && S.chapterSorts['26'] === 'asc';
+    S._chapterSortsDirty = false;
+    // Sources are grouped collapsibly by kind.
+    S.sources = [
+      { id: 'mangadex', name: 'MangaDex', lang: 'en', latest: true, nsfw: false, extPkg: '' },
+      { id: 'lnreader:novel1', name: 'Novel EN', lang: 'en', latest: true, nsfw: false, extPkg: 'novel1' },
+      { id: 'anime:4383278740715532790', name: 'AniWave', lang: 'en', latest: true, nsfw: false, extPkg: 'eu.test.aniwave', needsServer: false },
+    ];
+    const prevSrcColl = S.srcCollapsed; S.srcCollapsed = new Set();
+    const grpHtml = sourcesHtml(S.sources, ['en'], S.sources);
+    const groupsOk = grpHtml.includes('data-src-group="comics"') && grpHtml.includes('data-src-group="novels"') && grpHtml.includes('data-src-group="anime"') && grpHtml.includes('data-src-toggle=');
+    S.srcCollapsed = prevSrcColl;
+    // #4: settings copy reworded (short, mentions needs-server + download-on-request).
+    // Render settings fresh (previous test left it on browse/manga views).
+    // #set-sec-anime is just the heading div — the copy is the hint right
+    // after it (inside the Extension servers section).
+    await renderSettings();
+    // Todo round 15 — Reader defaults + Reader/Player merged into ONE
+    // "Reader/Player defaults" section, grouped Comics / Anime; the global
+    // Sub/Dub lives under Anime there (not in the engine card).
+    const rpSec = document.querySelector('#set-sec-reader');
+    const rpOk = !!rpSec
+      && (rpSec.querySelector('h2')?.textContent || '').includes('Reader/Player defaults')
+      && !document.querySelector('#set-sec-player')
+      && /Comics/.test(rpSec.textContent || '')
+      && /Anime/.test(rpSec.textContent || '')
+      && document.querySelector('#set-rmode') !== null
+      && document.querySelector('#set-audiopref button.active[data-playerpref]') !== null
+      && !document.querySelector('#set-eng-audiopref');
+    const animeHead = document.querySelector('#set-sec-anime');
+    const setHtml = animeHead ? (animeHead.nextElementSibling?.textContent || '') + ' ' + (document.querySelector('#set-sec-server')?.textContent || '') : '';
+    return { needsShown, bannerOk, collapsedOk, noFetchOnOpen, comicsLoaded, comicsShown, animeLoaded, animeShown, legacyOk, ascOk, groupsOk, openMs, chkFirstOk, chkThemed, sortStoredAsc, sortStoredDesc, settleAsc, settleLegacy, settleNoClobber, setHasNeeds: setHtml.includes('needs server'), setHasOld: setHtml.includes('Anime comes from Aniyomi APK extensions installed in Browse'), audioCellOk, rpOk, qualCellOk, pickOk };
+  })()`);
+  check("sources tab: installed anime sources shown with needs-server badge + banner", todo2.needsShown === true && todo2.bannerOk === true, JSON.stringify(todo2));
+  check("extensions tab: opens collapsed instantly, lazy-loads per group on expand", todo2.collapsedOk === true && todo2.noFetchOnOpen === true && todo2.comicsLoaded === true && todo2.comicsShown === true && todo2.animeLoaded === true && todo2.animeShown === true, JSON.stringify(todo2));
+  check("anime page: first-open empty state + no manga chrome + Asc/Desc sort + grouped sources", todo2.legacyOk === true && todo2.ascOk === true && todo2.groupsOk === true, JSON.stringify(todo2));
+  check("series page: auto-download checkbox first in cell + themed box", todo2.chkFirstOk === true && todo2.chkThemed === true, JSON.stringify(todo2));
+  check("series sort: explicit asc/desc persisted per series, legacy true = Asc, boot toggle never clobbered", todo2.sortStoredAsc === true && todo2.sortStoredDesc === true && todo2.settleAsc === true && todo2.settleLegacy === true && todo2.settleNoClobber === true, JSON.stringify(todo2));
+  check("settings: anime description reworded (needs-server, download on request)", todo2.setHasNeeds === true && todo2.setHasOld === false, JSON.stringify(todo2));
+  check("anime series page: per-series Sub/Dub toggle (Default/Sub/Dub/Auto + global hint)", todo2.audioCellOk === true, JSON.stringify(todo2));
+  check("quality: per-series selector (Default + 4K/1080p/720p/480p/360p/Auto) + global hint; picker honours 1080p default", todo2.qualCellOk === true && todo2.pickOk === true, JSON.stringify(todo2));
+  check("settings: merged Reader/Player defaults (Comics + Anime groups), global Sub/Dub under Anime, engine card clean", todo2.rpOk === true, JSON.stringify(todo2));
   console.log(failures === 0 ? "\nSMOKE TEST ALL PASSED" : `\nSMOKE TEST ${failures} FAILURE(S)`);
   process.exitCode = failures === 0 ? 0 : 1;
 })().catch((e) => {

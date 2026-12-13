@@ -7,9 +7,13 @@ mod commands;
 mod covers;
 mod db;
 mod downloads;
+mod lnserver;
 mod logic;
 mod models;
+mod noveltext;
+mod player;
 mod server;
+mod sha256;
 mod source;
 mod state;
 mod sync;
@@ -60,6 +64,8 @@ pub fn run() {
             if let tauri::WindowEvent::Destroyed = event {
                 if let Some(state) = window.try_state::<std::sync::Arc<AppState>>() {
                     state.sync_m.stop();
+                    state.ln_srv.stop();
+                    state.player.stop_process();
                 }
             }
         })
@@ -79,6 +85,8 @@ pub fn run() {
             commands::remove_from_library,
             commands::set_manga_category,
             commands::set_manga_auto_download,
+            commands::set_manga_audio_pref,
+            commands::set_manga_quality_pref,
             commands::set_hidden,
             commands::mark_all_read,
             commands::get_chapters,
@@ -90,9 +98,47 @@ pub fn run() {
             commands::delete_chapter_download,
             commands::bulk_download,
             commands::get_reader_pages,
+            commands::get_novel_chapter,
+            commands::get_episode_stream,
+            commands::get_episode_streams,
+            commands::get_hoster_videos,
+            commands::set_episode_progress,
+            commands::set_novel_reader,
             commands::set_chapter_progress,
             commands::set_manga_reader,
             commands::clear_manga_reader,
+            commands::ln_server_install,
+            commands::ln_server_start,
+            commands::ln_server_stop,
+            commands::ln_server_restart,
+            commands::ln_list_repositories,
+            commands::ln_add_repository,
+            commands::ln_remove_repository,
+            commands::ln_set_repository_enabled,
+            commands::ln_list_available_plugins,
+            commands::ln_install_plugin,
+            commands::ln_update_plugin,
+            commands::ln_uninstall_plugin,
+            commands::anime_list_repositories,
+            commands::anime_add_repository,
+            commands::anime_remove_repository,
+            commands::anime_set_repository_enabled,
+            commands::anime_list_available_extensions,
+            commands::anime_install_extension,
+            commands::anime_update_extension,
+            commands::anime_uninstall_extension,
+            commands::get_engine_status,
+            commands::set_engine_webview,
+            commands::uninstall_source,
+            commands::player_install,
+            commands::player_open,
+            commands::player_pause,
+            commands::player_seek,
+            commands::player_set_volume,
+            commands::player_set_track,
+            commands::player_toggle_fullscreen,
+            commands::player_stop,
+            commands::player_layout,
             commands::get_recents,
             commands::get_history,
             commands::get_stats,
@@ -119,6 +165,7 @@ pub fn run() {
             commands::retry_download,
             commands::import_downloaded,
             commands::server_install,
+            commands::server_update,
             commands::server_start,
             commands::server_stop,
             commands::server_restart,

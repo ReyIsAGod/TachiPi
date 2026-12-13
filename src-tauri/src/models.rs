@@ -26,6 +26,8 @@ pub struct LibMangaDto {
     pub date_fetched: i64,
     pub lib_order: i64,
     pub category_id: i64,
+    /// Series kind: manga | novel | anime (drives the Library kind pills).
+    pub kind: String,
 }
 
 impl From<&LibManga> for LibMangaDto {
@@ -45,6 +47,7 @@ impl From<&LibManga> for LibMangaDto {
             date_fetched: m.date_fetched,
             lib_order: m.lib_order,
             category_id: 0, // filled by the caller (needs the db)
+            kind: m.kind.clone(),
         }
     }
 }
@@ -69,6 +72,26 @@ pub struct MangaDto {
     pub category_id: i64,
     pub auto_download: bool,
     pub reader: Option<ReaderDto>,
+    /// Series kind: manga | novel | anime.
+    pub kind: String,
+    /// `SAnime.season_number` (Aniyomi); -1 = none / not anime.
+    pub season_number: f64,
+    /// Novel text-reader settings for this series (novels only).
+    pub novel_reader: Option<NovelReaderDto>,
+    /// Per-series anime Sub/Dub override ("sub"|"dub"|"auto"); None = follow
+    /// the global default (Settings → Reader/Player). Anime series only.
+    pub audio_pref: Option<String>,
+    /// Per-series anime quality override ("2160"|"1080"|"720"|"480"|"360"|
+    /// "auto"); None = follow the global default. Anime series only.
+    pub quality_pref: Option<String>,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct NovelReaderDto {
+    pub font_size: i64,
+    pub line_height: f64,
+    pub width: i64,
 }
 
 impl From<&Manga> for MangaDto {
@@ -98,6 +121,11 @@ impl From<&Manga> for MangaDto {
             category_id: 0,
             auto_download: false,
             reader: None,
+            kind: crate::source::kind_of(&m.source).to_string(),
+            season_number: m.season_number,
+            novel_reader: None,
+            audio_pref: None,
+            quality_pref: None,
         }
     }
 }
@@ -124,6 +152,13 @@ pub struct ChapterDto {
     pub downloaded: bool,
     pub queued: Option<String>, // "queued" | "failed"
     pub progress: Option<String>, // "done/total" while running
+    /// Anime watched position (seconds) / runtime; 0 = unknown.
+    pub progress_secs: i64,
+    pub duration_secs: i64,
+    /// Aniyomi filler-episode mark.
+    pub filler: bool,
+    /// Aniyomi episode preview thumbnail URL; "" = none.
+    pub preview_url: String,
 }
 
 impl From<&Chapter> for ChapterDto {
@@ -143,6 +178,10 @@ impl From<&Chapter> for ChapterDto {
             downloaded: false,
             queued: None,
             progress: None,
+            progress_secs: c.progress_secs,
+            duration_secs: c.duration_secs,
+            filler: c.filler,
+            preview_url: c.preview_url.clone(),
         }
     }
 }
@@ -202,11 +241,15 @@ pub struct SourceDto {
     pub lang: String,
     pub latest: bool,
     pub nsfw: bool,
+    /// Owning extension package ("" for built-ins): per-source uninstall.
+    pub ext_pkg: String,
+    /// Anime only: installed, but the server has no anime host yet.
+    pub needs_server: bool,
 }
 
 impl From<&SourceInfo> for SourceDto {
     fn from(s: &SourceInfo) -> Self {
-        Self { id: s.id.clone(), name: s.name.clone(), lang: s.lang.clone(), latest: s.latest, nsfw: s.nsfw }
+        Self { id: s.id.clone(), name: s.name.clone(), lang: s.lang.clone(), latest: s.latest, nsfw: s.nsfw, ext_pkg: s.ext_pkg.clone(), needs_server: s.needs_server }
     }
 }
 
@@ -315,6 +358,9 @@ pub struct ServerDto {
     pub message: String,
     pub frac: f32,
     pub installed: bool,
+    pub installed_version: String,
+    pub pinned_version: String,
+    pub update_available: bool,
     pub manage_server: bool,
     pub base_url: String,
     pub data_dir: String,
@@ -323,6 +369,26 @@ pub struct ServerDto {
 
 impl ServerDto {
     pub fn from_manager(mgr: &crate::server::ServerManager, manage: bool) -> Self {
+        // Reconcile with reality for DISPLAY: if the cached status says
+        // Starting but the port already answers GraphQL, the server is up
+        // (installs/browse/playback work) — report Running. (The underlying
+        // Starting state is also healed in ServerManager::start's thread.)
+        if mgr.status() == SrvStatus::Starting && crate::server::is_up(&mgr.base_url()) {
+            let log_path = mgr.log_path().to_string_lossy().to_string();
+            return Self {
+                state: "running".to_string(),
+                message: String::new(),
+                frac: 0.0,
+                installed: mgr.installed(),
+                installed_version: mgr.installed_version().unwrap_or_default(),
+                pinned_version: crate::server::VERSION.to_string(),
+                update_available: mgr.update_available(),
+                manage_server: manage,
+                base_url: mgr.base_url(),
+                data_dir: mgr.data_dir().to_string_lossy().to_string(),
+                log_path,
+            };
+        }
         let (state, message, frac) = match mgr.status() {
             SrvStatus::NotInstalled => ("notInstalled".to_string(), String::new(), 0.0),
             SrvStatus::Installing { msg, frac } => ("installing".to_string(), msg, frac),
@@ -336,6 +402,9 @@ impl ServerDto {
             message,
             frac,
             installed: mgr.installed(),
+            installed_version: mgr.installed_version().unwrap_or_default(),
+            pinned_version: crate::server::VERSION.to_string(),
+            update_available: mgr.update_available(),
             manage_server: manage,
             base_url: mgr.base_url(),
             data_dir: mgr.data_dir().to_string_lossy().to_string(),
@@ -417,6 +486,139 @@ impl SyncDto {
             selected_names: scope.selected_names.clone(),
         }
     }
+}
+
+use crate::lnserver::Status as LnStatus;
+use crate::player::Status as PlayerStatus;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LnServerDto {
+    pub state: String,
+    pub message: String,
+    pub frac: f32,
+    pub installed: bool,
+    pub base_url: String,
+    pub log_path: String,
+    pub plugins_dir: String,
+}
+
+impl LnServerDto {
+    pub fn from_manager(mgr: &crate::lnserver::LnServerManager) -> Self {
+        let (state, message, frac) = match mgr.status() {
+            LnStatus::NotInstalled => ("notInstalled".to_string(), String::new(), 0.0),
+            LnStatus::Installing { msg, frac } => ("installing".to_string(), msg, frac),
+            LnStatus::Stopped => ("stopped".to_string(), String::new(), 0.0),
+            LnStatus::Starting => ("starting".to_string(), "Starting…".to_string(), 0.0),
+            LnStatus::Running => ("running".to_string(), String::new(), 0.0),
+            LnStatus::Failed(e) => ("failed".to_string(), e, 0.0),
+        };
+        Self {
+            state,
+            message,
+            frac,
+            installed: mgr.installed(),
+            base_url: mgr.base_url(),
+            log_path: mgr.log_path().to_string_lossy().to_string(),
+            plugins_dir: mgr.plugins_dir().to_string_lossy().to_string(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerDto {
+    pub state: String,
+    pub message: String,
+    pub frac: f32,
+    pub installed: bool,
+    pub log_path: String,
+}
+
+impl PlayerDto {
+    pub fn from_manager(mgr: &crate::player::PlayerManager) -> Self {
+        let (state, message, frac) = match mgr.status() {
+            PlayerStatus::NotInstalled => ("notInstalled".to_string(), String::new(), 0.0),
+            PlayerStatus::Installing { msg, frac } => ("installing".to_string(), msg, frac),
+            PlayerStatus::Ready => ("ready".to_string(), String::new(), 0.0),
+            PlayerStatus::Failed(e) => ("failed".to_string(), e, 0.0),
+        };
+        Self { state, message, frac, installed: mgr.installed(), log_path: mgr.log_path().to_string_lossy().to_string() }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LnPluginDto {
+    pub id: String,
+    pub name: String,
+    pub site: String,
+    pub lang: String,
+    pub version: String,
+    pub url: String,
+    pub icon_url: String,
+    pub repo_url: String,
+    pub installed: bool,
+    pub has_update: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LnRepoDto {
+    pub url: String,
+    pub enabled: bool,
+}
+
+/// One Aniyomi `index.min.json` entry merged across repositories, with the
+/// installed state folded in (mirrors `LnPluginDto`).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnimeExtDto {
+    pub pkg: String,
+    pub name: String,
+    pub lang: String,
+    pub version: String,
+    pub code: i64,
+    pub apk: String,
+    pub nsfw: bool,
+    pub repo_url: String,
+    /// Source names this APK provides (from the index `sources[]`).
+    pub sources: Vec<String>,
+    pub installed: bool,
+    pub has_update: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnimeRepoDto {
+    pub url: String,
+    pub enabled: bool,
+    /// Built-in catalog display name, or "Custom repository" for user-added URLs.
+    pub name: String,
+    /// One-line catalog note (empty for custom repositories).
+    pub note: String,
+    /// True when this URL is part of the built-in catalog (`ANIME_REPO_CATALOG`).
+    pub builtin: bool,
+}
+
+/// Anime-host ("engine") status for Settings → Anime: whether the extension
+/// server can host Aniyomi APKs. Upstream Suwayomi is manga-only, so this is
+/// `notInstalled`/`stopped`/`running` for the server plus an `animeHost`
+/// probe (true only when the server answers the anime GraphQL).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineDto {
+    pub state: String,
+    pub message: String,
+    pub frac: f32,
+    pub installed: bool,
+    pub anime_host: bool,
+    pub webview_on: bool,
+    pub audio_pref: String,
+    /// Global default video quality ("1080" by default; "auto" = source default).
+    pub quality_pref: String,
+    pub apks_dir: String,
+    pub log_path: String,
 }
 
 /// Scope as the Settings page needs it (filled from the settings store).

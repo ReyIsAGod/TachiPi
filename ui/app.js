@@ -4,6 +4,15 @@
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+/* Sources report English inconsistently ("en", "En", "english", "English"):
+   fold every spelling into one canonical "english" so the Sources language
+   filter has a single English entry matching all of them. */
+const canonicalLang = (lang) => {
+  const l = String(lang || "").trim().toLowerCase();
+  if (l === "en" || l === "english" || l === "eng") return "english";
+  return l;
+};
+const langLabel = (lang) => (canonicalLang(lang) === "english" ? "English" : (lang || "").toUpperCase());
 const fmtDate = (ts) => {
   if (!ts || ts <= 0) return "";
   const d = new Date(ts * 1000);
@@ -148,6 +157,16 @@ function focusSearch() {
 }
 let capturingKeybind = null;
 const debounce = (fn, ms = 220) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+/* Bind a handler at most once per (element, event, key): watcher ticks re-run
+   binders on persistent roots, and stacked handlers would fire N times. */
+function bindOnce(el, event, handler, key) {
+  if (!el || !key) return;
+  const seen = (el.dataset.bindOnceKeys || "").split(",").filter(Boolean);
+  const tag = `${event}:${key}`;
+  if (seen.includes(tag)) return;
+  el.addEventListener(event, handler);
+  el.dataset.bindOnceKeys = [...seen, tag].join(",");
+}
 
 /* ---- Tauri bridge (falls back to a stub for plain-browser previews) ---- */
 const inTauri = () => !!window.__TAURI__;
@@ -181,6 +200,7 @@ const S = {
   categories: [],
   libQuery: "",
   libCat: 0,
+  libKind: "manga",
   libSearchField: "title",
   sort: "title",
   sortAsc: true,
@@ -213,10 +233,25 @@ const S = {
   exts: [],
   extsLoading: false,
   extFilter: "",
-  extCollapsed: new Set(),
+  // Extensions tab opens with every kind group collapsed and loads each
+  // group's data lazily on first expand (see loadExtGroup) — opening the
+  // tab no longer awaits comics+LN+anime fetches before rendering.
+  extCollapsed: new Set(["comics", "novels", "anime"]),
+  extLoaded: { comics: false, novels: false, anime: false },
   extBusy: new Set(),
   stores: [],
   server: null,
+  lnServer: null,
+  lnRepos: [],
+  lnPlugins: [],
+  lnPluginsLoading: false,
+  lnBusy: new Set(),
+  animeRepos: [],
+  animeExts: [],
+  animeExtsLoading: false,
+  animeBusy: new Set(),
+  engine: null,
+  player: null,
   downloads: { jobs: [], paused: false, dlDir: "" },
   settings: null,
   hiddenUnlocked: false,
@@ -228,6 +263,14 @@ const S = {
   genresExpanded: false,
   bookmarkedOnly: false,
   chapterQuery: "",
+  chapterAsc: false, // series-page chapter/episode order (stored newest-first = desc)
+  // Per-series persisted Asc/Desc: { [mangaId]: "asc" | "desc" } (Todo.md).
+  // Explicit strings — Desc must be distinguishable from "never toggled",
+  // and the legacy { id: true } form still reads as Asc.
+  chapterSorts: {},
+  _chapterSortsLoaded: false, // true once app_meta/get_settings restored them
+  _chapterSortsDirty: false, // user toggled during boot, before settings settled
+  srcCollapsed: new Set(), // Sources tab kind groups (comics/novels/anime)
   _sortRestored: false,
   reader: null,
   undoRemove: null,
@@ -333,6 +376,8 @@ const ICON_PATHS = {
   pause: '<path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/>',
   skipNext: '<path d="m6 18 8.5-6L6 6v12zM16 6v12h2V6h-2z"/>',
   skipPrevious: '<path d="M6 6h2v12H6zm3.5 6 8.5 6V6z"/>',
+  fullscreen: '<path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/>',
+  fullscreenExit: '<path d="M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z"/>',
   download: '<path d="M5 20h14v-2H5v2zM19 9h-4V3H9v6H5l7 7 7-7z"/>',
   downloadDone: '<path d="M20.13 5.41 18.72 4l-9.19 9.19-4.25-4.24-1.41 1.41 5.66 5.66zM5 18h14v2H5z"/>',
 };
@@ -397,6 +442,11 @@ const SORTS = [
 /* ---- toasts ---- */
 function toast(msg, opts = {}) {
   const root = $("#toast-root");
+  // Identical toasts don't stack: watchers re-fire the same message on ticks.
+  if (!opts.undo) {
+    const dup = [...root.querySelectorAll(".toast")].find((t) => t._msg === String(msg) && (t.classList.contains("err") === !!opts.err));
+    if (dup) return;
+  }
   const el = document.createElement("div");
   el.className = "toast" + (opts.err ? " err" : "");
   el.innerHTML = `<span>${esc(msg)}</span>`;
@@ -406,6 +456,7 @@ function toast(msg, opts = {}) {
     b.onclick = () => { opts.undo(); dismiss(); };
     el.appendChild(b);
   }
+  el._msg = String(msg);
   const x = document.createElement("button");
   x.className = "icon-btn"; x.innerHTML = icon("close"); x.setAttribute("aria-label", "Dismiss");
   const dismiss = () => { el.classList.add("out"); setTimeout(() => el.remove(), 320); };
@@ -1031,7 +1082,16 @@ function libMatches(m, q, field = "title") {
   if (field === "genres") return (m.genres || []).join(" ").toLowerCase().includes(q);
   return (m.title || "").toLowerCase().includes(q);
 }
-const shelfName = (id) => (id === 0 ? "Default comics" : (S.categories.find((c) => c.id === id)?.name ?? "Default comics"));
+const BUILTIN_KIND_SHELVES = { novel: "Default Light Novels", anime: "Default Anime" };
+const shelfName = (id, kind) => (id === 0 ? (BUILTIN_KIND_SHELVES[kind] || "Default comics") : (S.categories.find((c) => c.id === id)?.name ?? (BUILTIN_KIND_SHELVES[kind] || "Default comics")));
+const isBuiltinKindShelf = (id) => id !== 0 && ["novel", "anime"].some((k) => shelfName(id, k) === BUILTIN_KIND_SHELVES[k] && S.categories.some((c) => c.id === id && c.name === BUILTIN_KIND_SHELVES[k]));
+const defaultShelfIdForKind = (kind) => {
+  if (kind === "novel" || kind === "anime") {
+    const found = S.categories.find((c) => c.name === BUILTIN_KIND_SHELVES[kind]);
+    if (found) return found.id;
+  }
+  return 0;
+};
 function cardHtml(m, opts = {}) {
   const id = m.id ?? m.mangaId;
   return `<div class="card" data-id="${id}" draggable="${opts.draggable ? "true" : "false"}" title="${esc(m.title)}">
@@ -1112,25 +1172,59 @@ async function refreshLibraryData() {
   S.library = (await invoke("get_library")) || [];
   S.categories = (await invoke("get_categories")) || [];
 }
+const LIB_KINDS = [["manga", "Manga"], ["novel", "Light novel"], ["anime", "Anime"]];
+/* Kind of a library row. The DTO carries `kind`, but be liberal: older rows
+   may only have `source` — derive from the prefix like the backend does. */
+const libKindOf = (m) => {
+  if (!m) return "manga";
+  if (m.kind) return m.kind;
+  if (m.source && m.source.startsWith("lnreader:")) return "novel";
+  if (m.source && m.source.startsWith("anime:")) return "anime";
+  return "manga";
+};
+/* The shelf a card belongs to. DTOs carry `categoryId`; tolerate a missing
+   field by treating it as shelf 0 rather than filtering the card away. */
+const libCategoryOf = (m) => (m && typeof m.categoryId === "number" ? m.categoryId : 0);
+function libKindPillsHtml() {
+  const counts = { manga: 0, novel: 0, anime: 0 };
+  for (const m of S.library) counts[libKindOf(m)] = (counts[libKindOf(m)] || 0) + 1;
+  return `<div class="kind-pills" id="lib-kinds">${LIB_KINDS.map(([k, label]) =>
+    `<button type="button" class="pill-toggle ${S.libKind === k ? "on" : ""}" data-lib-kind="${k}" aria-pressed="${S.libKind === k ? "true" : "false"}">${esc(label)} <span class="n">(${counts[k] || 0})</span></button>`).join("")}</div>`;
+}
+function libFiltered() {
+  const q = S.libQuery.trim().toLowerCase();
+  return S.library.filter((m) =>
+    libKindOf(m) === S.libKind &&
+    (libCategoryOf(m) === S.libCat) &&
+    libMatches(m, q, S.libSearchField) && (!S.onlyUnread || m.unread > 0));
+}
 async function renderLibrary() {
   const root = $("#view-library");
   await refreshLibraryData();
+  // Landing on a kind: default to that kind's default shelf (Default comics /
+  // Default Light Novels / Default Anime) unless a shelf with this kind's
+  // series is already selected.
+  if (renderLibrary._kind !== S.libKind) {
+    renderLibrary._kind = S.libKind;
+    const shelfIds = [0, ...S.categories.map((c) => c.id)];
+    const selHasKind = S.library.some((m) => libKindOf(m) === S.libKind && libCategoryOf(m) === S.libCat);
+    if (!shelfIds.includes(S.libCat) || !selHasKind) S.libCat = defaultShelfIdForKind(S.libKind);
+  }
   const q = S.libQuery.trim().toLowerCase();
-  let items = S.library.filter((m) =>
-    (m.categoryId === S.libCat) &&
-    libMatches(m, q, S.libSearchField) && (!S.onlyUnread || m.unread > 0));
+  let items = libFiltered();
   items = [...items].sort(compareLib);
   const manual = S.sort === "drag_and_drop";
   const counts = new Map();
-  for (const m of S.library) counts.set(m.categoryId, (counts.get(m.categoryId) || 0) + 1);
+  for (const m of S.library) counts.set(libCategoryOf(m), (counts.get(libCategoryOf(m)) || 0) + 1);
   root.innerHTML = `
     <div class="view-head"><h1>Library</h1><span class="subtitle">${items.length} series</span><div class="spacer"></div>
       <span class="spin-row" id="lib-progress"></span>
     </div>
+    ${libKindPillsHtml()}
     ${serverBannerHtml()}
     <div class="toolbar">
       <div class="search-box has-field"><input type="search" id="lib-q" placeholder="Search ${esc((LIB_SEARCH_FIELDS.find(([k]) => k === S.libSearchField) || LIB_SEARCH_FIELDS[0])[1].toLowerCase())}…" value="${esc(S.libQuery)}">${selectBtnHtml("lib-q-field", LIB_SEARCH_FIELDS, S.libSearchField, { title: "Search by field", ariaLabel: "Search by field" })}</div>
-      ${selectBtnHtml("lib-shelf", [`0`, ...S.categories.map((c) => String(c.id))].map((cid) => [cid, `${shelfName(+cid)} (${counts.get(+cid) || 0})`]), String(S.libCat), { title: "Shelf", ariaLabel: "Shelf" })}
+      ${selectBtnHtml("lib-shelf", [`0`, ...S.categories.map((c) => String(c.id))].map((cid) => [cid, `${shelfName(+cid, S.libKind)} (${counts.get(+cid) || 0})`]), String(S.libCat), { title: "Shelf", ariaLabel: "Shelf" })}
       <button class="btn" id="lib-sort" title="Sort library — pick a field; click the selected field again to flip direction. Click away or press Esc to close.">${icon("label")} ${(SORTS.find(([k]) => k === S.sort) || SORTS[0])[1]}${manual ? "" : `<span class="sort-arrow">${icon(S.sortAsc ? "arrowUp" : "arrowDown", { cls: "ic ic-sm" })}</span>`}</button>
       <button class="pill-toggle ${S.onlyUnread ? "on" : ""}" id="lib-unread" aria-pressed="${S.onlyUnread ? "true" : "false"}"><span class="pill-dot"></span>Unread only</button>
       <button class="btn" id="lib-update" ${S.updating ? "disabled" : ""}>${icon("refresh")} Update library</button>
@@ -1199,19 +1293,56 @@ async function renderLibrary() {
   bindLibraryBody(items, manual);
   bindServerBanner();
   updateImportProgressUi();
+  // Kind pills: switch kind AND landing shelf optimistically, then render.
+  // Optimistic so a slow/failed library refetch can never leave the pill
+  // looking dead (the backend refetch is the real fix for the hang, but the
+  // UI must still respond instantly). `renderLibrary._kind` is primed so
+  // its landing-shelf logic sees the new kind as already-current.
+  root.querySelectorAll("[data-lib-kind]").forEach((b) => b.addEventListener("click", () => {
+    const kind = b.dataset.libKind;
+    if (!kind || kind === S.libKind) return;
+    S.libKind = kind;
+    S.libCat = defaultShelfIdForKind(kind);
+    renderLibrary._kind = kind;
+    // Instant visual feedback + body swap from cached data; renderLibrary()
+    // then refetches and re-renders with fresh kind/shelf.
+    root.querySelectorAll("[data-lib-kind]").forEach((x) => {
+      const on = x.dataset.libKind === kind;
+      x.classList.toggle("on", on);
+      x.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+    const host = $("#lib-body", root);
+    const optimistic = libFiltered().sort(compareLib);
+    if (host) {
+      host.innerHTML = libraryBodyHtml(optimistic, S.sort === "drag_and_drop");
+      bindLibraryBody(optimistic, S.sort === "drag_and_drop");
+    }
+    renderLibrary();
+  }));
 }
 function libraryBodyHtml(items, manual, catLabel) {
   if (S.library.length === 0)
     return `<div class="empty"><div class="big">${navIcon("library", false, "ic ic-hero")}</div><h3>Your library is empty</h3><p>Use Browse to find a series and add it.</p></div>`;
-  if (items.length === 0)
-    return `<div class="empty"><div class="big">${icon("search", { cls: "ic ic-hero" })}</div><h3>Nothing here</h3><p>No series on this shelf${S.libQuery ? ` matching “${esc(S.libQuery)}”` : ""} (yet).</p></div>`;
+  if (items.length === 0) {
+    const label = (LIB_KINDS.find(([k]) => k === S.libKind) || [])[1] || "series";
+    const anyKind = S.library.some((m) => libKindOf(m) === S.libKind);
+    const shelfLabel = shelfName(S.libCat, S.libKind);
+    const hint = !anyKind
+      ? (S.libKind === "novel"
+          ? `No light novels yet — install the light-novel server in Settings → Extension servers, then add novels from Browse.`
+          : S.libKind === "anime"
+            ? `No anime yet — install an anime extension in Browse → Extensions, then add series from Browse.`
+            : `No manga yet — add some from Browse.`)
+      : S.libCat !== 0 && !S.library.some((m) => libKindOf(m) === S.libKind && libCategoryOf(m) === S.libCat) && anyKind
+        ? `No ${label.toLowerCase()} on “${esc(shelfLabel)}”${S.libQuery ? ` matching “${esc(S.libQuery)}”` : ""} — switch the shelf above, or pick the kind's default shelf.`
+        : `No ${label.toLowerCase()} on this shelf${S.libQuery ? ` matching “${esc(S.libQuery)}”` : ""} (yet).`;
+    return `<div class="empty"><div class="big">${icon("search", { cls: "ic ic-hero" })}</div><h3>Nothing here</h3><p>${hint}</p></div>`;
+  }
   return `<div class="grid">${items.map((m) => cardHtml(m, { draggable: manual, continueReading: true })).join("")}</div>`;
 }
 function renderLibraryBodyOnly() {
   const host = $("#lib-body"); if (!host) return;
-  const q = S.libQuery.trim().toLowerCase();
-  const items = S.library.filter((m) =>
-    (m.categoryId === S.libCat) && libMatches(m, q, S.libSearchField) && (!S.onlyUnread || m.unread > 0)).sort(compareLib);
+  const items = libFiltered().sort(compareLib);
   host.innerHTML = libraryBodyHtml(items, S.sort === "drag_and_drop");
   bindLibraryBody(items, S.sort === "drag_and_drop");
 }
@@ -1233,8 +1364,14 @@ function serverBannerHtml() {
   if (!s || !s.manageServer || s.state === "running") return "";
   if (s.state === "notInstalled")
     return `<div class="banner"><div class="banner-ic">${icon("extension")}</div><div class="grow"><strong>Set up extensions.</strong><div class="subtitle">Tachiyomi extensions run through Suwayomi-Server. The app can download it once (~330 MB) and run it silently in the background.</div></div><button class="btn primary" id="banner-setup">${icon("download")} Download & set up</button></div>`;
-  if (s.state === "installing")
-    return `<div class="banner"><span class="spinner"></span><div class="grow">${esc(s.message || "Setting up…")}<div class="progress banner-progress"><div style="width:${Math.round((s.frac || 0) * 100)}%"></div></div></div></div>`;
+  if (s.state === "installing") {
+    // First launch installs Suwayomi by default (backend kicks it off):
+    // say so and thank the user for their patience while it downloads.
+    const thanks = S._firstLaunchInstall
+      ? `<div class="subtitle">Installing Suwayomi-Server for the first time — thank you for your patience!</div>`
+      : "";
+    return `<div class="banner"><span class="spinner"></span><div class="grow">${esc(s.message || "Setting up…")}${thanks}<div class="progress banner-progress"><div style="width:${Math.round((s.frac || 0) * 100)}%"></div></div></div></div>`;
+  }
   if (s.state === "starting")
     return `<div class="banner"><span class="spinner"></span><div class="grow">Starting the extension server… first start can take a minute.</div></div>`;
   if (s.state === "stopped")
@@ -1317,16 +1454,19 @@ async function openCategoriesModal() {
   await refreshLibraryData();
   const counts = new Map();
   for (const m of S.library) counts.set(m.categoryId, (counts.get(m.categoryId) || 0) + 1);
-  const rows = S.categories.map((c, i) => `
+  const rows = S.categories.map((c, i) => {
+    const builtin = isBuiltinKindShelf(c.id);
+    return `
     <div class="row" data-cat-row="${c.id}">
       <button class="icon-btn" data-move="-1" ${i === 0 ? "disabled" : ""} title="Move up">${icon("arrowUp")}</button>
       <button class="icon-btn" data-move="1" ${i === S.categories.length - 1 ? "disabled" : ""} title="Move down">${icon("arrowDown")}</button>
-      <div class="row-main"><span class="row-title" style="cursor:default">${esc(c.name)}</span> <span class="faint">(${counts.get(c.id) || 0})</span></div>
-      <button class="btn small" data-rename="${c.id}">Rename</button>
-      <button class="btn small danger" data-del="${c.id}">Delete</button>
-    </div>`).join("");
+      <div class="row-main"><span class="row-title" style="cursor:default">${esc(c.name)}</span> <span class="faint">(${counts.get(c.id) || 0})</span>${builtin ? ` <span class="tag lang">built-in default</span>` : ""}</div>
+      ${builtin ? "" : `<button class="btn small" data-rename="${c.id}">Rename</button>
+      <button class="btn small danger" data-del="${c.id}">Delete</button>`}
+    </div>`;
+  }).join("");
   const back = openModal("Shelves (categories)", `
-    <p style="margin-bottom:12px">Series keep exactly one shelf. “Default comics” is built in. Deleting a shelf moves its series back to Default comics.</p>
+    <p style="margin-bottom:12px">Series keep exactly one shelf. “Default comics”, “Default Light Novels” and “Default Anime” are built in. Deleting a shelf moves its series back to its kind's default shelf.</p>
     <div class="list">${rows || `<p class="faint" style="padding:10px">No custom shelves yet.</p>`}</div>
     <div class="field" style="margin-top:16px"><label>New shelf</label>
       <input type="text" id="cat-new" placeholder="e.g. Reading" style="flex:1">
@@ -1358,12 +1498,12 @@ async function openCategoriesModal() {
       const row = del.closest("[data-cat-row]");
       const id = +row.dataset.catRow;
       if (del.dataset.confirm !== "1") {
-        del.dataset.confirm = "1"; del.textContent = "Delete? Series move to Default comics";
+        del.dataset.confirm = "1"; del.textContent = "Delete? Series move to their default shelf";
         setTimeout(() => { del.textContent = "Delete"; delete del.dataset.confirm; }, 3500);
         return;
       }
       await invoke("delete_category", { id });
-      toast("Shelf deleted — series moved to Default comics");
+      toast("Shelf deleted — series moved to their default shelf");
       openCategoriesModal(); renderLibrary();
     }
   });
@@ -1476,10 +1616,10 @@ async function renderBrowse() {
   const root = $("#view-browse");
   if (!S.sources.length && !S.sourcesLoading) await loadSources();
   if (S.curSource) return renderListing();
-  const langs = [...new Set(S.sources.map((s) => s.lang).filter((l) => l !== "all"))].sort();
+  const langs = [...new Set(S.sources.map((s) => canonicalLang(s.lang)).filter((l) => l && l !== "all"))].sort();
   const f = S.sourceFilter.trim().toLowerCase();
   const list = S.sources.filter((s) =>
-    (S.srcLang === "*" || s.lang === S.srcLang || s.lang === "all" || s.lang === "local") &&
+    (S.srcLang === "*" || canonicalLang(s.lang) === canonicalLang(S.srcLang) || s.lang === "all" || s.lang === "local") &&
     (!f || s.name.toLowerCase().includes(f)))
     .sort((a, b) => {
       const pa = S.pinnedSources.has(a.id) ? 0 : 1;
@@ -1487,7 +1627,7 @@ async function renderBrowse() {
       return pa - pb || a.name.localeCompare(b.name);
     });
   root.innerHTML = `
-    <div class="view-head"><h1>Browse</h1>
+    <div class="view-head browse-head-sticky"><h1>Browse</h1>
       <div class="seg" id="browse-seg">
         <button class="${S.browseTab === "sources" ? "active" : ""}" data-btab="sources">Sources</button>
         <button class="${S.browseTab === "extensions" ? "active" : ""}" data-btab="extensions">Extensions</button>
@@ -1501,12 +1641,14 @@ async function renderBrowse() {
       ${S.browseSearching ? `<span class="spinner"></span>` : ""}
     </div>` : ""}
     ${serverBannerHtml()}
-    <div id="browse-body">${S.browseTab === "sources" ? (S.browseSearchHits ? browseSearchHtml() : sourcesHtml(list, langs)) : extensionsHtml()}</div>`;
+    <div id="browse-body">${S.browseTab === "sources" ? (S.browseSearchHits ? browseSearchHtml() : sourcesHtml(list, langs, S.sources)) : extensionsHtml()}</div>`;
   bindServerBanner();
   $("#browse-seg", root).addEventListener("click", async (e) => {
     const b = e.target.closest("[data-btab]"); if (!b) return;
     S.browseTab = b.dataset.btab;
-    if (S.browseTab === "extensions" && !S.exts.length && !S.extsLoading) await loadExts();
+    // Extensions tab: render immediately (all groups start collapsed); each
+    // kind group's data loads lazily on first expand (loadExtGroup). Never
+    // await comics+LN+anime fetches just to open the tab.
     renderBrowse();
   });
   $("#browse-reload", root).onclick = async () => { await loadSources(true); if (S.browseTab === "extensions") await loadExts(); renderBrowse(); };
@@ -1563,25 +1705,51 @@ function browseSearchHtml() {
       <button class="btn small" data-ghit-open="${i}">Open</button>
     </div>`).join("")}</div>`;
 }
-function sourcesHtml(list, langs) {
-  return `<div class="toolbar">
-      <input type="search" id="src-filter" placeholder="Filter sources…" value="${esc(S.sourceFilter)}" style="width:230px">
-      ${selectBtnHtml("src-lang", [["*", "All languages"], ...langs.map((l) => [l, l.toUpperCase()])], S.srcLang, { title: "Source language", ariaLabel: "Source language" })}
-      ${S.sourcesLoading ? `<span class="spinner"></span>` : ""}
-    </div>
-    ${S.sources.length <= 1 && !S.sourcesLoading && S.server?.state === "running"
-      ? `<div class="banner warn"><div class="grow">No extensions installed yet — open the <strong>Extensions</strong> tab and install some.</div></div>` : ""}
-    <div class="list">${list.map((s) => {
-      const pinned = S.pinnedSources.has(s.id);
-      return `
+const sourceKindOf = (s) =>
+  s.id && s.id.startsWith("anime:") ? "anime"
+  : s.id && s.id.startsWith("lnreader:") ? "novels"
+  : "comics";
+const SOURCE_KIND_LABELS = { comics: "Comics", novels: "Light novels", anime: "Anime" };
+function sourcesHtml(list, langs, allSources) {
+  const srcs = allSources || list;
+  const needsAnime = srcs.some((s) => s.needsServer);
+  const rowHtml = (s) => {
+    const pinned = S.pinnedSources.has(s.id);
+    return `
       <div class="row">
         <button class="icon-btn pin-btn ${pinned ? "on" : ""}" data-pin-src="${esc(s.id)}" title="${pinned ? "Unpin source" : "Pin source (kept at the top; global search can be limited to pinned sources)"}" aria-label="${pinned ? "Unpin" : "Pin"} ${esc(s.name)}">${icon("pin", { outline: !pinned })}</button>
         <span class="tag lang">${esc(s.lang.toUpperCase())}</span>
         <div class="row-main"><span class="row-title" data-src="${esc(s.id)}">${esc(s.name)}</span>
-        ${s.nsfw ? ` <span class="tag nsfw">18+</span>` : ""}${pinned ? ` <span class="tag" style="color:var(--gold-text);border:1px solid rgba(212,175,55,.5)">Pinned</span>` : ""}</div>
-        <button class="btn small" data-open-src="${esc(s.id)}">Popular</button>
+        ${s.nsfw ? ` <span class="tag nsfw">18+</span>` : ""}${s.needsServer ? ` <span class="tag warn" title="Installed, but the running server build has no anime host yet — update it in Settings → Extension server (see the note above)">needs server</span>` : ""}${pinned ? ` <span class="tag" style="color:var(--gold-text);border:1px solid rgba(212,175,55,.5)">Pinned</span>` : ""}</div>
+        ${s.extPkg ? `<button class="btn small danger" data-uninstall-src="${esc(s.id)}" title="Uninstall this source's extension">Uninstall</button>` : ""}
+        ${s.needsServer
+          ? `<button class="btn small" data-needs-server="${esc(s.id)}" title="Installed anime extension — update the server in Settings → Extension server to enable anime (see above)">Popular</button>`
+          : `<button class="btn small" data-open-src="${esc(s.id)}">Popular</button>`}
       </div>`;
-    }).join("") || `<p class="faint" style="padding:14px">No sources match.</p>`}</div>`;
+  };
+  const groups = ["comics", "novels", "anime"]
+    .map((kind) => ({ kind, items: list.filter((s) => sourceKindOf(s) === kind) }))
+    .filter((g) => g.items.length);
+  const groupsHtml = groups.map(({ kind, items }) => {
+    // Collapsed stays collapsed while filtering (Todo.md: filtering must
+    // not force-open groups).
+    const collapsed = S.srcCollapsed.has(kind);
+    return `<div class="ext-group" data-src-group="${esc(kind)}">
+      <button class="ext-group-head section-title ${collapsed ? "collapsed" : ""}" data-src-toggle="${esc(kind)}" aria-expanded="${collapsed ? "false" : "true"}" style="margin-top:16px;width:100%">
+        <span class="chev">${icon("arrowDropDown")}</span><span>${esc(SOURCE_KIND_LABELS[kind])}</span> <span class="faint small">(${items.length})</span>
+      </button>
+      ${collapsed ? "" : `<div class="list">${items.map(rowHtml).join("")}</div>`}
+    </div>`;
+  }).join("");
+  return `<div class="toolbar">
+      <input type="search" id="src-filter" placeholder="Filter sources…" value="${esc(S.sourceFilter)}" style="width:230px">
+      ${selectBtnHtml("src-lang", [["*", "All languages"], ...langs.map((l) => [l, langLabel(l)])], canonicalLang(S.srcLang) === "english" ? "english" : S.srcLang, { title: "Source language", ariaLabel: "Source language" })}
+      ${S.sourcesLoading ? `<span class="spinner"></span>` : ""}
+    </div>
+    ${needsAnime ? `<div class="banner warn"><div class="grow"><strong>Anime sources installed — the running server predates anime support.</strong><div class="subtitle">Your manga/light-novel sources below work as normal, and your installed anime extensions are listed too (tagged “needs server”). The currently running Suwayomi build can serve manga but has no AnimeSource host, so anime can't browse or play yet. Update the managed server to the pinned fork build (Settings → Extension server → Update server; your data is kept) and anime starts working automatically.</div></div></div>` : ""}
+    ${S.sources.length <= 1 && !S.sourcesLoading && S.server?.state === "running"
+      ? `<div class="banner warn"><div class="grow">No extensions installed yet — open the <strong>Extensions</strong> tab and install some.</div></div>` : ""}
+    ${groupsHtml || `<p class="faint" style="padding:14px">No sources match.</p>`}`;
 }
 function bindSources(root) {
   $("#src-filter", root).oninput = debounce((e) => { S.sourceFilter = e.target.value; renderBrowse(); }, 180);
@@ -1592,11 +1760,29 @@ function bindSources(root) {
   });
   root.querySelectorAll("[data-src],[data-open-src]").forEach((el) =>
     el.addEventListener("click", () => openSource(el.dataset.src || el.dataset.openSrc)));
+  // Installed anime sources with no anime host on the server: don't send the
+  // user into a listing that will just error — explain in place instead.
+  root.querySelectorAll("[data-needs-server]").forEach((el) =>
+    el.addEventListener("click", () => toast("Installed anime extension — update the server in Settings → Extension server (data kept) to enable anime playback (see the note at the top of Sources).", { err: true })));
   root.querySelectorAll("[data-pin-src]").forEach((el) =>
     el.addEventListener("click", () => {
       const id = el.dataset.pinSrc;
       if (S.pinnedSources.has(id)) S.pinnedSources.delete(id); else S.pinnedSources.add(id);
       persistPinnedSources();
+      renderBrowse();
+    }));
+  root.querySelectorAll("[data-uninstall-src]").forEach((el) =>
+    el.addEventListener("click", async () => {
+      const id = el.dataset.uninstallSrc;
+      el.disabled = true;
+      try { await invoke("uninstall_source", { sourceId: id }); toast("Source uninstalled"); }
+      catch (e) { toast(String(e), { err: true }); }
+      await loadLnPlugins(); await loadAnimeExts(); await loadSources(true); renderBrowse();
+    }));
+  root.querySelectorAll("[data-src-toggle]").forEach((el) =>
+    el.addEventListener("click", () => {
+      const kind = el.dataset.srcToggle;
+      if (S.srcCollapsed.has(kind)) S.srcCollapsed.delete(kind); else S.srcCollapsed.add(kind);
       renderBrowse();
     }));
 }
@@ -1611,6 +1797,9 @@ function openSource(id) {
 
 async function fetchListing(reset) {
   if (!S.curSource) return;
+  // A second in-flight Load more (double-click / retry re-entry) must not
+  // fetch the same page twice and append it again.
+  if (S.browseLoading && !reset) return;
   if (reset) { S.browsePage = 1; S.browseResults = []; S.browseHasNext = false; }
   else S.browsePage += 1;
   S.browseLoading = true; S.browseErr = null;
@@ -1619,7 +1808,15 @@ async function fetchListing(reset) {
     const r = await invoke("browse_listing", {
       sourceId: S.curSource.id, mode: S.browseMode, query: S.browseQuery, page: S.browsePage,
     });
-    S.browseResults = S.browseResults.concat(r?.entries || []);
+    // Sources sometimes repeat the previous page (page ignored / caching
+    // proxies); dedupe by key+title so Load more never shows duplicates.
+    const seen = new Set(S.browseResults.map((e) => `${e.key} ${e.title}`));
+    for (const e of r?.entries || []) {
+      const k = `${e.key} ${e.title}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      S.browseResults.push(e);
+    }
     S.browseHasNext = !!r?.hasNext;
   } catch (e) {
     S.browseErr = String(e);
@@ -1632,7 +1829,7 @@ function renderListing() {
   const root = $("#view-browse");
   const info = S.curSource;
   root.innerHTML = `
-    <div class="view-head">
+    <div class="view-head browse-head-sticky">
       <button class="btn small ghost" id="listing-back">${icon("arrowBack")} Sources</button>
       <h1>${esc(info.name)}</h1>
       <span class="tag lang">${esc(info.lang.toUpperCase())}</span>
@@ -1711,6 +1908,16 @@ async function loadExts() {
   try { S.exts = (await invoke("list_extensions")) || []; }
   catch (e) { toast(`Extension list failed: ${e}`, { err: true }); S.exts = []; }
   S.extsLoading = false;
+  if (S.exts.length) S.extLoaded.comics = true;
+}
+/* Lazy per-group loader for the Extensions tab: expanding a kind group
+   fetches only that kind's data (comics = Suwayomi fetchExtensions, novels =
+   LN repos+plugins, anime = anime repos+extensions). Concurrent expands
+   share the in-flight promises via the *Loading flags. */
+async function loadExtGroup(id) {
+  if (id === "comics") { await loadExts(); }
+  else if (id === "novels") { await loadLnRepos(); await loadLnPlugins(); S.extLoaded.novels = true; }
+  else if (id === "anime") { await loadAnimeRepos(); await loadAnimeExts(); S.extLoaded.anime = true; }
 }
 async function loadStores() {
   try { S.stores = (await invoke("list_stores")) || []; } catch { S.stores = []; }
@@ -1732,36 +1939,39 @@ function extensionRowHtml(e) {
 }
 function extensionsHtml() {
   const f = S.extFilter.trim().toLowerCase();
-  const list = S.exts.filter((e) => !f || e.name.toLowerCase().includes(f) || e.lang.toLowerCase() === f);
-  // Group by language: English first, then ALL (multi-language), then the rest.
-  const byLang = new Map();
-  for (const e of list) {
-    const k = (e.lang || "").toLowerCase();
-    if (!byLang.has(k)) byLang.set(k, []);
-    byLang.get(k).push(e);
-  }
-  const rank = (k) => (k === "en" ? 0 : k === "all" ? 1 : 2);
-  const groups = [...byLang.entries()]
-    .sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b))
-    .map(([k, items]) => ({ lang: k, items: [...items].sort((a, b) => a.name.localeCompare(b.name)) }));
-  const groupsHtml = groups.map((g) => {
-    const collapsed = S.extCollapsed.has(g.lang);
-    const label = g.lang === "en" ? "English" : g.lang === "all" ? "All languages" : esc(g.lang.toUpperCase());
-    return `<div class="ext-group" data-ext-group="${esc(g.lang)}">
-    <button class="ext-group-head section-title ${collapsed ? "collapsed" : ""}" data-ext-toggle="${esc(g.lang)}" aria-expanded="${collapsed ? "false" : "true"}" style="margin-top:18px;width:100%">
-      <span class="chev">${icon("arrowDropDown")}</span><span>${label}</span> <span class="faint small">(${g.items.length})</span>
+  const showEnAll = (lang) => { const l = (lang || "").toLowerCase(); return l === "en" || l === "all" || l === "english"; };
+  const matchF = (e) => !f || (e.name || "").toLowerCase().includes(f) || (e.lang || "").toLowerCase() === f;
+  // Three collapsible kind groups: Comics (Suwayomi APKs), Light novels
+  // (LNReader), Anime (Aniyomi APKs). Only en/all entries show.
+  const kindGroup = (id, label, items, rowsHtml) => {
+    const collapsed = S.extCollapsed.has(id);
+    const loaded = !!(S.extLoaded && S.extLoaded[id]) || items.length > 0;
+    const loading = id === "comics" ? S.extsLoading : id === "novels" ? S.lnPluginsLoading : S.animeExtsLoading;
+    const countTxt = !loaded ? (loading ? "loading…" : "") : `(${items.length})`;
+    return `<div class="ext-group" data-ext-group="${esc(id)}">
+    <button class="ext-group-head section-title ${collapsed ? "collapsed" : ""}" data-ext-toggle="${esc(id)}" aria-expanded="${collapsed ? "false" : "true"}" style="margin-top:18px;width:100%">
+      <span class="chev">${icon("arrowDropDown")}</span><span>${label}</span> <span class="faint small">${esc(countTxt)}</span>
     </button>
-    ${collapsed ? "" : `<div class="list">${g.items.map(extensionRowHtml).join("")}</div>`}</div>`;
-  }).join("");
+    ${collapsed ? "" : `<div class="list">${loading && !items.length ? `<p class="faint" style="padding:14px">Loading…</p>` : rowsHtml}</div>`}</div>`;
+  };
+  const comicItems = S.exts.filter((e) => showEnAll(e.lang) && matchF(e)).sort((a, b) => a.name.localeCompare(b.name));
+  const novelItems = (S.lnPlugins || []).filter((e) => showEnAll(e.lang) && matchF(e)).sort((a, b) => a.name.localeCompare(b.name));
+  const animeItems = (S.animeExts || []).filter((e) => showEnAll(e.lang) && matchF(e)).sort((a, b) => a.name.localeCompare(b.name));
+  const groupsHtml = [
+    kindGroup("comics", "Comics", comicItems, comicItems.map(extensionRowHtml).join("")),
+    kindGroup("novels", "Light novels", novelItems, novelItems.map(lnPluginRowHtml).join("")),
+    kindGroup("anime", "Anime", animeItems, animeItems.map(animeExtRowHtml).join("")),
+  ].join("");
+  const anyLoaded = (S.extLoaded && (S.extLoaded.comics || S.extLoaded.novels || S.extLoaded.anime)) || comicItems.length || novelItems.length || animeItems.length;
+  const anyLoading = S.extsLoading || S.lnPluginsLoading || S.animeExtsLoading;
   return `<div class="toolbar">
       <input type="search" id="ext-filter" placeholder="Filter extensions (name or language)…" value="${esc(S.extFilter)}" style="width:320px">
-      ${S.extsLoading ? `<span class="spinner"></span>` : ""}
+      ${anyLoading ? `<span class="spinner"></span>` : ""}
       <div class="spacer" style="flex:1"></div>
       <button class="btn small" id="ext-refresh">Refresh extension list</button>
     </div>
-    <div id="ext-list">${groupsHtml || (S.extsLoading ? "" : `<p class="faint" style="padding:14px">No extensions listed yet — press Refresh above.</p>`)}</div>
-    <div class="section-title" style="margin-top:22px">Extension repositories</div>
-    <div id="ext-repos">${reposHtml()}</div>`;
+    <div id="ext-list">${groupsHtml}${!anyLoaded && !anyLoading ? `<p class="faint" style="padding:14px">Expand a group above to load its extensions, or press Refresh to load all.</p>` : ""}</div>
+    <p class="hint" style="margin-top:14px">Once installed, an extension's sources appear under Browse → Sources. Extension repositories and server setup (extension server, light-novel host, anime engine and player installers) live in Settings → Extension servers.</p>`;
 }
 function reposHtml() {
   const rows = S.stores.map((st) => `
@@ -1775,7 +1985,8 @@ function reposHtml() {
 }
 function bindExtensions(root) {
   $("#ext-filter", root).oninput = debounce((e) => { S.extFilter = e.target.value; renderBrowse(); }, 180);
-  $("#ext-refresh", root)?.addEventListener("click", async () => { await loadExts(); await loadStores(); renderBrowse(); });
+  $("#ext-refresh", root)?.addEventListener("click", async () => { await loadExts(); await loadStores(); await loadLnRepos(); await loadLnPlugins(); await loadAnimeRepos(); await loadAnimeExts(); renderBrowse(); });
+  bindLnButtons(root);
   // root (#view-browse) persists across renders, so attaching the delegated
   // click handler here on every bindStacks N handlers — each click then
   // toggles a group N times and looks dead. Guard it like bindServerBanner.
@@ -1785,8 +1996,15 @@ function bindExtensions(root) {
     const tog = e.target.closest("[data-ext-toggle]");
     if (tog) {
       const lang = tog.dataset.extToggle;
-      if (S.extCollapsed.has(lang)) S.extCollapsed.delete(lang); else S.extCollapsed.add(lang);
+      const wasCollapsed = S.extCollapsed.has(lang);
+      if (wasCollapsed) S.extCollapsed.delete(lang); else S.extCollapsed.add(lang);
       renderBrowse();
+      // First expand lazily loads just this kind's data (tab itself opened
+      // instantly with all groups collapsed — Todo.md slow-tab fix).
+      if (wasCollapsed && !(S.extLoaded && S.extLoaded[lang])) {
+        await loadExtGroup(lang);
+        renderBrowse();
+      }
       return;
     }
     const extBtn = e.target.closest("[data-ext]");
@@ -1799,24 +2017,8 @@ function bindExtensions(root) {
       await loadExts(); await loadSources(true); renderBrowse();
       return;
     }
-    const del = e.target.closest("[data-store-del]");
-    if (del) {
-      try { await invoke("remove_store", { url: del.dataset.storeDel }); toast("Repository removed"); }
-      catch (err) { toast(String(err), { err: true }); }
-      await loadStores(); await loadExts(); await loadSources(true); renderBrowse();
-      return;
-    }
-    if (e.target.id === "store-add") {
-      const url = $("#store-url", root).value.trim();
-      if (!url) return;
-      try { await invoke("add_store", { url }); toast("Repository added"); }
-      catch (err) { toast(String(err), { err: true }); }
-      await loadStores(); await loadExts(); await loadSources(true); renderBrowse();
-    }
-  });
-  loadStores().then(() => {
-    const host = $("#ext-repos", root);
-    if (host) host.innerHTML = reposHtml();
+    // Extension repositories are managed in Settings → Extension server
+    // only (Todo.md) — no store add/remove handling on this tab anymore.
   });
 }
 
@@ -1879,20 +2081,66 @@ function renderGlobalHits(back, hits) {
 }
 
 /* ---- downloads view ---- */
+/* Every download (anime/manga/light novel) shows progress in MB — never
+   percentages or page counts. "87.4 / 312.0 MB" when the total size is
+   known (page Content-Lengths, novel HTML); just "87.4 MB" for streamed
+   video whose total isn't known up front. */
+function fmtMB(bytes) {
+  return `${((Number(bytes) || 0) / 1048576).toFixed(1)} MB`;
+}
+function dlJobLabel(j) {
+  const bd = Number(j.bytesDone) || 0;
+  const bt = Number(j.bytesTotal) || 0;
+  if (bd > 0 || bt > 0) return bt > 0 ? `${fmtMB(bd).replace(/ MB$/, "")} / ${fmtMB(bt)}` : fmtMB(bd);
+  return j.kind === "text" ? "Preparing…" : "Fetching pages…";
+}
+/* Refresh only the running-count badge on the Downloads nav item, in place —
+   the button node itself must survive download ticks so clicks always land
+   (re-rendering #nav on every tick broke nav clicks: Todo.md item 6). */
+function updateDownloadsBadge() {
+  const btn = document.querySelector('#nav [data-tab="downloads"]');
+  if (!btn) return;
+  const dlCount = S.downloads.jobs.filter((j) => j.state === "running").length;
+  const label = btn.querySelector(".nav-label");
+  if (label) label.textContent = "Downloads" + (dlCount ? ` · ${dlCount}` : "");
+  btn.title = S.collapsed ? "Downloads" + (dlCount ? ` (${dlCount} running)` : "") : "";
+}
+/* Update the visible Downloads rows in place from S.downloads (progress bar +
+   label only). Returns true when every visible row was updated in place;
+   false means the caller should do a full body re-render (jobs added/removed
+   or the page isn't showing). */
+function updateDownloadsInPlace() {
+  if (S.tab !== "downloads" || S.manga || S.reader) return false;
+  const body = $("#dl-body");
+  if (!body) return false;
+  const rows = body.querySelectorAll("[data-dl-row]");
+  if (rows.length !== S.downloads.jobs.length) return false;
+  for (const rowEl of rows) {
+    const job = S.downloads.jobs.find((j) => String(j.id) === rowEl.dataset.dlRow);
+    if (!job) return false;
+    if (job.state === "running") {
+      const bar = rowEl.querySelector("[data-dl-bar]");
+      if (bar) bar.style.width = `${Math.round((((job.bytesTotal > 0 ? job.bytesFrac : job.frac) || 0)) * 100)}%`;
+      const txt = rowEl.querySelector("[data-dl-text]");
+      if (txt) txt.textContent = dlJobLabel(job);
+    }
+  }
+  return true;
+}
 function downloadsBodyHtml() {
   const d = S.downloads;
   return d.jobs.length === 0
     ? `<div class="empty"><div class="big">⬇</div><h3>No active downloads</h3><p>Queue chapters from a series page.</p></div>`
     : `<div class="list">${d.jobs.map((j) => `
-        <div class="row">
+        <div class="row" data-dl-row="${j.id}">
           <div class="row-main">
             <strong>${esc(j.mangaTitle)}</strong>
             <div class="row-sub">${esc(j.chapterName)}</div>
             ${j.state === "failed"
               ? `<div class="row-sub" style="color:var(--bad)">Failed: ${esc(j.error || "")}</div>`
               : j.state === "running"
-                ? `<div class="progress" style="margin-top:7px;max-width:320px"><div style="width:${Math.round((j.frac || 0) * 100)}%"></div></div>
-                   <div class="row-sub">${j.done}/${j.total} pages</div>`
+                ? `<div class="progress" style="margin-top:7px;max-width:320px"><div data-dl-bar style="width:${Math.round(((j.bytesTotal > 0 ? j.bytesFrac : j.frac) || 0) * 100)}%"></div></div>
+                   <div class="row-sub" data-dl-text>${dlJobLabel(j)}</div>`
                 : `<div class="row-sub">${d.paused ? "Paused" : "Waiting…"}</div>`}
           </div>
           ${j.state === "failed" ? `<button class="btn small" data-dl-retry="${j.id}">Retry</button>` : ""}
@@ -1933,8 +2181,104 @@ async function refreshDownloads() {
 }
 
 
+/* Quality preference ("2160"|"1080"|"720"|"480"|"360"|"auto") → display
+   label ("4K" / "1080p" / … / "Auto"). */
+function qualityLabelOf(v) {
+  const s = String(v || "").toLowerCase();
+  if (s === "2160") return "4K";
+  if (s === "auto") return "Auto";
+  return /^[0-9]+$/.test(s) ? `${s}p` : "1080p";
+}
+/* Effective video-height of one stream: the reported resolution wins,
+   otherwise a height parsed out of its title ("Sub - 1080p"). */
+function videoHeightOf(v) {
+  const r = Number(v && v.resolution) || 0;
+  if (r > 0) return r;
+  const t = String((v && v.title) || "").toLowerCase();
+  for (const h of [2160, 1440, 1080, 720, 480, 360, 240]) {
+    if (t.includes(`${h}p`) || t.includes(`${h} p`)) return h;
+  }
+  if (t.includes("4k") || t.includes("2160")) return 2160;
+  if (t.includes("2k") || t.includes("1440")) return 1440;
+  if (t.includes("full hd") || t.includes("fhd")) return 1080;
+  if (t.includes(" hd") || t.includes("720")) return 720;
+  return 0;
+}
+/* Mirror of the backend picker (source/mod.rs pick_video_both): the
+   Sub/Dub preference filters first, then the quality preference picks the
+   closest height at-or-below the target (lowest above it when nothing is
+   at-or-below). "auto" quality keeps preferred → highest resolution. */
+function pickVideoBoth(videos, audioPref, qualityPref) {
+  const playable = (videos || []).filter((v) => v && v.url);
+  const want = audioPref === "sub" || audioPref === "dub" ? audioPref : null;
+  const audioHit = (v) => {
+    if (!want) return true;
+    const t = (v.title || "").toLowerCase();
+    return t === want || t.startsWith(want + " ") || t.startsWith(want + " -") || t.startsWith(want + ":")
+      || t.includes(" " + want + " ") || t.includes(" " + want + " -") || t.includes(" " + want + ":")
+      || (want === "sub" && (t.startsWith("subtitle") || t.startsWith("subbed") || t.includes(" subtitle") || t.includes(" subbed")));
+  };
+  const hits = playable.filter(audioHit);
+  const pool = hits.length ? hits : playable;
+  const target = qualityPref && qualityPref !== "auto" ? Number(qualityPref) : 0;
+  if (target > 0) {
+    let best = null;
+    for (const v of pool) {
+      const h = videoHeightOf(v);
+      if (!h || h > target) continue;
+      if (!best || h > videoHeightOf(best) || (h === videoHeightOf(best) && v.preferred && !best.preferred)) best = v;
+    }
+    if (best) return best;
+    const known = pool.filter((v) => videoHeightOf(v) > 0);
+    if (known.length) {
+      let low = known[0];
+      for (const v of known.slice(1)) {
+        const h = videoHeightOf(v);
+        if (h < videoHeightOf(low) || (h === videoHeightOf(low) && v.preferred && !low.preferred)) low = v;
+      }
+      return low;
+    }
+    return pool.find((v) => v.preferred) || pool[0] || null;
+  }
+  return pool.find((v) => v.preferred) || [...pool].sort((a, b) => (b.resolution || 0) - (a.resolution || 0))[0] || null;
+}
+
 /* ---- manga page ---- */
 let lastOpenAt = 0, lastOpenId = null;
+function seriesSortAsc(id) {
+  const v = S.chapterSorts && S.chapterSorts[String(id)];
+  return v === "asc" || v === true; // legacy { id: true } = Asc
+}
+function applySeriesSort(id) {
+  S.chapterAsc = seriesSortAsc(id);
+}
+function persistSeriesSort() {
+  if (!S.manga) return;
+  try {
+    S.chapterSorts = S.chapterSorts || {};
+    S.chapterSorts[String(S.manga.id)] = S.chapterAsc ? "asc" : "desc";
+    S._chapterSortsDirty = true;
+    invoke("set_setting", { key: "chapter_sorts", value: JSON.stringify(S.chapterSorts) }).catch(() => {});
+  } catch {}
+}
+/* Restore per-series sorts from a settings payload (app_meta at boot or
+   the later get_settings). Never clobbers a toggle the user made while
+   boot was still in flight (dirty flag): the in-memory map already holds
+   the user's intent and has been persisted above. */
+function settleChapterSorts(raw) {
+  if (S._chapterSortsDirty) {
+    // Keep the user's in-memory map; just mark settled so later loads
+    // (Settings re-reads) behave normally.
+    S._chapterSortsLoaded = true;
+    return;
+  }
+  try {
+    const parsed = typeof raw === "string" ? JSON.parse(raw || "{}") : raw;
+    S.chapterSorts = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch { S.chapterSorts = {}; }
+  S._chapterSortsLoaded = true;
+  if (S.manga && S.manga.id != null) applySeriesSort(S.manga.id);
+}
 async function openManga(id) {
   const now = Date.now();
   if (id === lastOpenId && now - lastOpenAt < 400) return; // mouseup+click double-fire
@@ -1944,13 +2288,16 @@ async function openManga(id) {
   S.genresExpanded = false;
   S.bookmarkedOnly = false;
   S.chapterQuery = "";
+  applySeriesSort(id);
   S.mangaLoading = true;
   showView("manga");
   const root = $("#view-manga");
   root.innerHTML = loadingBlockHtml("Loading series…");
   try {
     const page = await invoke("get_manga", { id });
-    S.manga = page.manga; S.chapters = page.chapters; S.defaults = page.defaults;
+    S.manga = page.manga; S.chapters = page.chapters; S.defaults = page.defaults; S.novelDefaults = page.novelDefaults;
+    applySeriesSort(id);
+    if (S._chapterSortsLoaded) renderManga();
   } catch (e) {
     toast(String(e), { err: true });
     root.innerHTML = `<div class="empty"><div class="big">${icon("errorOutline", { outline: true, cls: "ic ic-hero" })}</div><h3>Couldn't load this series</h3><p>${esc(e)}</p><button class="btn" id="m-err-back">${icon("arrowBack")} Back</button></div>`;
@@ -1998,7 +2345,7 @@ async function continueReadingManga(id) {
       chapters = page.chapters || [];
       S.manga = manga;
       S.chapters = chapters;
-      S.defaults = page.defaults;
+      S.defaults = page.defaults; S.novelDefaults = page.novelDefaults;
       S.genresExpanded = false;
       S.bookmarkedOnly = false;
       S.chapterQuery = "";
@@ -2017,6 +2364,11 @@ async function continueReadingManga(id) {
   }
 }
 function readerSummary(m, defaults) {
+  // Anime plays in the player and novels read as one continuous strip —
+  // neither has a paged/webtoon choice, so no summary is shown for them.
+  const kind = (m && m.kind) || (m && m.source && m.source.startsWith("lnreader:") ? "novel" : m && m.source && m.source.startsWith("anime:") ? "anime" : "manga");
+  if (kind === "anime") return "Video player";
+  if (kind === "novel") return "Continuous text";
   if (m.reader) {
     const r = m.reader;
     return `${r.mode === "webtoon" ? "Webtoon" : "Paged"}${r.rtl && r.mode !== "webtoon" ? " · right-to-left" : ""}${r.dual && r.mode !== "webtoon" ? " · two pages" : ""} (custom)`;
@@ -2054,7 +2406,15 @@ function renderManga() {
   const unreadIdx = S.chapters.map((c, i) => (!c.read ? i : -1)).filter((i) => i >= 0).pop();
   const anyRead = S.chapters.some((c) => c.read);
   const bookmarkedCount = S.chapters.filter((c) => c.bookmark).length;
-  const catName = (id) => shelfName(id);
+  const catName = (id, kind) => shelfName(id, kind);
+  // Kind-aware series page: anime/novels have no paged reader, no
+  // "reading" wording, no chapter-number search and no count heading.
+  const kind = seriesKind(m);
+  const isAnime = kind === "anime";
+  const isNovel = kind === "novel";
+  const isManga = kind === "manga";
+  const unit = isAnime ? "episodes" : isNovel ? "chapters" : "chapters";
+  const resumeLabel = isAnime ? (anyRead ? "Resume" : "Watch") : isNovel ? (anyRead ? "Resume" : "Start reading") : (anyRead ? "Resume" : "Start reading");
   root.innerHTML = `
     <div class="manga-back-bar">
       <button class="btn small ghost" id="m-back">${icon("arrowBack")} Back</button>
@@ -2079,9 +2439,9 @@ function renderManga() {
             : m.favorite
               ? `<button class="btn primary" id="m-fav" title="In your library — click for shelf / remove options">${icon("star")} In library ${icon("arrowDropDown", { cls: "ic ic-sm" })}</button>`
               : `<button class="btn primary" id="m-fav">${icon("star", { outline: true })} Add to library</button>`}
-          ${unreadIdx !== undefined && unreadIdx >= 0 ? `<button class="btn" id="m-resume">${icon("play")} ${anyRead ? "Resume" : "Start reading"}</button>` : ""}
+          ${unreadIdx !== undefined && unreadIdx >= 0 ? `<button class="btn" id="m-resume">${icon("play")} ${esc(resumeLabel)}</button>` : ""}
           <button class="btn" id="m-download-menu">${icon("download")} Download ${icon("arrowDropDown", { cls: "ic ic-sm" })}</button>
-          <button class="btn" id="m-markall">${S.chapters.length && S.chapters.every((c) => c.read) ? "Mark all unread" : "Mark all read"}</button>
+          ${isManga ? `<button class="btn" id="m-markall">${S.chapters.length && S.chapters.every((c) => c.read) ? "Mark all unread" : "Mark all read"}</button>` : ""}
           ${!m.hidden ? (S.hiddenHasPin
             ? `<button class="btn" id="m-hide" title="Move this series into the locked Hidden section. It disappears from your library list until you unlock it — nothing is deleted.">${icon("visibilityOff", { outline: true })} Hide</button>`
             : `<span class="btn-wrap-disabled" title="You can't hide series yet because no PIN is set. Open the Hidden tab and set one first — then this button will work."><button class="btn" id="m-hide" disabled title="You can't hide series yet because no PIN is set. Open the Hidden tab and set one first — then this button will work.">${icon("visibilityOff", { outline: true })} Hide</button></span>`) : ""}
@@ -2091,18 +2451,22 @@ function renderManga() {
     </div>
     ${m.description ? `<div class="desc">${esc(m.description).replace(/\n/g, "<br>")}</div>` : ""}
         <div class="detail-grid">
-          <div class="detail-cell"><span class="k">Reader</span><span class="v">${esc(readerSummary(m, S.defaults))}</span>
-            ${m.reader ? `<button class="btn small ghost" id="m-reader-reset">Reset</button>` : ``}</div>
-          <div class="detail-cell"><span class="k">Shelf</span><span class="v">${esc(catName(m.categoryId))}</span>
+          ${isManga ? `<div class="detail-cell"><span class="k">Reader</span><span class="v">${esc(readerSummary(m, S.defaults))}</span>
+            ${m.reader ? `<button class="btn small ghost" id="m-reader-reset">Reset</button>` : ``}</div>` : ""}
+          <div class="detail-cell"><span class="k">Shelf</span>
             ${selectBtnHtml("m-cat", [["0", "Default comics"], ...S.categories.map((c) => [String(c.id), c.name])], String(m.categoryId), { title: "Shelf", ariaLabel: "Shelf" })} <button class="btn small ghost" id="m-cat-manage">Manage…</button></div>
-          <div class="detail-cell"><span class="k">Auto-download</span>
-            <label class="chk"><input type="checkbox" id="m-autodl" ${m.autoDownload ? "checked" : ""}> New chapters (uncheck to exclude this series)</label></div>
-          <div class="detail-cell"><span class="k">Migration</span>
+          <div class="detail-cell"><label class="chk chk-first"><input type="checkbox" id="m-autodl" ${m.autoDownload ? "checked" : ""}><span class="k">Auto-download</span> ${isAnime ? "New episodes (uncheck to exclude this series)" : "New chapters (uncheck to exclude this series)"}</label></div>
+          ${isAnime ? `<div class="detail-cell"><span class="k">Audio</span><span class="seg" id="m-audiopref">${[["", "Default"], ["sub", "Sub"], ["dub", "Dub"], ["auto", "Auto"]].map(([v, l2]) => `<button class="btn small${(m.audioPref || "") === v ? " active" : ""}" data-mpref="${v}">${l2}</button>`).join("")}</span><span class="faint small">${m.audioPref ? "" : `(global: ${({ sub: "Sub", dub: "Dub", auto: "Auto" })[S.engine?.audioPref || S.settings?.animeAudioPref || "sub"] || "Sub"})`}</span></div>` : ""}
+          ${isAnime ? `<div class="detail-cell"><span class="k">Quality</span><span class="seg" id="m-qualitypref">${[["", "Default"], ["2160", "4K"], ["1080", "1080p"], ["720", "720p"], ["480", "480p"], ["360", "360p"], ["auto", "Auto"]].map(([v, l2]) => `<button class="btn small${(m.qualityPref || "") === v ? " active" : ""}" data-mqpref="${v}">${l2}</button>`).join("")}</span><span class="faint small">${m.qualityPref ? "" : `(global: ${qualityLabelOf(S.engine?.qualityPref || S.settings?.animeQualityPref || "1080")})`}</span></div>` : ""}
+          <div class="detail-cell">
             <button class="btn small" id="m-migrate">Migrate…</button></div>
         </div>
-    <div class="section-title">${S.chapters.length} chapters
-      <div class="search-box" style="margin-left:auto"><input type="search" id="m-ch-q" placeholder="Search chapters by number or name…" value="${esc(S.chapterQuery || "")}" style="width:260px"></div>
-      <button type="button" class="pill-toggle ${S.bookmarkedOnly ? "on" : ""}" id="m-bm-only" aria-pressed="${S.bookmarkedOnly ? "true" : "false"}"><span class="pill-dot"></span>${icon("bookmark", { outline: !S.bookmarkedOnly })} Bookmarked only (${bookmarkedCount})</button>
+    <div class="section-title">${S.chapters.length} ${isAnime ? "episodes" : "chapters"}
+      <div class="toolbar" style="margin-left:auto;gap:8px">
+        <button class="btn small" id="m-ch-sort" title="Toggle ${isAnime ? "episode" : "chapter"} order">${icon(S.chapterAsc ? "arrowUp" : "arrowDown")} ${S.chapterAsc ? "Asc" : "Desc"}</button>
+        <div class="search-box"><input type="search" id="m-ch-q" placeholder="Search ${isAnime ? "episodes" : "chapters"} by number or name…" value="${esc(S.chapterQuery || "")}" style="width:260px"></div>
+        <button type="button" class="pill-toggle ${S.bookmarkedOnly ? "on" : ""}" id="m-bm-only" aria-pressed="${S.bookmarkedOnly ? "true" : "false"}"><span class="pill-dot"></span>${icon("bookmark", { outline: !S.bookmarkedOnly })} Bookmarked only (${bookmarkedCount})</button>
+      </div>
     </div>
     <div id="m-chapters"></div>`;
   renderChapterList();
@@ -2149,8 +2513,8 @@ function bindMangaActions(unreadIdx) {
     // In library: clicking opens a small menu instead of removing the series.
     favBtn.addEventListener("click", (e) => {
       e.stopPropagation();
-      const catName = (id) => shelfName(id);
-      const cur = catName(m.categoryId);
+      const catName = (id, kind) => shelfName(id, kind);
+      const cur = catName(m.categoryId, m.kind);
       const items = [
         { label: `Shelf: ${cur} — change…`, icon: "label", onClick: () => {
           const sel = $("#m-cat", root);
@@ -2176,18 +2540,34 @@ function bindMangaActions(unreadIdx) {
         <button class="btn small" id="m-remove-keep">Remove from library (keep files)</button>
         <button class="btn small danger" id="m-remove-del">Remove + delete downloads</button>
       </div>`;
-    $("#m-remove-keep", rootEl).onclick = async () => {
-      await invoke("remove_from_library", { id: manga.id, deleteDownloads: false });
-      S.undoRemove = { id: manga.id, deleted: false };
-      toast("Removed from library — use Undo to bring it back", { undo: undoRemoveSeries });
-      const page = await invoke("get_manga", { id: manga.id }); S.manga = page.manga; renderManga();
+    const doRemove = async (deleteDownloads) => {
+      const keepBtn = $("#m-remove-keep", rootEl), delBtn = $("#m-remove-del", rootEl);
+      if (keepBtn) keepBtn.disabled = true;
+      if (delBtn) delBtn.disabled = true;
+      try {
+        await invoke("remove_from_library", { id: manga.id, deleteDownloads });
+      } catch (e) {
+        // Surface failures instead of silently doing nothing (a hung/failed
+        // backend used to make both buttons look dead for anime series).
+        toast(`Could not remove from library: ${e}`, { err: true });
+        if (keepBtn) keepBtn.disabled = false;
+        if (delBtn) delBtn.disabled = false;
+        return;
+      }
+      S.undoRemove = { id: manga.id, deleted: deleteDownloads };
+      toast(deleteDownloads
+        ? "Removed and downloads deleted — Undo restores the entry only"
+        : "Removed from library — use Undo to bring it back", { undo: undoRemoveSeries });
+      // Optimistic: reflect the removal immediately (star menu → "Add to
+      // library") even if the follow-up refetch is slow, then confirm.
+      if (S.manga && S.manga.id === manga.id) S.manga.favorite = false;
+      const page = await invoke("get_manga", { id: manga.id }).catch(() => null);
+      if (page) { S.manga = page.manga; S.chapters = page.chapters; }
+      renderManga();
+      refreshLibraryData();
     };
-    $("#m-remove-del", rootEl).onclick = async () => {
-      await invoke("remove_from_library", { id: manga.id, deleteDownloads: true });
-      S.undoRemove = { id: manga.id, deleted: true };
-      toast("Removed and downloads deleted — Undo restores the entry only", { undo: undoRemoveSeries });
-      const page = await invoke("get_manga", { id: manga.id }); S.manga = page.manga; renderManga();
-    };
+    $("#m-remove-keep", rootEl).onclick = () => doRemove(false);
+    $("#m-remove-del", rootEl).onclick = () => doRemove(true);
   }
   $("#m-unhide", root)?.addEventListener("click", async () => {
     await invoke("set_hidden", { id: m.id, hidden: false });
@@ -2217,7 +2597,8 @@ function bindMangaActions(unreadIdx) {
       refreshChapters();
     }
   };
-  $("#m-markall", root).onclick = async () => {
+  const markAllBtn = $("#m-markall", root);
+  if (markAllBtn) markAllBtn.onclick = async () => {
     const allRead = S.chapters.length > 0 && S.chapters.every((c) => c.read);
     await invoke("mark_all_read", { id: m.id, read: !allRead });
     refreshChapters(true);
@@ -2231,11 +2612,31 @@ function bindMangaActions(unreadIdx) {
     await invoke("set_manga_category", { id: m.id, categoryId: +v });
     const page = await invoke("get_manga", { id: m.id }); S.manga = page.manga; renderManga();
   });
-  $("#m-cat-manage", root).onclick = () => openCategoriesModal();
-  $("#m-autodl", root).onchange = async (e) => {
+  const catManageBtn = $("#m-cat-manage", root);
+  if (catManageBtn) catManageBtn.onclick = () => openCategoriesModal();
+  const autodlChk = $("#m-autodl", root);
+  if (autodlChk) autodlChk.onchange = async (e) => {
     await invoke("set_manga_auto_download", { id: m.id, on: e.target.checked });
     toast(e.target.checked ? "Auto-download included for this series" : "Auto-download excluded for this series");
   };
+  // Per-series Sub/Dub override (anime only): "" follows the global default.
+  $("#m-audiopref", root)?.addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-mpref]"); if (!b) return;
+    const v = b.dataset.mpref;
+    await invoke("set_manga_audio_pref", { id: m.id, pref: v }).catch(() => {});
+    m.audioPref = v || null;
+    renderManga();
+    toast(v === "sub" ? "This series plays/downloads Subs" : v === "dub" ? "This series plays/downloads Dubs" : v === "auto" ? "This series: Auto (source default)" : "This series follows the global Sub/Dub default");
+  });
+  // Per-series quality override (anime only): "" follows the global default.
+  $("#m-qualitypref", root)?.addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-mqpref]"); if (!b) return;
+    const v = b.dataset.mqpref;
+    await invoke("set_manga_quality_pref", { id: m.id, pref: v }).catch(() => {});
+    m.qualityPref = v || null;
+    renderManga();
+    toast(v === "" ? "This series follows the global quality default" : `This series plays/downloads ${qualityLabelOf(v)}`);
+  });
   $("#m-migrate", root).onclick = () => openMigrateModal();
   $("#m-bm-only", root).onclick = (e) => {
     S.bookmarkedOnly = !S.bookmarkedOnly;
@@ -2243,6 +2644,11 @@ function bindMangaActions(unreadIdx) {
     e.currentTarget.setAttribute("aria-pressed", S.bookmarkedOnly ? "true" : "false");
     renderChapterList();
   };
+  $("#m-ch-sort", root)?.addEventListener("click", () => {
+    S.chapterAsc = !S.chapterAsc;
+    persistSeriesSort();
+    renderManga();
+  });
   const chQ = $("#m-ch-q", root);
   if (chQ) {
     chQ.oninput = debounce(() => { S.chapterQuery = chQ.value; renderChapterList(); }, 120);
@@ -2268,28 +2674,73 @@ function chapterMatches(c, rawQuery) {
   // "12" should also find "Chapter 12.5"-style names not carried in `number`.
   return false;
 }
+/* Patch the download-state cell of each visible chapter row from the
+   `downloads-changed` payload — in place, so the percent next to the
+   episode number advances smoothly (~3 ticks/s) like the Downloads tab,
+   without re-rendering the whole list (scroll/focus preserved). */
+function patchChapterDlStates(jobs) {
+  const byChapter = new Map((jobs || []).map((j) => [j.chapterId, j]));
+  $$("[data-dlstate]").forEach((cell) => {
+    const cid = +cell.dataset.dlstate;
+    const job = byChapter.get(cid);
+    if (!job) return; // completion/cancel handled by the caller's refresh
+    const label = job.state === "failed"
+      ? `<span class="tag" style="color:var(--bad);border:1px solid var(--bad)">Failed</span>`
+      : job.state === "running"
+        ? `<span class="faint small">${dlJobLabel(job)}</span>`
+        : `<span class="faint small">Queued</span>`;
+    if (cell.innerHTML !== label) cell.innerHTML = label;
+  });
+}
 function renderChapterList() {
   const host = $("#m-chapters"); if (!host || !S.manga) return;
   const q = (S.chapterQuery || "").trim();
-  const shown = S.chapters.map((c, i) => [i, c]).filter(([, c]) => (!S.bookmarkedOnly || c.bookmark) && chapterMatches(c, q));
+  const kindNow = seriesKind(S.manga);
+  const unitWord = kindNow === "anime" ? "episodes" : "chapters";
+  let shown = S.chapters.map((c, i) => [i, c]).filter(([, c]) => (!S.bookmarkedOnly || c.bookmark) && chapterMatches(c, q));
+  // Stored order is newest-first (Desc). Asc reverses the DISPLAY only;
+  // each row keeps its stored index, so reader navigation/mark-previous
+  // semantics are unchanged.
+  if (S.chapterAsc) shown = [...shown].reverse();
   if (!shown.length) {
     const msg = q
-      ? `No chapters match “${esc(q)}”${S.bookmarkedOnly ? " among bookmarked chapters" : ""}.`
+      ? `No ${unitWord} match “${esc(q)}”${S.bookmarkedOnly ? ` among bookmarked ${unitWord}` : ""}.`
       : S.bookmarkedOnly
-        ? "No bookmarked chapters yet — click the bookmark icon next to one."
-        : S.chapters.length ? "No chapters match." : "No chapters.";
+        ? `No bookmarked ${unitWord} yet — click the bookmark icon next to one.`
+        : S.chapters.length
+          ? `No ${unitWord} match.`
+          : S.mangaLoading
+            ? `<span class="spin-row"><span class="spinner"></span> Loading ${unitWord}…</span>`
+            : kindNow === "anime"
+              ? `No episodes yet.<div style="margin-top:10px"><button class="btn small" id="m-ch-fetch">Load episodes</button></div>`
+              : `No ${unitWord} yet.<div style="margin-top:10px"><button class="btn small" id="m-ch-fetch">Load ${unitWord}</button></div>`;
     host.innerHTML = `<p class="faint" style="padding:12px">${msg}</p>`;
+    const fetchBtn = $("#m-ch-fetch", host);
+    if (fetchBtn) fetchBtn.onclick = async () => {
+      fetchBtn.disabled = true;
+      fetchBtn.textContent = "Loading…";
+      try {
+        const chs = await invoke("fetch_chapters", { mangaId: S.manga.id });
+        if (Array.isArray(chs)) S.chapters = chs;
+        const page = await invoke("get_manga", { id: S.manga.id }).catch(() => null);
+        if (page) { S.manga = page.manga; if (!chs?.length) S.chapters = page.chapters; }
+      } catch (e) { toast(String(e), { err: true }); }
+      renderManga();
+    };
     return;
   }
   host.innerHTML = `<div class="list">${shown.map(([i, c]) => `
-    <div class="row chapter-row ${c.read ? "read" : ""} ${c.bookmark ? "bookmarked" : ""}" data-idx="${i}">
+    <div class="row chapter-row ${c.read ? "read" : ""} ${c.bookmark ? "bookmarked" : ""}" data-idx="${i}" data-chid="${c.id}" data-read="${i}" title="Open ${esc(c.name)}" role="button" tabindex="0" aria-label="Open ${esc(c.name)}">
       <button class="icon-btn ${c.bookmark ? "on" : ""}" data-bm="${c.id}" title="${c.bookmark ? "Bookmarked — click to remove" : "Bookmark this chapter"}">${icon("bookmark", { outline: !c.bookmark })}</button>
       <div class="row-main">
-        <span class="row-title" data-read="${i}">${esc(c.name)}</span>
+        <span class="row-title">${esc(c.name)}</span>
+        ${c.filler ? ` <span class="tag warn" title="Filler episode (Aniyomi)">FILLER</span>` : ""}
         ${c.scanlator ? `<span class="faint"> · ${esc(c.scanlator)}</span>` : ""}
         ${c.lastPage > 0 && !c.read ? `<span class="faint"> · page ${c.lastPage + 1}</span>` : ""}
+        ${!c.read && c.durationSecs > 0 && c.progressSecs > 0 ? `<span class="faint"> · ${Math.min(99, Math.floor((c.progressSecs / c.durationSecs) * 100))}% watched</span>` : ""}
+        ${c.previewUrl ? `<img class="ep-preview" loading="lazy" src="${esc(imgUrl(c.previewUrl))}" alt="">` : ""}
       </div>
-      ${c.downloaded
+      <span data-dlstate="${c.id}">${c.downloaded
         ? `<span class="tag ok">Downloaded</span>`
         : c.progress
           ? `<span class="faint small">${esc(c.progress)}</span>`
@@ -2297,23 +2748,36 @@ function renderChapterList() {
             ? `<span class="tag" style="color:var(--bad);border:1px solid var(--bad)">Failed</span>`
             : c.queued
               ? `<span class="faint small">Queued</span>`
-              : `<button class="btn small" data-dl="${c.id}" aria-label="Download">${icon("download")}</button>`}
+              : `<button class="btn small" data-dl="${c.id}" aria-label="Download">${icon("download")}</button>`}</span>
       <span class="faint small">${fmtDate(c.date)}</span>
       <button class="icon-btn" data-more="${i}" title="More">${icon("moreHoriz")}</button>
     </div>`).join("")}</div>`;
-  host.querySelectorAll("[data-read]").forEach((el) => el.addEventListener("click", () => openReader(+el.dataset.read)));
-  host.querySelectorAll("[data-bm]").forEach((b) => b.addEventListener("click", async () => {
+  // Whole row opens the chapter/episode; the bookmark, download and
+  // more-options buttons keep their own actions (stopPropagation below).
+  host.querySelectorAll(".chapter-row[data-read]").forEach((row) => {
+    row.addEventListener("click", () => openReader(+row.dataset.read));
+    row.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      if (e.target !== row) return; // let button keys do their own thing
+      e.preventDefault();
+      openReader(+row.dataset.read);
+    });
+  });
+  host.querySelectorAll("[data-bm]").forEach((b) => b.addEventListener("click", async (e) => {
+    e.stopPropagation();
     const ch = S.chapters.find((c) => c.id === +b.dataset.bm);
     if (!ch) return;
     await invoke("set_chapter_bookmark", { chapterId: ch.id, bookmark: !ch.bookmark });
     ch.bookmark = !ch.bookmark; renderManga();
   }));
-  host.querySelectorAll("[data-dl]").forEach((b) => b.addEventListener("click", async () => {
+  host.querySelectorAll("[data-dl]").forEach((b) => b.addEventListener("click", async (e) => {
+    e.stopPropagation();
     try { await invoke("queue_chapter_download", { mangaId: S.manga.id, chapterId: +b.dataset.dl }); toast("Queued"); }
     catch (e) { toast(String(e), { err: true }); }
     refreshChapters();
   }));
   host.querySelectorAll("[data-more]").forEach((b) => b.addEventListener("click", (e) => {
+    e.stopPropagation();
     const i = +b.dataset.more; const c = S.chapters[i];
     const items = [
       { label: c.read ? "Mark as unread" : "Mark as read", icon: "checkCircle", outline: c.read, onClick: async () => { await invoke("mark_chapter_read", { chapterId: c.id, read: !c.read }); refreshChapters(true); } },
@@ -2345,17 +2809,23 @@ function clampCurF(n, cur, dual) {
   if (dual && n >= 2) return Math.min(cur, n - 2);
   return Math.min(cur, n - 1);
 }
+const seriesKind = (m) => (m && m.kind) || (m && m.source && m.source.startsWith("lnreader:") ? "novel" : m && m.source && m.source.startsWith("anime:") ? "anime" : "manga");
 function openReader(chapterIdx) {
   const m = S.manga;
   if (!m) return;
   const ch = S.chapters[chapterIdx];
   if (!ch) return;
+  const kind = seriesKind(m);
+  if (kind === "anime") { openPlayer(chapterIdx); return; }
   const custom = m.reader;
+  const nd = m.novelReader || S.novelDefaults || {};
   S.reader = {
     mangaId: m.id,
+    kind,
     chapters: S.chapters,
     idx: chapterIdx,
     pages: [],
+    html: null,
     loading: true,
     error: null,
     page: 0,
@@ -2364,6 +2834,9 @@ function openReader(chapterIdx) {
     rtl: custom ? custom.rtl : (S.defaults?.rtl || false),
     dual: custom ? custom.dual : (S.defaults?.dual !== false),
     custom: !!custom,
+    fontSize: nd.fontSize || 19,
+    lineHeight: nd.lineHeight || 1.75,
+    width: nd.width || 720,
     lastVisible: 0,
     wide: new Map(),
     reqId: 0,
@@ -2371,15 +2844,137 @@ function openReader(chapterIdx) {
   showView("reader");
   loadReaderChapter(chapterIdx);
 }
+async function openPlayer(chapterIdx, pin = {}) {
+  const m = S.manga;
+  if (!m) return;
+  const ch = S.chapters[chapterIdx];
+  if (!ch) return;
+  // Cold-open hygiene: a previous Esc/fullscreen close may have left the
+  // fullscreen chrome classes on; never inherit them into a fresh open.
+  if (!(S.reader && S.reader.kind === "anime")) {
+    document.body.classList.remove("player-fullscreen");
+    $("#view-reader")?.classList.remove("player-fullscreen");
+  }
+  const prev = S.reader && S.reader.kind === "anime" ? S.reader : null;
+  S.reader = {
+    mangaId: m.id, kind: "anime", chapters: S.chapters, idx: chapterIdx,
+    // Preserve fullscreen across episode switches (Todo.md: next-episode in
+    // fullscreen lost the flag, then Back raced the respawn and surfaced
+    // "player IPC connect failed: os error 2").
+    fullscreen: !!(prev && prev.fullscreen),
+    pages: [], html: null, loading: true, error: null, page: 0, startPage: 0,
+    mode: "paged", rtl: false, dual: false, custom: false, lastVisible: 0, wide: new Map(), reqId: 0,
+    playerState: prev && prev.idx === chapterIdx ? prev.playerState : null,
+    hosters: prev && prev.idx === chapterIdx ? prev.hosters || null : null,
+    curHoster: pin.hosterName || (prev && prev.idx === chapterIdx ? prev.curHoster || null : null),
+    curVideoUrl: pin.videoUrl || (prev && prev.idx === chapterIdx ? prev.curVideoUrl || null : null),
+    timestamps: prev && prev.idx === chapterIdx ? prev.timestamps || [] : [],
+  };
+  showView("reader");
+  const req = ++S.reader.reqId;
+  renderReader();
+  try {
+    // Aniyomi flow: try the servers in order, silently — first one on
+    // screen wins; if it fails (no playable video / player_open error),
+    // try the next, until all servers are tried. Only when every server
+    // fails do we tell the user the sources aren't working.
+    let streams = S.reader.hosters ? { hosters: S.reader.hosters } : await invoke("get_episode_streams", { mangaId: m.id, chapterId: ch.id });
+    if (!S.reader || S.reader.reqId !== req) return;
+    const hosters = (streams && streams.hosters) || [];
+    S.reader.hosters = hosters;
+    if (!hosters.length) throw new Error("No playable streams for this episode — the sources aren't working right now");
+    // A pinned hoster (or the one already playing) goes first; the rest
+    // keep their on-screen order.
+    const ordered = [...hosters];
+    const pinnedIdx = ordered.findIndex((h) => h.name === (pin.hosterName || S.reader.curHoster));
+    if (pinnedIdx > 0) ordered.unshift(ordered.splice(pinnedIdx, 1)[0]);
+    let lastErr = null;
+    for (const hoster of ordered) {
+      if (!S.reader || S.reader.reqId !== req) return;
+      try {
+        await playHosterVideo(hoster, req, pin.startSecs);
+        return;
+      } catch (e) {
+        if (!S.reader || S.reader.reqId !== req) return;
+        lastErr = e;
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error(String(lastErr || "No playable streams for this episode — the sources aren't working right now"));
+  } catch (e) {
+    if (!S.reader || S.reader.reqId !== req) return;
+    S.reader.error = String(e && e.message ? e.message : e);
+    S.reader.loading = false;
+    renderReader();
+  }
+}
+async function playHosterVideo(hoster, req, startSecs) {
+  const rd = S.reader;
+  if (!rd || !hoster) return;
+  const ch = rd.chapters[rd.idx];
+  let videos = hoster.videos;
+  if (!videos || !videos.length || hoster.lazy) {
+    videos = (await invoke("get_hoster_videos", { mangaId: rd.mangaId, hoster })) || [];
+    hoster.videos = videos;
+  }
+  if (!S.reader || S.reader.reqId !== req) return;
+  const playable = (videos || []).filter((v) => v && v.url);
+  if (!playable.length) throw new Error(`Server “${hoster.name}” returned no playable video`);
+  // Mirror the backend resolution: this series' Sub/Dub + quality overrides
+  // (series page) win over the global defaults (Settings → Reader/Player).
+  // AniWave-style hosters distinguish Sub/Dub only by videoTitle, and the old
+  // preferred/resolution order silently picked whichever came first. A video
+  // the user explicitly pinned (curVideoUrl, quality menu) still wins.
+  const audioPref = (S.manga && S.manga.audioPref) || (S.engine && S.engine.audioPref) || (S.settings && S.settings.animeAudioPref) || "sub";
+  const qualityPref = (S.manga && S.manga.qualityPref) || (S.engine && S.engine.qualityPref) || (S.settings && S.settings.animeQualityPref) || "1080";
+  let video = playable.find((v) => v.url === rd.curVideoUrl)
+    || pickVideoBoth(playable, audioPref, qualityPref);
+  rd.curHoster = hoster.name;
+  rd.curVideoUrl = video.url;
+  rd.timestamps = video.timestamps || [];
+  rd.pickHoster = false;
+  rd.loading = true;
+  renderReader();
+  const curPos = rd.playerState && Number.isFinite(Number(rd.playerState.timePos)) ? Number(rd.playerState.timePos) : (ch && ch.progressSecs) || 0;
+  await invoke("player_open", {
+    mangaId: rd.mangaId, chapterId: ch.id,
+    hosterName: hoster.name, videoUrl: video.url,
+    startSecs: startSecs != null ? startSecs : (curPos > 0 && !ch.read ? curPos : 0),
+  });
+  if (!S.reader || S.reader.reqId !== req) return;
+  S.reader.loading = false;
+  renderReader();
+  toast("Now playing");
+}
 async function loadReaderChapter(idx, lastPage = false) {
   const rd = S.reader; if (!rd) return;
   const ch = rd.chapters[idx]; if (!ch) return;
-  rd.idx = idx; rd.loading = true; rd.error = null; rd.pages = []; rd.page = 0; rd.lastVisible = 0;
+  if (rd.kind === "anime") { openPlayer(idx); return; }
+  rd.idx = idx; rd.loading = true; rd.error = null; rd.pages = []; rd.html = null; rd.page = 0; rd.lastVisible = 0;
   rd.startPage = lastPage ? Number.MAX_SAFE_INTEGER : (rd.idx === idx && !lastPage && ch.lastPage && !ch.read ? ch.lastPage : 0);
   rd.wide = new Map();
   const req = ++rd.reqId;
   renderReader();
   try {
+    if (rd.kind === "novel") {
+      const res = await invoke("get_novel_chapter", { mangaId: rd.mangaId, chapterId: ch.id });
+      if (!S.reader || S.reader.reqId !== req) return;
+      rd.html = (res && res.html) || "";
+      rd.downloaded = !!(res && res.downloaded);
+      rd.loading = false;
+      if (!rd.html) { rd.error = "This chapter has no text"; renderReader(); return; }
+      renderReader();
+      // restore scroll from permille (lastPage holds 0..1000 for novels)
+      const permille = ch.read ? 0 : Math.max(0, Math.min(1000, ch.lastPage || 0));
+      requestAnimationFrame(() => {
+        const stage = $("#rd-stage");
+        if (stage) {
+          const max = stage.scrollHeight - stage.clientHeight;
+          stage.scrollTop = Math.round((permille / 1000) * Math.max(0, max));
+        }
+        onNovelScroll();
+      });
+      return;
+    }
     const pages = (await invoke("get_reader_pages", { mangaId: rd.mangaId, chapterId: ch.id })) || [];
     if (!S.reader || S.reader.reqId !== req) return;
     if (!pages.length) { rd.error = "This chapter has no pages"; rd.loading = false; renderReader(); return; }
@@ -2400,6 +2995,23 @@ async function loadReaderChapter(idx, lastPage = false) {
     rd.error = String(e); rd.loading = false; renderReader();
   }
 }
+function onNovelScroll() {
+  const rd = S.reader; if (!rd || rd.kind !== "novel") return;
+  const stage = $("#rd-stage"); if (!stage) return;
+  const max = Math.max(1, stage.scrollHeight - stage.clientHeight);
+  const permille = Math.round((stage.scrollTop / max) * 1000);
+  rd.page = permille;
+  const done = permille >= 980;
+  rd.lastVisible = done ? 1 : 0;
+  const ch = rd.chapters[rd.idx]; if (!ch) return;
+  invoke("set_chapter_progress", { chapterId: ch.id, page: permille, isRead: done, mangaId: rd.mangaId }).catch(() => {});
+  const bar = $(".reader-progressbar > div");
+  if (bar) bar.style.width = `${Math.round((permille / 1000) * 100)}%`;
+}
+function persistNovelReader() {
+  const rd = S.reader; if (!rd) return;
+  invoke("set_novel_reader", { id: rd.mangaId, fontSize: rd.fontSize, lineHeight: rd.lineHeight, width: rd.width }).catch(() => {});
+}
 function currentSpread() {
   const rd = S.reader; if (!rd || !rd.pages.length) return [0, null];
   const n = rd.pages.length;
@@ -2410,6 +3022,8 @@ function currentSpread() {
 function readerSaveProgress() {
   const rd = S.reader; if (!rd) return;
   const ch = rd.chapters[rd.idx]; if (!ch) return;
+  if (rd.kind === "novel") { onNovelScroll(); return; }
+  if (rd.kind === "anime") return; // episode progress saves via player events
   const done = rd.pages.length > 0 && rd.lastVisible + 1 >= rd.pages.length;
   invoke("set_chapter_progress", {
     chapterId: ch.id, page: rd.page, isRead: done, mangaId: rd.mangaId,
@@ -2422,8 +3036,30 @@ function gotoChapter(newIdx, lastPage = false) {
   readerSaveProgress();
   loadReaderChapter(newIdx, lastPage);
 }
-function closeReader() {
+let _closingReader = false;
+async function closeReader() {
+  if (_closingReader) return; // double-Back / Esc races
+  _closingReader = true;
+  try {
   readerSaveProgress();
+  const wasAnime = !!(S.reader && S.reader.kind === "anime");
+  const wasFs = !!(wasAnime && S.reader.fullscreen);
+  if (wasAnime && wasFs) {
+    // Exit window fullscreen FIRST and await it, before stopping mpv —
+    // firing both concurrently raced the episode-switch respawn and
+    // surfaced the stale-pipe IPC error on Back.
+    stopFsBar();
+    S.reader.fullscreen = false;
+    document.body.classList.remove("player-fullscreen");
+    const rv = $("#view-reader"); if (rv) rv.classList.remove("player-fullscreen");
+    try { await invoke("player_toggle_fullscreen"); } catch {}
+  }
+  if (wasAnime) {
+    // Hide the embedded video surface first so it never lingers over the
+    // next view if the reader is reopened as manga/novel.
+    if (inTauri()) await invoke("player_layout", { x: 0, y: 0, w: 0, h: 0, scale: 1, visible: false }).catch(() => {});
+    await invoke("player_stop").catch(() => {});
+  }
   S.reader = null;
   if (S.manga) {
     const id = S.manga.id;
@@ -2434,6 +3070,9 @@ function closeReader() {
   } else {
     gotoTab(S.tab);
   }
+  } finally {
+    _closingReader = false;
+  }
 }
 
 
@@ -2441,6 +3080,8 @@ function renderReader() {
   const root = $("#view-reader");
   const rd = S.reader;
   if (!rd) { root.innerHTML = ""; return; }
+  if (rd.kind === "novel") return renderNovelReader(root, rd);
+  if (rd.kind === "anime") return renderPlayerReader(root, rd);
   const m = S.manga || {};
   const ch = rd.chapters[rd.idx] || {};
   const [first, second] = currentSpread();
@@ -2619,6 +3260,392 @@ async function toggleReaderBookmark() {
   renderReader();
 }
 
+
+function renderNovelReader(root, rd) {
+  const m = S.manga || {};
+  const ch = rd.chapters[rd.idx] || {};
+  const canPrev = rd.idx + 1 < rd.chapters.length;
+  const canNext = rd.idx > 0;
+  const pct = Math.min(100, Math.max(0, Math.round((rd.page || 0) / 10)));
+  const shownPct = rd.html ? `${pct}%` : "";
+  root.innerHTML = `
+    <div class="reader-bar novel-bar">
+      <button class="btn small" id="rd-back">${icon("arrowBack")} Back</button>
+      <div class="reader-center">
+        <button class="btn small" id="rd-prevch" ${canPrev ? "" : "disabled"} title="Previous chapter (older)" aria-label="Previous chapter">${icon("skipPrevious")}</button>
+        <span class="reader-title">${esc(m.title || "")} — ${esc(ch.name || "")}${shownPct ? ` · <span class="reader-page-ind">${shownPct}</span>` : ""}</span>
+        <button class="btn small" id="rd-nextch" ${canNext ? "" : "disabled"} title="Next chapter (newer)" aria-label="Next chapter">${icon("skipNext")}</button>
+      </div>
+      <label class="chk" style="color:#c6cdde">Font <input type="number" id="rd-n-font" min="14" max="28" value="${rd.fontSize}" style="width:56px"></label>
+      <label class="chk" style="color:#c6cdde">Width <input type="number" id="rd-n-width" min="480" max="1000" step="20" value="${rd.width}" style="width:64px"></label>
+      <button class="btn small ${ch.bookmark ? "on" : ""}" id="rd-bookmark" title="Bookmark this chapter (B)">${icon("bookmark", { outline: !ch.bookmark })} ${ch.bookmark ? "Bookmarked" : "Bookmark"}</button>
+    </div>
+    <div class="reader-progressbar"><div style="width:${pct}%"></div></div>
+    <div class="reader-stage novel-stage" id="rd-stage">
+      ${rd.loading && !rd.html
+        ? `<div class="reader-loading"><span class="spinner lg"></span><span>Loading chapter…</span></div>`
+        : rd.error
+          ? `<div class="reader-error"><div class="reader-error-ic">${icon("errorOutline", { outline: true, cls: "ic ic-hero" })}</div><span>${esc(rd.error)}</span><button class="btn" id="rd-retry">${icon("refresh")} Retry</button></div>`
+          : `<article class="novel-text" id="rd-novel" style="max-width:${rd.width}px;font-size:${rd.fontSize}px;line-height:${rd.lineHeight}">${rd.html || ""}</article>
+             <div style="text-align:center;padding:0 0 28px"><button class="btn" id="rd-next-btn" ${canNext ? "" : "disabled"}>Next chapter ${icon("play")}</button></div>`}
+    </div>`;
+  $("#rd-back", root).onclick = closeReader;
+  $("#rd-prevch", root)?.addEventListener("click", () => gotoChapter(rd.idx + 1, false));
+  $("#rd-nextch", root)?.addEventListener("click", () => gotoChapter(rd.idx - 1, false));
+  $("#rd-retry", root)?.addEventListener("click", () => loadReaderChapter(rd.idx));
+  $("#rd-next-btn", root)?.addEventListener("click", () => gotoChapter(rd.idx - 1, false));
+  $("#rd-bookmark", root).onclick = () => toggleReaderBookmark();
+  const fontInp = $("#rd-n-font", root);
+  const widthInp = $("#rd-n-width", root);
+  const applyNovel = () => {
+    rd.fontSize = Math.max(14, Math.min(28, parseInt(fontInp.value || "19", 10) || 19));
+    rd.width = Math.max(480, Math.min(1000, parseInt(widthInp.value || "720", 10) || 720));
+    const art = $("#rd-novel", root);
+    if (art) art.style.cssText = `max-width:${rd.width}px;font-size:${rd.fontSize}px;line-height:${rd.lineHeight}`;
+    persistNovelReader();
+  };
+  fontInp?.addEventListener("change", applyNovel);
+  widthInp?.addEventListener("change", applyNovel);
+  const stage = $("#rd-stage", root);
+  if (stage) stage.addEventListener("scroll", debounce(() => onNovelScroll(), 120), { passive: true });
+}
+
+/* Embedded mpv: the native video child window must exactly cover
+   #player-host. Report its rect (CSS px + scale factor) after every
+   player render and on resize; hide it when the host is gone. */
+let playerLayoutRO = null;
+function syncPlayerLayout() {
+  const el = $("#player-host");
+  if (!el) {
+    if (inTauri()) invoke("player_layout", { x: 0, y: 0, w: 0, h: 0, scale: 1, visible: false }).catch(() => {});
+    return;
+  }
+  const r = el.getBoundingClientRect();
+  const scale = window.devicePixelRatio || 1;
+  if (inTauri()) invoke("player_layout", { x: r.x, y: r.y, w: r.width, h: r.height, scale, visible: r.width > 0 && r.height > 0 }).catch(() => {});
+}
+function bindPlayerLayout() {
+  // renderReader replaces #player-host on every render, so (re)observe the
+  // CURRENT node each time; observing a detached node would go silent.
+  const el = $("#player-host");
+  if (!el) return;
+  if (typeof ResizeObserver === "undefined") {
+    if (!bindPlayerLayout._winBound) { bindPlayerLayout._winBound = true; window.addEventListener("resize", syncPlayerLayout); }
+    return;
+  }
+  if (!playerLayoutRO) playerLayoutRO = new ResizeObserver(() => syncPlayerLayout());
+  if (bindPlayerLayout._el !== el) {
+    if (bindPlayerLayout._el) playerLayoutRO.unobserve(bindPlayerLayout._el);
+    playerLayoutRO.observe(el);
+    bindPlayerLayout._el = el;
+  }
+}
+function fmtSecs(s) {
+  s = Math.max(0, Math.floor(Number(s) || 0));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  const p = (n) => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${p(m)}:${p(sec)}` : `${m}:${p(sec)}`;
+}
+/* In-place player progress update. NEVER re-render the player DOM on a
+   progress tick: renderPlayerReader rebuilds every control, so a click,
+   seek-drag or volume-drag landing between ticks was silently dropped
+   (the "most controls don't work" bug). Patch only the text/bar/range
+   values; a full render happens only on state-shape changes (paused flip,
+   new tracks, skip-segment change, error/loading), with the scrub/volume
+   ranges preserved across it. */
+function patchPlayerChrome(rd) {
+  const ps = rd.playerState || {};
+  const ch = rd.chapters[rd.idx] || {};
+  const pos = Number(ps.timePos ?? ch.progressSecs ?? 0);
+  const dur = Number(ps.duration ?? ch.durationSecs ?? 0);
+  const seekEl = $("#pl-seek");
+  if (seekEl && document.activeElement !== seekEl) {
+    if (dur > 0 && +seekEl.max !== Math.round(dur)) seekEl.max = Math.max(1, Math.round(dur));
+    seekEl.value = Math.round(pos);
+  }
+  const pct = dur > 0 ? Math.min(100, Math.round((pos / dur) * 100)) : 0;
+  // No top progress bar in the anime player (Todo.md round 11: only the
+  // bottom seek slider) — manga/novel readers keep theirs. The fullscreen
+  // slim bar's sliver is patched below with the rest of the fs bar.
+  const label = `${fmtSecs(pos)}${dur > 0 ? ` / ${fmtSecs(dur)}` : ""}`;
+  $$(".player-time").forEach((el) => { if (el.textContent !== label) el.textContent = label; });
+  const volEl = $("#pl-vol");
+  if (volEl && document.activeElement !== volEl && ps.volume != null) volEl.value = Math.round(Number(ps.volume) || 100);
+  const pp = $("#pl-playpause");
+  if (pp && pp.dataset.paused !== String(!!ps.paused)) {
+    pp.dataset.paused = String(!!ps.paused);
+    pp.innerHTML = `${icon(ps.paused ? "play" : "pause")} ${ps.paused ? "Play" : "Pause"}`;
+  }
+  // Track pickers: patch in place (never full-render on track-list events —
+  // that rebuilt #player-host and dropped control bindings after pause).
+  for (const kind of ["sub", "audio"]) {
+    const sel = $(`#pl-${kind}-sel`);
+    if (!sel) continue;
+    const items = (ps.trackList || []).filter((t) => t.type === kind && t.id != null && t.id !== false);
+    const cur = kind === "sub" ? ps.sid : ps.aid;
+    const val = cur == null || cur === false ? -1 : Number(cur);
+    const sig = items.map((t) => `${t.id}:${t.title || ""}:${t.lang || ""}`).join("|") + "#" + val;
+    if (sel.dataset.sig !== sig) {
+      sel.dataset.sig = sig;
+      sel.innerHTML = [`<option value="-1">None</option>`, ...items.map((t) => {
+        const name = t.title || t.lang || `${kind} ${t.id}`;
+        return `<option value="${esc(String(t.id))}">${esc(name)}${t.lang && t.title ? ` (${esc(t.lang)})` : ""}</option>`;
+      })].join("");
+    }
+    if (document.activeElement !== sel) sel.value = String(val);
+    sel.style.display = items.length ? "" : "none";
+  }
+  // Skip-segment button: toggle in place instead of re-rendering.
+  const skipBtn = $("#pl-skip");
+  const posNow = Number(ps.timePos ?? ch.progressSecs ?? 0);
+  const activeTs = (rd.timestamps || []).find((t) => posNow >= Number(t.start || 0) && posNow < Number(t.end || 0));
+  if (skipBtn && !activeTs) skipBtn.remove();
+  else if (!skipBtn && activeTs) {
+    const b = document.createElement("button");
+    b.className = "btn small primary"; b.id = "pl-skip";
+    b.title = `Skip to ${fmtSecs(activeTs.end)}`;
+    b.innerHTML = `Skip ${esc(activeTs.name || activeTs.kind || "segment")} ${icon("skipNext")}`;
+    b.addEventListener("click", () => invoke("player_seek", { secs: Number(activeTs.end || 0) }).catch(() => {}));
+    $(".player-chrome")?.before(b);
+  }
+  rd._plInSeg = !!activeTs;
+  // Fullscreen slim bar: patch in place too (never a full re-render).
+  const fsSeek = $("#fs-seek");
+  if (fsSeek && document.activeElement !== fsSeek) {
+    if (dur > 0 && +fsSeek.max !== Math.round(dur)) fsSeek.max = Math.max(1, Math.round(dur));
+    fsSeek.value = Math.round(pos);
+  }
+  const fsVol = $("#fs-vol");
+  if (fsVol && document.activeElement !== fsVol && ps.volume != null) fsVol.value = Math.round(Number(ps.volume) || 100);
+  const fsPP = $("#fs-playpause");
+  if (fsPP && fsPP.dataset.paused !== String(!!ps.paused)) {
+    fsPP.dataset.paused = String(!!ps.paused);
+    fsPP.innerHTML = `${icon(ps.paused ? "play" : "pause")} ${ps.paused ? "Play" : "Pause"}`;
+  }
+}
+let _togglingFs = false;
+async function togglePlayerFullscreen(rd) {
+  if (_togglingFs) return; // rapid F-key / button double-toggles desync
+  _togglingFs = true;
+  try {
+    const on = await invoke("player_toggle_fullscreen");
+    if (rd) rd.fullscreen = !!on;
+    // True fullscreen: hide the app chrome (titlebar + sidebar), zero the
+    // reader padding, and let the video stage take the whole client area;
+    // the control chrome overlays the bottom of the video instead of
+    // reserving layout space. syncPlayerLayout then stretches the native
+    // mpv host over the full-screen #player-host rect.
+    document.body.classList.toggle("player-fullscreen", !!on);
+    const root = $("#view-reader");
+    if (root) root.classList.toggle("player-fullscreen", !!on);
+    if (on) wakeFsBar(); else stopFsBar();
+    const btn = $("#pl-fullscreen");
+    if (btn) { btn.innerHTML = `${icon(on ? "fullscreenExit" : "fullscreen")} ${on ? "Exit fullscreen" : "Fullscreen"}`; btn.title = "Toggle fullscreen (F)"; }
+    requestAnimationFrame(() => syncPlayerLayout());
+    // Window resize settles over a few frames; re-sync to be safe.
+    setTimeout(() => syncPlayerLayout(), 120);
+    setTimeout(() => syncPlayerLayout(), 350);
+  } catch (e) { toast(String(e), { err: true }); }
+  finally { _togglingFs = false; }
+}
+/* Fullscreen slim bar (Todo.md: "no ui in fullscreen"): guaranteed HTML
+   affordance that lives below the video stage in flow, so the native mpv
+   HWND (raised HWND_TOP) can never cover it. Auto-dims to a progress
+   sliver after inactivity; any mouse move wakes it. uosc inside mpv is
+   flashed on entering fullscreen by the backend; this bar is the floor. */
+let _fsWakeTimer = null, _fsDimTimer = null, _fsMouseBound = false;
+function wakeFsBar() {
+  const bar = $(".player-fs-bar");
+  if (!bar) return;
+  bar.classList.remove("fs-dim");
+  clearTimeout(_fsDimTimer);
+  _fsDimTimer = setTimeout(() => { const b = $(".player-fs-bar"); if (b) b.classList.add("fs-dim"); }, 3500);
+  if (!_fsMouseBound) {
+    _fsMouseBound = true;
+    document.addEventListener("mousemove", () => {
+      if (S.reader && S.reader.kind === "anime" && S.reader.fullscreen) wakeFsBar();
+    }, { passive: true });
+  }
+}
+function stopFsBar() {
+  clearTimeout(_fsDimTimer);
+  if (_fsWakeTimer) { clearTimeout(_fsWakeTimer); _fsWakeTimer = null; }
+}
+function fsBarHtml(rd, ps, ch, pos, dur, pct) {
+  // String concatenation, NOT a template literal: this is interpolated
+  // inside renderPlayerReader's own nested template branch, where a
+  // backtick would terminate the outer template early.
+  // Round 12: Back | prev-ep | −10s | play/pause | +10s | next-ep | seek
+  // | time | volume | Exit fullscreen. No separate progress sliver after
+  // the toggle (the seek slider IS the progress display).
+  const canPrev = rd.idx + 1 < rd.chapters.length;
+  const canNext = rd.idx > 0;
+  return '<div class="player-fs-bar" id="pl-fs-bar">'
+    + '<div class="fs-bar-row">'
+    + '<button class="btn small" id="fs-back" title="Back (Esc)">' + icon("arrowBack") + ' Back</button>'
+    + '<button class="btn small" id="fs-prevch" title="Previous episode" aria-label="Previous episode" ' + (canPrev ? '' : 'disabled') + '>' + icon("skipPrevious") + '</button>'
+    + '<button class="btn small" id="fs-back10" title="Back 10 seconds" aria-label="Back 10 seconds">−10s</button>'
+    + '<button class="btn small" id="fs-playpause" data-paused="' + (!!ps.paused) + '" title="Play / pause (Space)">' + icon(ps.paused ? "play" : "pause") + ' ' + (ps.paused ? "Play" : "Pause") + '</button>'
+    + '<button class="btn small" id="fs-fwd10" title="Forward 10 seconds" aria-label="Forward 10 seconds">+10s</button>'
+    + '<button class="btn small" id="fs-nextch" title="Next episode" aria-label="Next episode" ' + (canNext ? '' : 'disabled') + '>' + icon("skipNext") + '</button>'
+    + '<input type="range" class="fs-seek" id="fs-seek" min="0" max="' + Math.max(1, Math.round(dur)) + '" value="' + Math.round(pos) + '" aria-label="Seek">'
+    + '<span class="reader-page-ind player-time">' + fmtSecs(pos) + (dur > 0 ? ' / ' + fmtSecs(dur) : '') + '</span>'
+    + '<label class="chk fs-vol">Vol <input type="range" id="fs-vol" min="0" max="130" value="' + Math.round(Number(ps.volume ?? 100) || 100) + '" aria-label="Volume"></label>'
+    + '<button class="btn small" id="fs-exit" title="Exit fullscreen (Esc/F)">' + icon("fullscreenExit") + ' Exit fullscreen</button>'
+    + '</div>'
+    + '</div>';
+}
+function bindFsBar(root, rd) {
+  $("#fs-back", root)?.addEventListener("click", () => closeReader());
+  $("#fs-exit", root)?.addEventListener("click", () => togglePlayerFullscreen(rd));
+  $("#fs-playpause", root)?.addEventListener("click", async () => { await invoke("player_pause").catch((e) => toast(String(e), { err: true })); wakeFsBar(); });
+  $("#fs-prevch", root)?.addEventListener("click", () => { gotoChapter(rd.idx + 1, false); wakeFsBar(); });
+  $("#fs-nextch", root)?.addEventListener("click", () => { gotoChapter(rd.idx - 1, false); wakeFsBar(); });
+  const curFsPos = () => {
+    const s = $("#fs-seek", root);
+    const fromSlider = s && document.activeElement === s ? Number(s.value) : NaN;
+    if (Number.isFinite(fromSlider)) return fromSlider;
+    return Number(rd.playerState?.timePos ?? 0) || 0;
+  };
+  $("#fs-back10", root)?.addEventListener("click", async () => { await invoke("player_seek", { secs: Math.max(0, curFsPos() - 10) }).catch(() => {}); wakeFsBar(); });
+  $("#fs-fwd10", root)?.addEventListener("click", async () => { await invoke("player_seek", { secs: curFsPos() + 10 }).catch(() => {}); wakeFsBar(); });
+  const volEl = $("#fs-vol", root);
+  volEl?.addEventListener("input", (e) => { rd._plVolHold = +e.target.value; invoke("player_set_volume", { volume: +e.target.value }).catch(() => {}); wakeFsBar(); });
+  volEl?.addEventListener("change", async (e) => { rd._plVolHold = null; await invoke("player_set_volume", { volume: +e.target.value }).catch(() => {}); wakeFsBar(); });
+  const seekEl = $("#fs-seek", root);
+  seekEl?.addEventListener("input", (e) => {
+    rd._plSeekHold = +e.target.value;
+    const dur = Number(seekEl.max || 0);
+    $$(".player-time").forEach((el) => { el.textContent = `${fmtSecs(+e.target.value)}${dur > 0 ? ` / ${fmtSecs(dur)}` : ""}`; });
+    wakeFsBar();
+  });
+  seekEl?.addEventListener("change", async (e) => { rd._plSeekHold = null; await invoke("player_seek", { secs: +e.target.value }).catch(() => {}); wakeFsBar(); });
+  wakeFsBar();
+}
+function renderPlayerReader(root, rd) {
+  const m = S.manga || {};
+  const ch = rd.chapters[rd.idx] || {};
+  const canPrev = rd.idx + 1 < rd.chapters.length;
+  const canNext = rd.idx > 0;
+  const ps = rd.playerState || {};
+  const pos = Number(ps.timePos ?? ps.progressSecs ?? ch.progressSecs ?? 0);
+  const dur = Number(ps.duration ?? ps.durationSecs ?? ch.durationSecs ?? 0);
+  const pct = dur > 0 ? Math.min(100, Math.round((pos / dur) * 100)) : 0;
+  const installed = S.player?.installed;
+  const installing = S.player?.state === "installing";
+  // OP/ED skip markers for the current video. (No hoster picker anymore:
+  // openPlayer silently tries the servers in order — see openPlayer.)
+  const qualityPickerHtml = (() => {
+    const hoster = (rd.hosters || []).find((h) => h.name === rd.curHoster);
+    if (!hoster || !hoster.videos || hoster.videos.length < 2) return "";
+    const items = hoster.videos.filter((v) => v.url).map((v, i) =>
+      `<button class="btn small ${v.url === rd.curVideoUrl ? "primary" : ""}" data-pl-quality="${esc(v.url)}">${esc(v.title || (`${v.resolution || ""}p`.replace(/^p$/, "auto")))}${v.preferred ? " ★" : ""}</button>`).join("");
+    return items ? `<div class="player-picker"><span class="faint small">Quality:</span> ${items}</div>` : "";
+  })();
+  const tsList = rd.timestamps || [];
+  const activeTs = tsList.find((t) => pos >= Number(t.start || 0) && pos < Number(t.end || 0));
+  // Sub/audio track pickers (from mpv's observed track-list). -1/off = None.
+  // mpv sends id:false for "no track" — never treat that as track 0/1.
+  const trackItems = (kind) => ((ps.trackList || []).filter((t) => t.type === kind && t.id != null && t.id !== false));
+  const trackPickerHtml = (kind, label, cur) => {
+    const items = trackItems(kind);
+    if (!items.length) return "";
+    const val = cur == null || cur === false ? -1 : Number(cur);
+    const opts = [`<option value="-1">None</option>`, ...items.map((t) => {
+      const name = t.title || t.lang || `${kind} ${t.id}`;
+      return `<option value="${esc(t.id)}" ${Number(t.id) === val ? "selected" : ""}>${esc(name)}${t.lang && t.title ? ` (${esc(t.lang)})` : ""}</option>`;
+    })].join("");
+    return `<label class="chk" style="color:#c6cdde">${label} <select id="pl-${kind}-sel" aria-label="${label}">${opts}</select></label>`;
+  };
+  const skipHtml = activeTs
+    ? `<button class="btn small primary" id="pl-skip" title="Skip to ${fmtSecs(activeTs.end)}">Skip ${esc(activeTs.name || activeTs.kind || "segment")} ${icon("skipNext")}</button>`
+    : "";
+  root.innerHTML = `
+    <div class="reader-bar player-bar">
+      <button class="btn small" id="rd-back">${icon("arrowBack")} Back</button>
+      <div class="reader-center">
+        <button class="btn small" id="rd-prevch" ${canPrev ? "" : "disabled"} title="Previous episode (older)" aria-label="Previous episode">${icon("skipPrevious")}</button>
+        <span class="reader-title">${esc(m.title || "")} — ${esc(ch.name || "")} · <span class="reader-page-ind player-time">${fmtSecs(pos)}${dur > 0 ? ` / ${fmtSecs(dur)}` : ""}</span></span>
+        <button class="btn small" id="rd-nextch" ${canNext ? "" : "disabled"} title="Next episode (newer)" aria-label="Next episode">${icon("skipNext")}</button>
+      </div>
+      <button class="btn small ${ch.bookmark ? "on" : ""}" id="rd-bookmark" title="Bookmark this episode (B)">${icon("bookmark", { outline: !ch.bookmark })} ${ch.bookmark ? "Bookmarked" : "Bookmark"}</button>
+    </div>
+    <div class="reader-stage player-stage" id="rd-stage">
+      ${rd.error
+        ? `<div class="reader-error"><div class="reader-error-ic">${icon("errorOutline", { outline: true, cls: "ic ic-hero" })}</div><span>${esc(rd.error)}</span>
+            ${installed ? `<button class="btn" id="rd-retry">${icon("refresh")} Retry</button>` : `<button class="btn primary" id="rd-player-install">${icon("download")} Install player</button>`}</div>`
+        : rd.loading
+          ? `<div class="reader-loading"><span class="spinner lg"></span><span>Starting player…</span></div>`
+          : `<div class="player-host" id="player-host"></div>
+             ${qualityPickerHtml}
+             ${skipHtml}
+             <div class="player-chrome">
+               <button class="btn small" id="pl-playpause" data-paused="${!!ps.paused}" title="Play / pause (Space)">${icon(ps.paused ? "play" : "pause")} ${ps.paused ? "Play" : "Pause"}</button>
+               <button class="btn small" id="pl-back10" title="Back 10 seconds">−10s</button>
+               <button class="btn small" id="pl-fwd10" title="Forward 10 seconds">+10s</button>
+               <input type="range" id="pl-seek" min="0" max="${Math.max(1, Math.round(dur))}" value="${Math.round(pos)}" style="flex:1" aria-label="Seek">
+               <label class="chk" style="color:#c6cdde">Volume <input type="range" id="pl-vol" min="0" max="130" value="${ps.volume ?? 100}" style="width:110px" aria-label="Volume"></label>
+               ${trackPickerHtml("sub", "Subs", ps.sid)}
+               ${trackPickerHtml("audio", "Audio", ps.aid)}
+               <span class="reader-page-ind player-time">${fmtSecs(pos)}${dur > 0 ? ` / ${fmtSecs(dur)}` : ""}</span>
+               <button class="btn small" id="pl-fullscreen" title="Toggle fullscreen (F)">${icon(rd.fullscreen ? "fullscreenExit" : "fullscreen")} ${rd.fullscreen ? "Exit fullscreen" : "Fullscreen"}</button>
+             </div>
+             ${installing ? `<div class="reader-loading"><span class="spinner lg"></span><span>${esc(S.player.message || "Installing player…")}</span></div>` : ""}`}</div>
+    ${fsBarHtml(rd, ps, ch, pos, dur, pct)}`;
+  $("#rd-back", root).onclick = closeReader;
+  $("#rd-prevch", root)?.addEventListener("click", () => gotoChapter(rd.idx + 1, false));
+  $("#rd-nextch", root)?.addEventListener("click", () => gotoChapter(rd.idx - 1, false));
+  $("#rd-retry", root)?.addEventListener("click", () => loadReaderChapter(rd.idx));
+  $("#rd-player-install", root)?.addEventListener("click", async () => {
+    try { await invoke("player_install"); toast("Installing the anime player…"); } catch (e) { toast(String(e), { err: true }); }
+  });
+  $("#rd-bookmark", root).onclick = () => toggleReaderBookmark();
+  const curPos = () => {
+    const s = $("#pl-seek", root);
+    const fromSlider = s && document.activeElement === s ? Number(s.value) : NaN;
+    if (Number.isFinite(fromSlider)) return fromSlider;
+    return Number(rd.playerState?.timePos ?? 0) || 0;
+  };
+  $("#pl-playpause", root)?.addEventListener("click", async () => { await invoke("player_pause").catch((e) => toast(String(e), { err: true })); });
+  $("#pl-back10", root)?.addEventListener("click", async () => { await invoke("player_seek", { secs: Math.max(0, curPos() - 10) }).catch(() => {}); });
+  $("#pl-fwd10", root)?.addEventListener("click", async () => { await invoke("player_seek", { secs: curPos() + 10 }).catch(() => {}); });
+  const seekEl = $("#pl-seek", root);
+  seekEl?.addEventListener("input", (e) => {
+    rd._plSeekHold = +e.target.value;
+    const label = fmtSecs(+e.target.value) + (dur > 0 ? ` / ${fmtSecs(dur)}` : "");
+    $$(".player-time").forEach((el) => { el.textContent = label; });
+  });
+  seekEl?.addEventListener("change", async (e) => { rd._plSeekHold = null; await invoke("player_seek", { secs: +e.target.value }).catch(() => {}); });
+  const volEl = $("#pl-vol", root);
+  volEl?.addEventListener("input", (e) => { rd._plVolHold = +e.target.value; invoke("player_set_volume", { volume: +e.target.value }).catch(() => {}); });
+  volEl?.addEventListener("change", async (e) => { rd._plVolHold = null; await invoke("player_set_volume", { volume: +e.target.value }).catch(() => {}); });
+  $("#pl-fullscreen", root)?.addEventListener("click", () => togglePlayerFullscreen(rd));
+  bindFsBar(root, rd);
+  if (rd.fullscreen) wakeFsBar();
+  // No in-mpv UI anymore (round 13: uosc removed) — the HTML bars above
+  // (windowed chrome + fullscreen bar) are the only player controls.
+  $("#pl-sub-sel", root)?.addEventListener("change", async (e) => { await invoke("player_set_track", { kind: "sub", trackId: +e.target.value }).catch((err) => toast(String(err), { err: true })); });
+  $("#pl-audio-sel", root)?.addEventListener("change", async (e) => { await invoke("player_set_track", { kind: "audio", trackId: +e.target.value }).catch((err) => toast(String(err), { err: true })); });
+  // Preserve a scrub/volume mid-gesture across a shape-change re-render
+  // (the in-place patch path never rebuilds the DOM, so this is belt-and-braces).
+  if (rd._plSeekHold != null && seekEl && document.activeElement !== seekEl) seekEl.value = rd._plSeekHold;
+  if (rd._plVolHold != null && volEl && document.activeElement !== volEl) volEl.value = rd._plVolHold;
+  root.querySelectorAll("[data-pl-quality]").forEach((b) => b.addEventListener("click", async () => {
+    const hoster = (rd.hosters || []).find((h) => h.name === rd.curHoster);
+    if (!hoster) return;
+    const wasPos = rd.playerState && Number.isFinite(Number(rd.playerState.timePos)) ? Number(rd.playerState.timePos) : 0;
+    rd.curVideoUrl = b.dataset.plQuality;
+    try { await playHosterVideo(hoster, rd.reqId, wasPos > 0 ? wasPos : undefined); }
+    catch (e) { rd.error = String(e); rd.loading = false; renderReader(); }
+  }));
+  $("#pl-skip", root)?.addEventListener("click", async () => {
+    if (activeTs) await invoke("player_seek", { secs: Number(activeTs.end || 0) }).catch(() => {});
+  });
+  // Position the native embedded-video window over #player-host (and keep
+  // it tracking on window resizes). rAF: rect is valid after layout.
+  bindPlayerLayout();
+  requestAnimationFrame(() => syncPlayerLayout());
+}
 
 // (tracker tokens are rendered in Settings; see TRACKER_SVCS below)
 const TRACKER_SVCS = [["anilist", "AniList"], ["mal", "MyAnimeList"], ["kitsu", "Kitsu"]];
@@ -2801,14 +3828,13 @@ async function renderHidden() {
 /* ---- settings ---- */
 const SETTINGS_SECTIONS = [
   { id: "sidebar", label: "Sidebar" },
-  { id: "server", label: "Extension server" },
+  { id: "server", label: "Extension servers" },
   { id: "browse", label: "Browse & search" },
   { id: "sync", label: "Sync" },
   { id: "downloads", label: "Downloads" },
   { id: "hidden", label: "Hidden section" },
   { id: "appearance", label: "Appearance" },
-  { id: "updates", label: "Updates" },
-  { id: "reader", label: "Reader defaults" },
+  { id: "reader", label: "Reader/Player defaults" },
   { id: "keybinds", label: "Keybinds" },
   { id: "advanced", label: "Advanced" },
   { id: "about", label: "About" },
@@ -2878,7 +3904,7 @@ function buildSettingsNav(root) {
 }
 function iconForSection(id) {
   const map = {
-    sidebar: "browse", server: "extension", browse: "public", sync: "sync",
+    sidebar: "browse", server: "extension", lightnovels: "menuBook", anime: "play", browse: "public", sync: "sync",
     downloads: "download", hidden: "visibilityOff", appearance: "palette",
     updates: "update", reader: "menuBook", keybinds: "menuBook", advanced: "extension", about: "info",
   };
@@ -2920,6 +3946,8 @@ async function renderSettings() {
   S.settings = (await invoke("get_settings")) || {};
   const s = S.settings;
   await loadStores();
+  await loadLnRepos();
+  await loadAnimeRepos();
   const navRows = S.navOrder.map((key, i) => {
     const t = TABS[key]; if (!t) return "";
     if (key === "hidden") return ""; // Hidden has no sidebar entry (see renderNav)
@@ -2957,8 +3985,8 @@ async function renderSettings() {
       <div class="field" style="margin-top:10px"><label>Collapsed by default</label>
         <label class="chk"><input type="checkbox" id="set-collapsed" ${S.collapsed ? "checked" : ""}> Start with the icon rail</label></div>
     </div>
-    <div class="set-section" data-set-section="server" id="set-sec-server"><h2>${icon("extension")} Extension server</h2>
-      <p class="hint">Tachiyomi extensions are Android apps. This app runs them through Suwayomi-Server, which it can download and run for you in the background (hidden, reachable only from this computer).</p>
+    <div class="set-section" data-set-section="server" id="set-sec-server"><h2>${icon("extension")} Extension servers</h2>
+      <p class="hint">Tachiyomi extensions are Android apps. This app runs them through Suwayomi-Server, which it can download and run for you in the background (hidden, reachable only from this computer). Light novels and anime run on their own servers below.</p>
       <div class="field"><label>Mode</label>
         <div class="seg" id="set-manage">
           <button class="${s.manageServer ? "active" : ""}" data-manage="1">Built-in (managed by this app)</button>
@@ -2967,6 +3995,21 @@ async function renderSettings() {
       <div id="set-server-body">${serverSettingsHtml(srv, s)}</div>
       <div class="field" style="margin-top:12px"><label>Extension repositories</label></div>
       <div id="set-repos">${reposHtml()}</div>
+      <div class="section-title" id="set-sec-lightnovels" style="margin-top:26px">${icon("menuBook")} Light novels</div>
+      <p class="hint">Light-novel plugins (LNReader JavaScript) run in a small Node sidecar this app downloads and manages — nothing is bundled in the installer; click Install below to download it (~30 MB) once. Plugins are third-party code running locally; they only get network + storage access inside their own folder.</p>
+      <div id="set-ln-body">${lnSettingsHtml(S.lnServer || {}, s)}</div>
+      <div class="field" style="margin-top:12px"><label>Plugin repositories</label></div>
+      <div id="set-ln-repos">${lnReposHtml()}</div>
+      <div class="field" style="margin-top:12px"><label>Novel reader</label><span class="faint small">Font size / line height / width defaults (per-series overrides live in the reader).</span></div>
+      <div class="field"><label>Font size</label><input type="number" id="set-novel-font" min="14" max="28" value="${esc(s.novelFontSize || 0)}" style="max-width:110px"><span class="faint small">0 = app default (19)</span></div>
+      <div class="field"><label>Line height</label><input type="number" id="set-novel-lh" min="1" max="2.5" step="0.05" value="${esc(s.novelLineHeight || 0)}" style="max-width:110px"><span class="faint small">0 = app default (1.75)</span></div>
+      <div class="field"><label>Text width</label><input type="number" id="set-novel-width" min="480" max="1000" step="20" value="${esc(s.novelWidth || 0)}" style="max-width:110px"><span class="faint small">px; 0 = app default (720)</span></div>
+      <div class="section-title" id="set-sec-anime" style="margin-top:26px">${icon("play")} Anime</div>
+      <p class="hint">Anime extensions are installed from Browse → Extensions and run on the managed extension server (the TachiPi fork, which hosts Aniyomi AnimeSource APKs). If you run your own upstream Suwayomi-Server instead, it is manga-only: installed anime sources wait (tagged “needs server”) until an anime-capable server is running. The mpv player and ffmpeg used for playback and episode downloads are downloaded on request below; nothing video-related is bundled.</p>
+      <div id="set-eng-body">${engSettingsHtml(S.engine || {})}</div>
+      <div id="set-player-body">${playerSettingsHtml(S.player || {})}</div>
+      <div class="field" style="margin-top:12px"><label>Anime extension repositories</label><span class="faint small">Aniyomi APK repositories (index.min.json). Installs happen in Browse → Extensions.</span></div>
+      <div id="set-anime-repos">${animeReposHtml()}</div>
     </div>
     <div class="set-section" data-set-section="browse" id="set-sec-browse"><h2>${icon("public")} Browse & search</h2>
       <p class="hint">Pin sources on the Browse page (pin icon) to keep them at the top of the source list. Turn this on to only show global-search results from pinned sources.</p>
@@ -2996,9 +4039,9 @@ function settingsTailHtml(s) {
       <div class="field"><label>Folder</label>
         <input type="text" id="set-dldir" value="${esc(s.dlDir || "")}" style="flex:1;max-width:380px">
         <button class="btn small" id="set-dldir-choose">${icon("folderOpen")} Choose…</button></div>
-      <div class="field"><label class="chk"><input type="checkbox" id="set-cbz" ${s.dlCbz ? "checked" : ""}> Save chapters as .cbz</label></div>
-      <div class="field"><label class="chk"><input type="checkbox" id="set-autodl" ${s.autoDownload ? "checked" : ""}> Auto-download new chapters (all library series, except any excluded on its series page)</label></div>
-      <div class="field"><label class="chk"><input type="checkbox" id="set-autodl-unread" ${s.autoDlUnreadOnly ? "checked" : ""} ${s.autoDownload ? "" : "disabled"}> …unread chapters only</label></div>
+      <div class="field"><label class="chk chk-first"><input type="checkbox" id="set-cbz" ${s.dlCbz ? "checked" : ""}> Save chapters as .cbz</label></div>
+      <div class="field"><label class="chk chk-first"><input type="checkbox" id="set-autodl" ${s.autoDownload ? "checked" : ""}> Auto-download new episodes/chapters (all library series, except any excluded on its series page)</label></div>
+      <div class="field" style="margin-left:26px"><label class="chk chk-first"><input type="checkbox" id="set-autodl-unread" ${s.autoDlUnreadOnly ? "checked" : ""} ${s.autoDownload ? "" : "disabled"}> …unread only</label></div>
     </div>
     <div class="set-section" data-set-section="hidden" id="set-sec-hidden"><h2>${icon("visibilityOff", { outline: true })} Hidden section</h2>
       <p class="hint">Series hidden with Hide move to the locked Hidden tab and vanish from Library, History and Browse — nothing on disk changes. It locks again whenever the app closes.</p>
@@ -3035,15 +4078,10 @@ function settingsTailHtml(s) {
         </div></div>
       <p class="hint">Runs “Update library” automatically while the app is open. The first run is one interval after enabling.</p>
     </div>
-    <div class="set-section" data-set-section="updates" id="set-sec-updates"><h2>${icon("update")} Updates</h2>
-      <div class="field"><label class="chk"><input type="checkbox" id="set-check-updates" ${s.checkUpdatesOnStart ? "checked" : ""}> Check for app updates on startup (daily, GitHub)</label></div>
-      <div class="field"><label>TachiPi</label><span>${esc(S.meta?.version || "")}</span>
-        <button class="btn small" id="set-updates-check">Check for updates</button>
-        <button class="btn small ghost" id="set-updates-releases">Releases page</button></div>
-      <div id="set-updates-result"></div>
-    </div>
-    <div class="set-section" data-set-section="reader" id="set-sec-reader"><h2>${icon("menuBook")} Reader defaults</h2>
-      <p class="hint">Changing the reader inside a series is remembered for that series only.</p>
+
+    <div class="set-section" data-set-section="reader" id="set-sec-reader"><h2>${icon("menuBook")} Reader/Player defaults</h2>
+      <p class="hint">Defaults for reading and playback. Changing the reader inside a series is remembered for that series only; an anime series can override the episode audio below on its series page.</p>
+      <div class="section-title" style="margin-top:14px">${icon("menuBook")} Comics</div>
       <div class="field"><label>Default mode</label>
         <div class="seg" id="set-rmode">
           <button class="${s.mode !== "webtoon" ? "active" : ""}" data-rmode="paged">Paged</button>
@@ -3053,6 +4091,13 @@ function settingsTailHtml(s) {
         <label class="chk"><input type="checkbox" id="set-rtl" ${s.rtl ? "checked" : ""}> Right-to-left (paged)</label>
         <label class="chk"><input type="checkbox" id="set-dual" ${s.dual ? "checked" : ""}> Two pages at a time (paged)</label>
       </div>
+      <div class="section-title" style="margin-top:18px">${icon("play")} Anime</div>
+      <div class="field"><label>Episode audio</label>
+        <span class="seg" id="set-audiopref">${[["sub", "Sub"], ["dub", "Dub"], ["auto", "Auto"]].map(([v, l2]) => `<button class="btn small${(s.animeAudioPref || S.engine?.audioPref || "sub") === v ? " active" : ""}" data-playerpref="${v}">${l2}</button>`).join("")}</span>
+        <span class="faint small" style="margin-left:8px">Which variant plays/downloads by default when a source offers both (e.g. AniWave Sub/Dub). Sub downloads include subtitle files.</span></div>
+      <div class="field"><label>Default quality</label>
+        <span class="seg" id="set-qualitypref">${[["2160", "4K"], ["1080", "1080p"], ["720", "720p"], ["480", "480p"], ["360", "360p"], ["auto", "Auto"]].map(([v, l2]) => `<button class="btn small${(s.animeQualityPref || S.engine?.qualityPref || "1080") === v ? " active" : ""}" data-qualitypref="${v}">${l2}</button>`).join("")}</span>
+        <span class="faint small" style="margin-left:8px">Global default for streaming and downloads. Picks the closest quality at or below the chosen one when it's unavailable; Auto uses the source's own default. A series page can override this.</span></div>
     </div>
     <div class="set-section" data-set-section="keybinds" id="set-sec-keybinds"><h2>${icon("menuBook")} Keybinds</h2>
       <p class="hint">Click a binding, then press the new key (with Ctrl/Alt/⌘ as needed). Conflicting and reserved keys (e.g. Ctrl+W) are rejected. Escape cancels capture; Clear unbinds (reader chapter keys fall back to automatic advance).</p>
@@ -3082,7 +4127,11 @@ function settingsTailHtml(s) {
     </div>
     <div class="set-section" data-set-section="about" id="set-sec-about"><h2>${icon("info")} About</h2>
       <div class="field"><label>TachiPi</label><span>${esc(S.meta?.version || "")}</span></div>
-      <p class="hint">Update checks live in the <strong>Updates</strong> section above.</p>
+      <div class="field"><label class="chk"><input type="checkbox" id="set-check-updates" ${s.checkUpdatesOnStart ? "checked" : ""}> Check for app updates on startup (daily, GitHub)</label></div>
+      <div class="field"><label>Updates</label>
+        <button class="btn small" id="set-updates-check">Check for updates</button>
+        <button class="btn small ghost" id="set-updates-releases">Releases page</button></div>
+      <div id="set-updates-result"></div>
     </div>`;
 }
 function serverSettingsHtml(srv, s) {
@@ -3097,6 +4146,8 @@ function serverSettingsHtml(srv, s) {
         ${srv.state === "running" ? `<button class="btn small" id="set-srv-stop">Stop</button><button class="btn small" id="set-srv-restart">Restart</button>` : ""}
         ${srv.state === "failed" ? (srv.installed ? `<button class="btn small" id="set-srv-start">Start</button>` : `<button class="btn small primary" id="set-srv-install">Download and set up (about 330 MB)</button>`) : ""}
       </div>
+      <div class="field"><label>Server version</label><span>${esc(srv.installedVersion || srv.pinnedVersion || "—")}${srv.pinnedVersion ? ` <span class="faint">(pinned ${esc(srv.pinnedVersion)})</span>` : ""}</span></div>
+      ${srv.updateAvailable ? `<div class="banner warn"><div class="grow"><strong>A newer server build is pinned.</strong><div class="subtitle">Updating replaces only the server files; your server data is kept.</div></div><button class="btn small primary" id="set-srv-update">Update server</button></div>` : ""}
       <div class="field"><label>Server data</label><span class="code">${esc(srv.dataDir || "")}</span></div>
       <div class="field"><label>Log file</label><span class="code">${esc(srv.logPath || "")}</span></div>`;
   }
@@ -3151,6 +4202,244 @@ function syncSettingsHtml(sy, s) {
       <button class="btn small primary" id="set-sync-add">Pair device</button></div>
     ${rows}
     <div class="field"><label>Log file</label><span class="code">${esc(sy.logPath || "")}</span></div>`;
+}
+function lnSettingsHtml(ln, s) {
+  const st = { notInstalled: "Not installed", installing: ln.message || "Installing…", stopped: "Stopped", starting: "Starting…", running: "Running", failed: ln.message || "Failed" }[ln.state] || ln.state || "—";
+  const color = ln.state === "running" ? "var(--good)" : ln.state === "failed" ? "var(--bad)" : ["installing", "starting"].includes(ln.state) ? "var(--warn)" : "var(--muted)";
+  return `<div class="field"><label>Status</label><span style="color:${color}">${esc(st)}</span>
+      ${ln.state === "installing" ? `<div class="progress" style="flex:1;max-width:300px"><div style="width:${Math.round((ln.frac || 0) * 100)}%\"></div></div>` : ""}</div>
+    <div class="field"><label></label>
+      ${ln.state === "notInstalled" ? `<button class="btn primary small" id="set-ln-install">${icon("download")} Download and set up (about 30 MB)</button>` : ""}
+      ${ln.state === "stopped" ? `<button class="btn small" id="set-ln-start">Start</button>` : ""}
+      ${ln.state === "running" ? `<button class="btn small" id="set-ln-stop">Stop</button><button class="btn small" id="set-ln-restart">Restart</button>` : ""}
+      ${ln.state === "failed" ? (ln.installed ? `<button class="btn small" id="set-ln-start">Start</button>` : `<button class="btn primary small" id="set-ln-install">${icon("download")} Download and set up (about 30 MB)</button>`) : ""}
+    </div>
+    <div class="field"><label>Plugins folder</label><span class="code">${esc(ln.pluginsDir || "")}</span></div>
+    <div class="field"><label>Log file</label><span class="code">${esc(ln.logPath || "")}</span></div>`;
+}
+function engSettingsHtml(en) {
+  const st = { notInstalled: "Not installed", installing: en.message || "Installing…", stopped: "Stopped", starting: "Starting…", running: "Running", failed: en.message || "Failed" }[en.state] || en.state || "—";
+  const color = en.state === "running" ? "var(--good)" : en.state === "failed" ? "var(--bad)" : ["installing", "starting"].includes(en.state) ? "var(--warn)" : "var(--muted)";
+  const hostTxt = en.animeHost ? "Anime host ready — Aniyomi APK sources can play" : "Running server has no anime host (manga unaffected) — update it below to the pinned fork build to enable anime.";
+  return `<div class="field"><label>Anime engine</label><span style="color:${color}">${esc(st)}</span>
+      ${en.state === "installing" ? `<div class="progress" style="flex:1;max-width:300px"><div style="width:${Math.round((en.frac || 0) * 100)}%"></div></div>` : ""}</div>
+    <div class="field"><label></label>
+      ${en.state === "stopped" ? `<button class="btn small" id="set-eng-start">Start</button>` : ""}
+      ${en.state === "running" ? `<button class="btn small" id="set-eng-stop">Stop</button><button class="btn small" id="set-eng-restart">Restart</button>` : ""}
+      ${en.state === "failed" ? (en.installed ? `<button class="btn small" id="set-eng-start">Start</button>` : `<button class="btn small primary" id="set-eng-install">Download and set up</button>`) : ""}
+      ${en.state === "notInstalled" ? `<button class="btn primary small" id="set-eng-install">Download and set up (about 330 MB)</button>` : ""}
+    </div>
+    <div class="field"><label>Anime host</label><span class="faint small">${esc(hostTxt)}</span></div>
+    <div class="field"><label>WebView extractors</label><label class="chk"><input type="checkbox" id="set-eng-webview" ${en.webviewOn ? "checked" : ""}> Allow sources to use a WebView</label></div>
+    <div class="field"><label>APKs folder</label><span class="code">${esc(en.apksDir || "")}</span></div>
+    <div class="field"><label>Log file</label><span class="code">${esc(en.logPath || "")}</span></div>`;
+}
+function playerSettingsHtml(pl) {
+  const st = { notInstalled: "Not installed", installing: pl.message || "Installing…", ready: "Installed", failed: pl.message || "Failed" }[pl.state] || pl.state || "—";
+  const color = pl.state === "ready" ? "var(--good)" : pl.state === "failed" ? "var(--bad)" : pl.state === "installing" ? "var(--warn)" : "var(--muted)";
+  return `<div class="field"><label>Player</label><span style="color:${color}">${esc(st)}</span>
+      ${pl.state === "installing" ? `<div class="progress" style="flex:1;max-width:300px"><div style="width:${Math.round((pl.frac || 0) * 100)}%\"></div></div>` : ""}</div>
+    <div class="field"><label></label>
+      ${!pl.installed && pl.state !== "installing" ? `<button class="btn primary small" id="set-player-install">${icon("download")} Install player (about 240 MB)</button>` : ""}
+      ${pl.state === "installing" ? `<span class="faint small">Downloading mpv + ffmpeg…</span>` : ""}
+    </div>
+    <div class="field"><label>Log file</label><span class="code">${esc(pl.logPath || "")}</span></div>`;
+}
+function lnReposHtml() {
+  const rows = (S.lnRepos || []).map((r) => `
+    <div class="row"><div class="row-main"><div class="row-sub code">${esc(r.url)}</div></div>
+    <label class="chk"><input type="checkbox" data-ln-repo-enabled="${esc(r.url)}" ${r.enabled ? "checked" : ""}> Enabled</label>
+    <button class="btn small danger" data-ln-repo-del="${esc(r.url)}">Remove</button></div>`).join("");
+  return `<div class="list">${rows || `<p class="faint" style="padding:10px">No plugin repositories yet — add one below.</p>`}</div>
+    <div class="field" style="margin-top:12px"><label style="min-width:auto">Index URL</label>
+      <input type="text" id="ln-repo-url" placeholder="https://…/plugins.min.json" style="flex:1;max-width:460px">
+      <button class="btn small primary" id="ln-repo-add">Add</button></div>
+    <p class="faint small" style="margin-top:6px">The official LNReader repository is seeded by default. Plugins are installed from Browse → Extensions.</p>`;
+}
+async function loadLnRepos() {
+  try { S.lnRepos = (await invoke("ln_list_repositories")) || []; } catch { S.lnRepos = []; }
+  return S.lnRepos;
+}
+async function loadLnPlugins() {
+  if (S.lnPluginsLoading) return;
+  S.lnPluginsLoading = true;
+  try { S.lnPlugins = (await invoke("ln_list_available_plugins")) || []; }
+  catch (e) { toast(`Light-novel plugin list failed: ${e}`, { err: true }); S.lnPlugins = []; }
+  S.lnPluginsLoading = false;
+}
+function lnPluginRowHtml(e) {
+  return `
+      <div class="row">
+        ${e.iconUrl ? `<img class="thumb" loading="lazy" src="${esc(imgUrl(e.iconUrl))}" alt="">` : thumbFallbackHtml()}
+        <span class="tag lang">${esc((e.lang || "en").toUpperCase())}</span>
+        <div class="row-main"><strong>${esc(e.name)}</strong> <span class="faint">v${esc(e.version)}</span>
+          ${e.hasUpdate ? ` <span class="tag warn">update available</span>` : ""}</div>
+        ${S.lnBusy.has(e.id) ? `<span class="spinner"></span>`
+          : e.installed
+            ? `${e.hasUpdate ? `<button class="btn small" data-ln="update" data-pid="${esc(e.id)}">Update</button>` : ""}
+              <button class="btn small danger" data-ln="uninstall" data-pid="${esc(e.id)}">Uninstall</button>`
+            : `<button class="btn small primary" data-ln="install" data-pid="${esc(e.id)}">Install</button>`}
+      </div>`;
+}
+function lnPluginsSectionHtml() {
+  // Status + repositories only: the plugins themselves are listed once, in
+  // the "Light novels" kind group at the top of this tab.
+  const ln = S.lnServer || {};
+  const statusBlock = ln.state === "notInstalled"
+    ? `<div class="banner"><div class="banner-ic">${icon("extension")}</div><div class="grow"><strong>Set up light novels.</strong><div class="subtitle">LNReader plugins run in a Node sidecar the app downloads once (~30 MB) — nothing is bundled in the installer.</div></div><button class="btn primary" id="ln-setup">${icon("download")} Download & set up</button></div>`
+    : ln.state === "installing"
+      ? `<div class="banner"><span class="spinner"></span><div class="grow">${esc(ln.message || "Setting up…")}<div class="progress banner-progress"><div style="width:${Math.round((ln.frac || 0) * 100)}%\"></div></div></div></div>`
+      : ln.state === "failed"
+        ? `<div class="banner err"><div class="grow">${esc(ln.message || "Light-novel server failed")}</div><button class="btn" id="ln-setup">${icon("refresh")} Try again</button></div>`
+        : ln.state !== "running"
+          ? `<div class="banner warn"><div class="grow">The light-novel server is stopped.</div><button class="btn" id="ln-start">Start</button></div>`
+          : "";
+  return `${statusBlock}
+    <div class="section-title" style="margin-top:8px">Light-novel plugin repositories</div>
+    <div id="ln-repos-browse">${lnReposHtml()}</div>`;
+}
+async function loadAnimeRepos() {
+  try { S.animeRepos = (await invoke("anime_list_repositories")) || []; } catch { S.animeRepos = []; }
+  return S.animeRepos;
+}
+async function loadAnimeExts() {
+  if (S.animeExtsLoading) return false;
+  S.animeExtsLoading = true;
+  try { S.animeExts = (await invoke("anime_list_available_extensions")) || []; }
+  catch (e) { S.animeExtsLoading = false; return false; } // keep previous list; caller decides how to report
+  S.animeExtsLoading = false;
+  return true;
+}
+function animeExtRowHtml(e) {
+  return `
+      <div class="row">
+        <span class="tag lang">${esc((e.lang || "all").toUpperCase())}</span>
+        <div class="row-main"><strong>${esc(e.name)}</strong> <span class="faint">v${esc(e.version)}</span>
+          ${e.nsfw ? ` <span class="tag nsfw">18+</span>` : ""}${e.hasUpdate ? ` <span class="tag warn">update available</span>` : ""}
+          <div class="row-sub">${esc((e.sources || []).map((s) => (typeof s === "string" ? s : (s && s.name) || "")).filter(Boolean).join(" · "))}</div></div>
+        ${S.animeBusy.has(e.pkg) ? `<span class="spinner"></span>`
+          : e.installed
+            ? `${e.hasUpdate ? `<button class="btn small" data-anime="update" data-pkg="${esc(e.pkg)}">Update</button>` : ""}
+              <button class="btn small danger" data-anime="uninstall" data-pkg="${esc(e.pkg)}">Uninstall</button>`
+            : `<button class="btn small primary" data-anime="install" data-pkg="${esc(e.pkg)}">Install</button>`}
+      </div>`;
+}
+function animeReposHtml() {
+  // Plug-and-play catalog: every built-in index is present here, but only
+  // ticked (enabled) repositories serve extensions in Browse → Extensions.
+  // Built-ins are disabled rather than removed (they re-seed on upgrade);
+  // custom URLs added below can be removed freely.
+  const rows = (S.animeRepos || []).map((r) => `
+    <div class="row"><div class="row-main"><strong>${esc(r.name || "Custom repository")}</strong>
+      ${r.builtin ? ` <span class="tag lang">${r.url === "https://raw.githubusercontent.com/aniyomiorg/aniyomi-extensions/repo/index.min.json" ? "OFFICIAL" : "BUILT-IN"}</span>` : ""}
+      ${r.note ? `<div class="row-sub">${esc(r.note)}</div>` : ""}
+      <div class="row-sub code">${esc(r.url)}</div></div>
+    <label class="chk"><input type="checkbox" data-anime-repo-enabled="${esc(r.url)}" ${r.enabled ? "checked" : ""}> Enabled</label>
+    ${r.builtin ? "" : `<button class="btn small danger" data-anime-repo-del="${esc(r.url)}">Remove</button>`}</div>`).join("");
+  return `<div class="list">${rows || `<p class="faint" style="padding:10px">No anime repositories yet — add one below.</p>`}</div>
+    <div class="field" style="margin-top:12px"><label style="min-width:auto">Index URL</label>
+      <input type="text" id="anime-repo-url" placeholder="https://…/index.min.json" style="flex:1;max-width:460px">
+      <button class="btn small primary" id="anime-repo-add">Add</button></div>
+    <p class="faint small" style="margin-top:6px">Built-in catalog: all of these are present, but only ticked repositories serve extensions in Browse → Extensions. On a fresh install the official repo and Salmanbappi (verified against the fork's anime host) are ticked; tick any other community catalog to opt in. Community APKs are third-party code — install per-extension from Browse → Extensions.</p>`;
+}
+function animeExtensionsSectionHtml() {
+  // Repositories only: the APKs themselves are listed once, in the "Anime"
+  // kind group at the top of this tab.
+  return `
+    <p class="hint" style="margin-bottom:10px">Aniyomi extensions are Android APKs (AnimeSource). Installing one registers its sources in Browse (the extension server downloads and runs the APK); playback routes through the server's anime host. With a self-run upstream Suwayomi-Server (manga-only), APK sources report “no anime host yet” until an anime-capable server is running. Episode playback uses hosters → videos, exactly like Aniyomi.</p>
+    <div id="anime-repos-browse">${animeReposHtml()}</div>`;
+}
+function bindAnimeButtons(root) {
+  root.querySelectorAll("[data-anime-repo-del]").forEach((b) => b.addEventListener("click", async () => {
+    try { await invoke("anime_remove_repository", { url: b.dataset.animeRepoDel }); toast("Repository removed"); } catch (e) { toast(String(e), { err: true }); }
+    await loadAnimeRepos(); await loadAnimeExts();
+    if (S.tab === "browse") renderBrowse(); else if (S.tab === "settings") renderSettings();
+  }));
+  root.querySelectorAll("[data-anime-repo-enabled]").forEach((c) => c.addEventListener("change", async () => {
+    try { await invoke("anime_set_repository_enabled", { url: c.dataset.animeRepoEnabled, enabled: c.checked }); }
+    catch (e) { toast(String(e), { err: true }); c.checked = !c.checked; return; }
+    await loadAnimeRepos(); await loadAnimeExts();
+    if (S.tab === "browse") renderBrowse(); else if (S.tab === "settings") renderSettings();
+  }));
+  $("#anime-repo-add", root)?.addEventListener("click", async () => {
+    const url = $("#anime-repo-url", root)?.value.trim();
+    if (!url) return;
+    try { await invoke("anime_add_repository", { url }); toast("Repository added"); } catch (e) { toast(String(e), { err: true }); }
+    await loadAnimeRepos(); await loadAnimeExts();
+    if (S.tab === "browse") renderBrowse(); else if (S.tab === "settings") renderSettings();
+  });
+  root.querySelectorAll("[data-anime]").forEach((b) => b.addEventListener("click", async () => {
+    const action = b.dataset.anime, pkg = b.dataset.pkg;
+    S.animeBusy.add(pkg); renderBrowse();
+    const verbs = { install: "installed", update: "updated", uninstall: "uninstalled" };
+    try {
+      await invoke(`anime_${action}_extension`, { pkg });
+      // Verify against reality: reload the list (one retry on transient
+      // failure) and only claim success when the package's installed flag
+      // actually matches. A backend that resolved but left no row (schema
+      // drift, etc.) shows up here instead of a false "installed".
+      let loaded = await loadAnimeExts();
+      if (!loaded) loaded = await loadAnimeExts();
+      if (loaded) {
+        const now = (S.animeExts || []).find((x) => x.pkg === pkg);
+        const wantInstalled = action !== "uninstall";
+        if (wantInstalled && !now?.installed) throw new Error("the extension did not register as installed — check the logs / try again");
+        if (!wantInstalled && now?.installed) throw new Error("the extension is still installed");
+      }
+      toast(`Extension ${verbs[action] || action + "ed"}`);
+    }
+    catch (e) { toast(`Extension action failed: ${e}`, { err: true }); }
+    S.animeBusy.delete(pkg);
+    await loadAnimeExts(); await loadSources(true); renderBrowse();
+  }));
+}
+function bindLnButtons(root) {
+  $("#set-ln-install", root)?.addEventListener("click", async () => { await invoke("ln_server_install"); toast("Setting up the light-novel server…"); });
+  $("#ln-setup", root)?.addEventListener("click", async () => { await invoke("ln_server_install"); toast("Setting up the light-novel server…"); });
+  $("#set-ln-start", root)?.addEventListener("click", async () => { await invoke("ln_server_start"); });
+  $("#ln-start", root)?.addEventListener("click", async () => { await invoke("ln_server_start"); });
+  $("#set-ln-stop", root)?.addEventListener("click", async () => { await invoke("ln_server_stop"); });
+  $("#set-ln-restart", root)?.addEventListener("click", async () => { await invoke("ln_server_restart"); });
+  $("#ln-refresh", root)?.addEventListener("click", async () => { await loadLnRepos(); await loadLnPlugins(); renderBrowse(); }); // (legacy id, kept harmless)
+  $("#set-player-install", root)?.addEventListener("click", async () => { await invoke("player_install"); toast("Installing the anime player…"); });
+  $("#set-eng-install", root)?.addEventListener("click", async () => { try { await invoke("server_install"); toast("Setting up the extension server…"); } catch (e) { toast(String(e), { err: true }); } });
+  $("#set-eng-start", root)?.addEventListener("click", async () => { try { await invoke("server_start"); } catch (e) { toast(String(e), { err: true }); } });
+  $("#set-eng-stop", root)?.addEventListener("click", async () => { try { await invoke("server_stop"); } catch (e) { toast(String(e), { err: true }); } });
+  $("#set-eng-restart", root)?.addEventListener("click", async () => { await invoke("server_restart"); });
+  $("#set-eng-webview", root)?.addEventListener("change", async (e) => {
+    await invoke("set_engine_webview", { on: e.target.checked }).catch(() => {});
+    if (S.engine) S.engine.webviewOn = e.target.checked;
+    toast(e.target.checked ? "WebView extractors allowed" : "WebView extractors off");
+  });
+  $("#set-novel-font", root)?.addEventListener("change", (e) => invoke("set_setting", { key: "novel_font_size", value: e.target.value }).catch(() => {}));
+  $("#set-novel-lh", root)?.addEventListener("change", (e) => invoke("set_setting", { key: "novel_line_height", value: e.target.value }).catch(() => {}));
+  $("#set-novel-width", root)?.addEventListener("change", (e) => invoke("set_setting", { key: "novel_width", value: e.target.value }).catch(() => {}));
+  root.querySelectorAll("[data-ln-repo-del]").forEach((b) => b.addEventListener("click", async () => {
+    try { await invoke("ln_remove_repository", { url: b.dataset.lnRepoDel }); toast("Repository removed"); } catch (e) { toast(String(e), { err: true }); }
+    await loadLnRepos(); await loadLnPlugins();
+    if (S.tab === "browse") renderBrowse(); else if (S.tab === "settings") renderSettings();
+  }));
+  root.querySelectorAll("[data-ln-repo-enabled]").forEach((c) => c.addEventListener("change", async () => {
+    await invoke("ln_set_repository_enabled", { url: c.dataset.lnRepoEnabled, enabled: c.checked }).catch(() => {});
+    await loadLnPlugins();
+    if (S.tab === "browse") renderBrowse();
+  }));
+  $("#ln-repo-add", root)?.addEventListener("click", async () => {
+    const url = $("#ln-repo-url", root)?.value.trim();
+    if (!url) return;
+    try { await invoke("ln_add_repository", { url }); toast("Repository added"); } catch (e) { toast(String(e), { err: true }); }
+    await loadLnRepos(); await loadLnPlugins();
+    if (S.tab === "browse") renderBrowse(); else if (S.tab === "settings") renderSettings();
+  });
+  root.querySelectorAll("[data-ln]").forEach((b) => b.addEventListener("click", async () => {
+    const action = b.dataset.ln, pid = b.dataset.pid;
+    S.lnBusy.add(pid); renderBrowse();
+    try { await invoke(`ln_${action}_plugin`, { pluginId: pid }); toast(`Plugin ${action}ed`); }
+    catch (e) { toast(`Plugin action failed: ${e}`, { err: true }); }
+    S.lnBusy.delete(pid);
+    await loadLnPlugins(); await loadSources(true); renderBrowse();
+  }));
+  bindAnimeButtons(root);
 }
 function hiddenPinSettingsHtml(s) {
   if (s.hasHiddenPin) {
@@ -3296,6 +4585,17 @@ function bindSettings(root) {
     await loadSources(true);
   });
   bindServerButtons(root);
+  bindLnButtons(root);
+  loadLnRepos().then(() => {
+    const host = $("#set-ln-repos", root);
+    if (host) host.innerHTML = lnReposHtml();
+    bindLnButtons(root);
+  });
+  loadAnimeRepos().then(() => {
+    const host = $("#set-anime-repos", root);
+    if (host) host.innerHTML = animeReposHtml();
+    bindLnButtons(root);
+  });
   $("#set-repos", root)?.addEventListener("click", async (e) => {
     const del = e.target.closest("[data-store-del]");
     if (del) {
@@ -3451,10 +4751,11 @@ function bindSyncButtons(root) {
   }));
 }
 function bindServerButtons(root) {
-  $("#set-srv-install", root)?.addEventListener("click", async () => { await invoke("server_install"); toast("Setting up Suwayomi-Server…"); });
-  $("#set-srv-start", root)?.addEventListener("click", async () => { await invoke("server_start"); });
-  $("#set-srv-stop", root)?.addEventListener("click", async () => { await invoke("server_stop"); });
-  $("#set-srv-restart", root)?.addEventListener("click", async () => { await invoke("server_restart"); });
+  $("#set-srv-install", root)?.addEventListener("click", async () => { try { await invoke("server_install"); toast("Setting up Suwayomi-Server…"); } catch (e) { toast(String(e), { err: true }); } });
+  $("#set-srv-update", root)?.addEventListener("click", async () => { try { await invoke("server_update"); toast("Updating the extension server (your data is kept)…"); } catch (e) { toast(String(e), { err: true }); } });
+  $("#set-srv-start", root)?.addEventListener("click", async () => { try { await invoke("server_start"); } catch (e) { toast(String(e), { err: true }); } });
+  $("#set-srv-stop", root)?.addEventListener("click", async () => { try { await invoke("server_stop"); } catch (e) { toast(String(e), { err: true }); } });
+  $("#set-srv-restart", root)?.addEventListener("click", async () => { try { await invoke("server_restart"); } catch (e) { toast(String(e), { err: true }); } });
 }
 
 
@@ -3524,6 +4825,28 @@ function updateKeybindTitles() {
 }
 function bindSettingsTail(root, set) {
   bindKeybindSettings(root);
+  // Global anime Sub/Dub default (Settings → Reader/Player). Per-series
+  // overrides on the series page take precedence over this.
+  $("#set-audiopref", root)?.addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-playerpref]"); if (!b) return;
+    const v = b.dataset.playerpref;
+    await invoke("set_setting", { key: "anime_audio_pref", value: v }).catch(() => {});
+    if (S.engine) S.engine.audioPref = v;
+    if (S.settings) S.settings.animeAudioPref = v;
+    $$("#set-audiopref button", root).forEach((x) => x.classList.toggle("active", x === b));
+    toast(v === "sub" ? "Episodes default to Subs" : v === "dub" ? "Episodes default to Dubs" : "Episode audio: Auto (source default)");
+  });
+  // Global default anime quality (Settings → Reader/Player → Anime).
+  // Per-series overrides on the series page take precedence over this.
+  $("#set-qualitypref", root)?.addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-qualitypref]"); if (!b) return;
+    const v = b.dataset.qualitypref;
+    await invoke("set_setting", { key: "anime_quality_pref", value: v }).catch(() => {});
+    if (S.engine) S.engine.qualityPref = v;
+    if (S.settings) S.settings.animeQualityPref = v;
+    $$("#set-qualitypref button", root).forEach((x) => x.classList.toggle("active", x === b));
+    toast(v === "auto" ? "Episode quality: Auto (source default)" : `Episodes default to ${v === "2160" ? "4K" : v + "p"}`);
+  });
   for (const [svc] of TRACKER_SVCS) {
     const inp = $(`#tok-${svc}`, root);
     if (inp) inp.addEventListener("change", () => set(`tracker_token_${svc}`, inp.value));
@@ -3721,6 +5044,16 @@ async function bootRefresh() {
     S.navOrder = meta.navOrder || [];
     S.navHidden = new Set(meta.navHidden || []);
     S.server = meta.server || null;
+    // First launch: the backend auto-installs Suwayomi and the banner is
+    // already in "installing" state — remember to thank the user for their
+    // patience in it (and toast once when it lands).
+    S._firstLaunchInstall = !!(meta.firstLaunchDone === false && meta.server && meta.server.state === "installing");
+    S.lnServer = meta.lnServer || null;
+    S.engine = meta.engine || null;
+  // app_meta can't probe the anime GraphQL (sync); fetch the real engine
+  // status so the card's host probe + state are accurate from first paint.
+  invoke("get_engine_status").then((e) => { if (e) S.engine = e; }).catch(() => {});
+    S.player = meta.player || null;
     S.sync = meta.sync || null;
     S.downloads.dlDir = meta.dlDir || "";
     $("#tb-version").textContent = meta.version ? `v${meta.version}` : "";
@@ -3736,6 +5069,10 @@ async function bootRefresh() {
       S.sortAsc = meta.librarySortAscending !== false;
       S._sortRestored = true;
     }
+    // Per-series chapter/episode sort (Todo.md): restore here so opening a
+    // series during boot already applies it; get_settings later re-settles
+    // without clobbering an in-flight toggle.
+    if (meta.chapterSorts !== undefined) settleChapterSorts(meta.chapterSorts);
     renderServerPill();
     renderNav();
   }
@@ -3807,9 +5144,28 @@ async function boot() {
     const rd = S.reader;
     if (isTypingTarget(e)) return;
     if (keybindMatches(e, "bookmarkChapter")) { e.preventDefault(); toggleReaderBookmark(); return; }
-    if (e.key === "Escape") { e.preventDefault(); closeReader(); return; }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      // In fullscreen, Esc exits fullscreen ONLY — it must not close the
+      // player (that path stopped mpv mid-session and stranded the next
+      // open on "Starting player…").
+      if (rd.kind === "anime" && rd.fullscreen) { togglePlayerFullscreen(rd); return; }
+      closeReader(); return;
+    }
     if (keybindMatches(e, "nextChapter")) { e.preventDefault(); gotoChapter(rd.idx - 1, false); return; }
     if (keybindMatches(e, "prevChapter")) { e.preventDefault(); gotoChapter(rd.idx + 1, false); return; }
+    if (rd.kind === "anime") {
+      // Player keys: Space/K play-pause, arrows seek, M mute/volume, F fullscreen.
+      // Escape toggles fullscreen off first (handled below via the generic Escape).
+      const seekBy = (d) => invoke("player_seek", { secs: Math.max(0, (Number(rd.playerState?.timePos || 0) || 0) + d) }).catch(() => {});
+      if (e.key === " " || e.key.toLowerCase() === "k") { e.preventDefault(); invoke("player_pause").catch(() => {}); return; }
+      if (e.key.toLowerCase() === "f") { e.preventDefault(); togglePlayerFullscreen(rd); return; }
+      if (e.key === "ArrowLeft") { e.preventDefault(); seekBy(-10); return; }
+      if (e.key === "ArrowRight") { e.preventDefault(); seekBy(10); return; }
+      if (e.key === "ArrowUp") { e.preventDefault(); invoke("player_set_volume", { volume: Math.min(130, (Number(rd.playerState?.volume ?? 100) || 100) + 10) }).catch(() => {}); return; }
+      if (e.key === "ArrowDown") { e.preventDefault(); invoke("player_set_volume", { volume: Math.max(0, (Number(rd.playerState?.volume ?? 100) || 100) - 10) }).catch(() => {}); return; }
+      return;
+    }
     if (rd.mode !== "paged") return;
     // RTL defaults: Left = forward, Right = back. The bound page keys step by
     // reading direction (forward/back), not by screen side; clicks go to the
@@ -3837,10 +5193,85 @@ async function boot() {
   // page. Watchers update only their own section/banner/pill in place, and
   // only when the payload actually changed; anything typed elsewhere on the
   // page survives, and the next navigation/click re-renders fresh.
-  let lastSrvSig = "", lastSyncSig = "";
+  let lastSrvSig = "", lastSyncSig = "", lastLnSig = "", lastPlSig = "";
+  await listen("lnserver-changed", (v) => {
+    S.lnServer = v;
+    const sig = JSON.stringify([v?.state, v?.message, Math.round((v?.frac || 0) * 100)]);
+    if (sig === lastLnSig) return;
+    lastLnSig = sig;
+    const setBody = $("#set-ln-body");
+    if (setBody && S.settings) {
+      setBody.innerHTML = lnSettingsHtml(v || {}, S.settings);
+      bindLnButtons($("#view-settings"));
+    }
+    // (The Extensions tab no longer carries setup blocks — Settings owns them.)
+  });
+  await listen("player-changed", (v) => {
+    S.player = v;
+    const sig = JSON.stringify([v?.state, v?.message, Math.round((v?.frac || 0) * 100)]);
+    if (sig === lastPlSig) return;
+    lastPlSig = sig;
+    const setBody = $("#set-player-body");
+    if (setBody) {
+      setBody.innerHTML = playerSettingsHtml(v || {});
+      bindLnButtons($("#view-settings"));
+    }
+    // Player setup lives in Settings only (removed from the Extensions tab).
+    if (S.reader && S.reader.kind === "anime") renderReader();
+  });
+  await listen("player-progress", (ev) => {
+    // NEVER let an event-handler exception kill control bindings: bulkhead
+    // the whole handler. (A track-list render throw here was the
+    // "controls dead after pausing" bug.)
+    try {
+    const rd = S.reader;
+    if (!rd || rd.kind !== "anime") return;
+    const ch = rd.chapters[rd.idx];
+    if (!ch) return;
+    const name = ev?.name || "";
+    // mpv reports "no sub/audio track" as data:false (not null/-1).
+    const normId = (v) => (v == null || v === false ? -1 : Number(v));
+    if (name === "time-pos") rd.playerState = { ...(rd.playerState || {}), timePos: ev.data };
+    if (name === "duration") rd.playerState = { ...(rd.playerState || {}), duration: ev.data };
+    if (name === "pause") rd.playerState = { ...(rd.playerState || {}), paused: !!ev.data };
+    if (name === "eof-reached" && ev.data === true) rd.playerState = { ...(rd.playerState || {}), ended: true };
+    if (name === "volume") rd.playerState = { ...(rd.playerState || {}), volume: ev.data };
+    if (name === "sid") rd.playerState = { ...(rd.playerState || {}), sid: normId(ev.data) };
+    if (name === "aid") rd.playerState = { ...(rd.playerState || {}), aid: normId(ev.data) };
+    if (name === "track-list" && Array.isArray(ev.data)) {
+      rd.playerState = { ...(rd.playerState || {}), trackList: ev.data };
+      // Also reflect the selected flags mpv reports, so pickers show the
+      // active tracks without needing sid/aid events.
+      const selSub = ev.data.find((t) => t.type === "sub" && t.selected);
+      const selAud = ev.data.find((t) => t.type === "audio" && t.selected);
+      if (selSub) rd.playerState.sid = Number(selSub.id);
+      if (selAud) rd.playerState.aid = Number(selAud.id);
+    }
+    // Progress persistence: throttle to ~2s (still on pause/eof/seek-ish jumps).
+    const isPos = name === "time-pos";
+    const nowSecs = isPos ? Math.floor(Number(ev.data) || 0) : null;
+    const shouldSave = name === "eof-reached" || (isPos && (rd._plLastSaved == null || Math.abs(nowSecs - rd._plLastSaved) >= 2));
+    if (shouldSave && ev?.data !== undefined) {
+      rd._plLastSaved = nowSecs ?? rd._plLastSaved;
+      invoke("set_episode_progress", { chapterId: ch.id, secs: Math.floor(Number(ev.data) || 0), durationSecs: Math.floor(Number(rd.playerState?.duration || ch.durationSecs || 0)), ended: name === "eof-reached" || !!ev.data?.ended, mangaId: rd.mangaId }).catch(() => {});
+    }
+    // In-place patch ONLY — property events (pause/track-list/volume/…)
+    // must never trigger a full renderReader() during playback: that
+    // rebuilds #player-host mid-gesture and drops every binding.
+    if (!rd.loading && !rd.error) patchPlayerChrome(rd);
+    } catch (err) {
+      console.error("[player-progress] handler error", err, ev);
+    }
+  });
   await listen("server-changed", (v) => {
     const prev = S.server;
     S.server = v;
+    // First-launch default install finished: thank the user for waiting.
+    if (S._firstLaunchInstall && prev?.state === "installing" && v?.state !== "installing") {
+      S._firstLaunchInstall = false;
+      if (v?.state === "running" || v?.state === "stopped" || v?.state === "starting")
+        toast("Suwayomi-Server is set up — thank you for your patience!");
+    }
     renderServerPill();
     updateServerBannerInPlace(prev, v);
     const sig = JSON.stringify([v?.state, v?.message, Math.round((v?.frac || 0) * 100)]);
@@ -3850,6 +5281,18 @@ async function boot() {
       if (setBody && S.settings) {
         setBody.innerHTML = serverSettingsHtml(v || {}, S.settings);
         bindServerButtons($("#view-settings"));
+      }
+      // The anime "engine" is this same Suwayomi server: its card must track
+      // server-changed too, or Start/Stop appear to do nothing (S.engine was
+      // only ever populated once at boot).
+      const engBody = $("#set-eng-body");
+      if (engBody) {
+        const cur = S.engine || {};
+        if (cur.state !== v?.state || cur.message !== v?.message || Math.round((cur.frac || 0) * 100) !== Math.round((v?.frac || 0) * 100) || cur.installed !== v?.installed) {
+          S.engine = { ...cur, state: v?.state, message: v?.message || "", frac: v?.frac || 0, installed: !!v?.installed };
+          engBody.innerHTML = engSettingsHtml(S.engine);
+          bindLnButtons($("#view-settings"));
+        }
       }
     }
     bindServerBanner();
@@ -3872,9 +5315,29 @@ async function boot() {
     refreshLibraryData().catch(() => {});
   });
   let lastDlSig = "";
+  let lastDlJobIds = new Set();
   await listen("downloads-changed", (jobs) => {
     S.downloads.jobs = jobs || [];
-    renderNav();
+    // Badge only — never re-render #nav: replacing the nav buttons mid-click
+    // swallowed clicks (Todo.md item 6). Update rows in place when possible.
+    updateDownloadsBadge();
+    // Series page: patch the open episode/chapter rows in place from this
+    // payload (smooth percent from `frac`, ~3 ticks/s) instead of leaving
+    // the stale snapshot the user saw "jump" and never flip to Downloaded.
+    // A job leaving the queue (finished/failed) triggers ONE chapter-list
+    // refresh so the Downloaded badge lands immediately.
+    if (S.manga && !S.reader) {
+      const nowIds = new Set(S.downloads.jobs.map((j) => j.chapterId));
+      const finished = [...lastDlJobIds].some((id) => !nowIds.has(id));
+      lastDlJobIds = nowIds;
+      if (finished) {
+        refreshChapters();
+      } else {
+        patchChapterDlStates(S.downloads.jobs);
+      }
+    } else {
+      lastDlJobIds = new Set(S.downloads.jobs.map((j) => j.chapterId));
+    }
     // Progress ticks arrive ~3x/s while a chapter downloads. Re-rendering
     // the whole Downloads page each tick resets scroll/inputs and looks
     // like the page is refreshing — update the visible rows in place
@@ -3883,10 +5346,12 @@ async function boot() {
     if (sig === lastDlSig) return;
     lastDlSig = sig;
     if (S.tab === "downloads" && !S.manga && !S.reader) {
-      const body = $("#dl-body");
-      if (body) {
-        body.innerHTML = downloadsBodyHtml();
-        bindDownloadsBody(body);
+      if (!updateDownloadsInPlace()) {
+        const body = $("#dl-body");
+        if (body) {
+          body.innerHTML = downloadsBodyHtml();
+          bindDownloadsBody(body);
+        }
       }
     }
   });
@@ -3918,6 +5383,7 @@ async function boot() {
     if (settings.defaultThemeMode === "light" || settings.defaultThemeMode === "dark") S.defaultThemeMode = settings.defaultThemeMode;
     if (settings.theme === "dark" || settings.theme === "light") S.defaultThemeMode = settings.theme;
     if (settings.customSchemePresets !== undefined) S.settings.customSchemePresets = settings.customSchemePresets;
+    settleChapterSorts(settings.chapterSorts);
     applyTheme(settings.theme || "default");
     // Belt and braces: also honour the sort remembered via get_settings.
     if (settings.librarySort && !S._sortRestored) {
@@ -3928,7 +5394,7 @@ async function boot() {
     }
     if (settings.checkUpdatesOnStart) {
       invoke("check_for_updates").then((rel) => {
-        if (rel) toast(`TachiPi ${rel.version} is available — see Settings → Updates`);
+        if (rel) toast(`TachiPi ${rel.version} is available — see Settings → About`);
       }).catch(() => {});
     }
   }

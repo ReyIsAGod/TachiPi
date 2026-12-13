@@ -1,0 +1,22 @@
+{
+  "name": "ln-host",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Loopback host for LNReader JS plugins (TachiPi). Downloaded only via the in-app Install button; npm deps are fetched at install time.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test test/ln-host.test.js"
+  },
+  "dependencies": {
+    "@noble/ciphers": "^1.2.1",
+    "cheerio": "^1.0.0",
+    "dayjs": "^1.11.13",
+    "htmlparser2": "^10.0.0",
+    "protobufjs": "^7.4.0",
+    "urlencode": "^1.1.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

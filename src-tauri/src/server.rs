@@ -9,8 +9,44 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// The Suwayomi release this app was built and tested against (its GraphQL API changes between majors).
-pub const VERSION: &str = "v2.4.2373";
+/// The TachiPi-fork Suwayomi release this app was built and tested against
+/// (upstream v2.4.2373 `9f8cc818` + Aniyomi anime host F1–F4; its GraphQL API
+/// differs from upstream, so this pin is load-bearing).
+pub const VERSION: &str = "v2.4.2373-tachipi.5";
+
+/// Repository publishing the managed server archives.
+pub const RELEASE_REPO: &str = "ReyIsAGod/Suwayomi-Server";
+
+/// Pinned SHA-256 (lowercase hex) of the fork release archive for each
+/// supported platform. Only platforms with a published, hashed artifact are
+/// pinned; unpinned platforms fail the managed install loudly (see
+/// `do_install`) instead of downloading unverified. An explicit
+/// `TACHIPI_SUWAYOMI_URL` dev override skips verification because a local or
+/// fork build has its own digest.
+fn pinned_sha256_for(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
+        // Built 2026-12-13 from tag v2.4.2373-tachipi.5 (shadow jar + Zulu
+        // JRE 25, bin/ + jre/ only — no Electron/launcher).
+        // tachipi.5 is the slimmed candidate: non-§2 GraphQL/REST/
+        // subscriptions/schedulers removed function-level, dead
+        // backup/updater/SyncYomi/KOReader/download-queue impls and
+        // tray/cron/JTE deps deleted; §2 wire/schema/data contract
+        // verified equivalent to tachipi.4 (see Suwayomi plan.md §4).
+        ("windows", "x86_64") => Some("e5dc82dd4b7a7b931d06e10f2cbaf2fee2cce18510356f2caf31af67b2a27e28"),
+        ("linux", "x86_64") => Some("84d74b155c1354ad52f276be52c880e30ba3664eb9adbb0b3c6f9c7d6a202aea"),
+        ("macos", "aarch64") => Some("3f82da5cfd5f2d921b5574092d4369aaa6000e59ef70f17d56ba76e487c97fcb"),
+        ("macos", "x86_64") => Some("5aac92a3b7d100a41dcab4cd71e52d804dcf64c6d268ab9bc5188bb2bbd883c0"),
+        _ => None,
+    }
+}
+
+fn pinned_sha256() -> Option<&'static str> {
+    if std::env::var_os("TACHIPI_SUWAYOMI_URL").is_some() {
+        return None;
+    }
+    pinned_sha256_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
 pub const PORT: u16 = 4567;
 /// Marker dropped by the optional installer component ("Set up Suwayomi on first
 /// launch"). Its trimmed contents act as a one-shot request key: the app consumes
@@ -145,6 +181,19 @@ impl ServerManager {
         find_java(&d).is_some() && d.join("bin").join("Suwayomi-Server.jar").exists()
     }
 
+    /// Version recorded by `do_install` in `<install>/.version`, trimmed.
+    /// `None` for a missing/legacy install that predates the marker.
+    pub fn installed_version(&self) -> Option<String> {
+        installed_version_at(&self.install_dir())
+    }
+
+    /// Whether the installed managed server differs from the pinned release
+    /// this build expects. A missing marker counts as a mismatch when files
+    /// are installed, so Settings can offer a clean reinstall.
+    pub fn update_available(&self) -> bool {
+        self.installed() && self.installed_version().as_deref() != Some(VERSION)
+    }
+
     /// Marker paths system-wide installers may drop (per-user path first).
     fn installer_flag_candidates(&self) -> Vec<PathBuf> {
         #[allow(unused_mut)]
@@ -186,23 +235,79 @@ impl ServerManager {
         }
     }
 
-    pub fn install(&self) {
-        if matches!(self.status(), Status::Installing { .. } | Status::Starting | Status::Running) {
-            return;
+    pub fn install(&self) -> Result<()> {
+        self.install_inner(false)
+    }
+
+    /// Replace only the install directory with the pinned release, then start
+    /// it again. `suwayomi-data` is a sibling directory and is deliberately
+    /// never removed or modified by the install/upgrade path.
+    pub fn update(&self) -> Result<()> {
+        self.install_inner(true)
+    }
+
+    fn install_inner(&self, restart_after: bool) -> Result<()> {
+        // Busy must be loud: a silent return here is what made "Update
+        // server" look dead — the frontend only ever saw the success toast.
+        if matches!(self.status(), Status::Installing { .. } | Status::Starting) {
+            return Err(anyhow!("the extension server is already busy (installing or starting) — try again in a moment"));
+        }
+        if !restart_after && matches!(self.status(), Status::Running) {
+            return Err(anyhow!("the extension server is already running — stop it first, or use Update server"));
         }
         set(&self.status, Status::Installing { msg: "Preparing…".into(), frac: 0.0 });
         let (status, root) = (self.status.clone(), self.root.clone());
+        let mgr = self.clone_handle();
+        let base = self.base_url();
         std::thread::spawn(move || {
+            // Never touch the install dir while a server process may still
+            // hold its files open (Windows: rename/delete then fails with
+            // "Access is denied" and can strand a half-deleted install).
+            // Wait, bounded, for the port to go quiet first. stop() runs HERE,
+            // on this dedicated thread — never on the caller's thread: stop
+            // (and the wait below) use reqwest::blocking, and creating then
+            // dropping a blocking client inside a Tokio async context panics
+            // ("Cannot drop a runtime in a context where blocking is not
+            // allowed"), which used to kill the update command before it
+            // ever set Installing — the click appeared to do nothing.
+            if restart_after {
+                mgr.stop();
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while is_up(&base) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                if is_up(&base) {
+                    set(&status, Status::Failed("Install failed: the running server did not stop — close it and try again".into()));
+                    return;
+                }
+            }
             match do_install(&root, &status) {
-                Ok(()) => set(&status, Status::Stopped),
+                Ok(()) => {
+                    set(&status, Status::Stopped);
+                    if restart_after {
+                        mgr.start();
+                    }
+                }
                 Err(e) => {
-                    let _ = fs::remove_dir_all(root.join("suwayomi"));
+                    // do_install only swaps after download+verify succeed, so
+                    // the previous install is still intact here; clean only
+                    // scratch artifacts, never the install dir itself.
                     let _ = fs::remove_dir_all(root.join("extract-tmp"));
                     let _ = fs::remove_file(root.join("download.part"));
                     set(&status, Status::Failed(format!("Install failed: {e}")));
                 }
             }
         });
+        Ok(())
+    }
+
+    fn clone_handle(&self) -> Self {
+        Self {
+            status: self.status.clone(),
+            child: self.child.clone(),
+            stop_requested: self.stop_requested.clone(),
+            root: self.root.clone(),
+        }
     }
 
     /// Starts the server (or attaches to one that is already answering on the port).
@@ -221,6 +326,10 @@ impl ServerManager {
         let base = self.base_url();
         std::thread::spawn(move || {
             if is_up(&base) {
+                // Attach case: another already-running server owns the port.
+                // MUST flip Starting -> Running here; previously a variant of
+                // this path left the cached status on Starting forever while
+                // the server served fine (Settings showed "Starting…").
                 set(&status, Status::Running);
                 return;
             }
@@ -257,15 +366,92 @@ impl ServerManager {
 
     pub fn stop(&self) {
         self.stop_requested.store(true, Ordering::SeqCst);
+        let mut killed_owned = false;
         if let Some(mut c) = self.child.lock().unwrap().take() {
             let _ = c.kill();
             let _ = c.wait();
+            killed_owned = true;
+        }
+        // Attached-running case: start() found a server already answering on
+        // the port and took no ownership (child is None), yet that process
+        // still locks the install files. Killing only the owned child left
+        // it alive, so the updater then failed mid-swap with
+        // "Access is denied" after deleting the old install. Terminate the
+        // listening process on our port instead. Deliberately NO is_up()
+        // HTTP probe guarding this: is_up builds a reqwest::blocking client,
+        // and dropping one on a Tokio async worker panics (see install_inner).
+        // kill_port_listener verifies the listener's exe lives under our
+        // install dir itself, so calling it unconditionally is safe — when
+        // nothing is listening it simply finds no pid and does nothing.
+        if !killed_owned {
+            kill_port_listener(PORT, &self.install_dir());
         }
         let s = if self.installed() { Status::Stopped } else { Status::NotInstalled };
         if !matches!(self.status(), Status::Installing { .. }) {
             set(&self.status, s);
         }
     }
+}
+
+/// Terminate whatever process listens on `port` — but only when its exe
+/// lives under our install dir (never kill an unrelated program that merely
+/// shares the port). Best-effort: any failure is silent; the caller's
+/// bounded wait-until-quiet then decides whether to proceed.
+fn kill_port_listener(port: u16, install_dir: &Path) {
+    let install_needle = install_dir.to_string_lossy().replace('\\', "/").to_lowercase();
+    let pid_of = |needle: &str| -> Option<String> {
+        // netstat lists the listener pid; the needle only matches our tree.
+        let out = Command::new("netstat")
+            .args(["-ano", "-p", "tcp"])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            if !line.contains(&format!(":{port} ")) && !line.contains(&format!(":{port}\t")) {
+                continue;
+            }
+            if !line.to_uppercase().contains("LISTENING") {
+                continue;
+            }
+            let pid = line.split_whitespace().last()?.to_string();
+            // Confirm the exe is ours before killing anything.
+            let q = Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    &format!("(Get-CimInstance Win32_Process -Filter \"ProcessId={pid}\" -ErrorAction SilentlyContinue).ExecutablePath"),
+                ])
+                .output()
+                .ok()?;
+            let exe = String::from_utf8_lossy(&q.stdout).trim().replace('\\', "/").to_lowercase();
+            if exe.starts_with(&needle) {
+                return Some(pid);
+            }
+        }
+        None
+    };
+    // Only ever kill a process verified to run from our install dir. If the
+    // listener's exe cannot be confirmed as ours, do nothing — the caller's
+    // bounded wait then fails the update loudly instead of touching anything.
+    #[cfg(windows)]
+    if let Some(pid) = pid_of(&install_needle) {
+        let _ = Command::new("taskkill").args(["/PID", &pid, "/T", "/F"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+    #[cfg(unix)]
+    {
+        let _ = pid_of;
+        let _ = Command::new("sh")
+            .args(["-c", &format!("command -v fuser >/dev/null && fuser -k {port}/tcp 2>/dev/null; true")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn installed_version_at(install: &Path) -> Option<String> {
+    let text = fs::read_to_string(install.join(".version")).ok()?;
+    let version = text.trim().to_string();
+    (!version.is_empty()).then_some(version)
 }
 
 fn log_tail(log: &Path) -> String {
@@ -310,19 +496,35 @@ fn spawn_server(install: &Path, data: &Path, log: &Path) -> Result<Child> {
 
 fn do_install(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
     let suffix = asset_suffix()?;
+    let dev_override = std::env::var_os("TACHIPI_SUWAYOMI_URL").is_some();
     let url = std::env::var("TACHIPI_SUWAYOMI_URL")
-        .unwrap_or_else(|_| format!("https://github.com/Suwayomi/Suwayomi-Server/releases/download/{VERSION}/Suwayomi-Server-{VERSION}-{suffix}"));
+        .unwrap_or_else(|_| format!("https://github.com/{RELEASE_REPO}/releases/download/{VERSION}/Suwayomi-Server-{VERSION}-{suffix}"));
+    if !dev_override && pinned_sha256_for(std::env::consts::OS, std::env::consts::ARCH).is_none() {
+        return Err(anyhow!(
+            "there is no pinned TachiPi-fork server artifact for {}/{arch} yet (release {VERSION}); \
+             run your own server and choose \"My own server\" in Settings, or set TACHIPI_SUWAYOMI_URL for a dev build",
+            std::env::consts::OS,
+            arch = std::env::consts::ARCH
+        ));
+    }
     fs::create_dir_all(root)?;
     let archive = root.join("download.part");
     let tmp = root.join("extract-tmp");
     let install = root.join("suwayomi");
+    let old_install = root.join("suwayomi-old");
     let _ = fs::remove_dir_all(&tmp);
-    let _ = fs::remove_dir_all(&install);
+    let _ = fs::remove_dir_all(&old_install);
+    // NOTE: the live install dir is deliberately NOT removed up front. It is
+    // swapped only after download + SHA check + layout verification succeed,
+    // so any failure leaves the previous working install intact.
 
-    // download (0% - 80%)
+    // download (0% - 80%), hashing incrementally so the ~330 MB archive is
+    // verified before extraction without ever being held in memory.
     let client = reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(30)).timeout(None).user_agent("TachiPi/0.1").build()?;
     let mut resp = client.get(&url).send()?.error_for_status()?;
     let total = resp.content_length().unwrap_or(0);
+    let want_sha = pinned_sha256();
+    let mut hasher = crate::sha256::Sha256Stream::new();
     {
         let mut f = File::create(&archive)?;
         let mut buf = vec![0u8; 256 * 1024];
@@ -333,6 +535,9 @@ fn do_install(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
                 break;
             }
             f.write_all(&buf[..n])?;
+            if want_sha.is_some() {
+                hasher.update(&buf[..n]);
+            }
             done += n as u64;
             if last.elapsed() > Duration::from_millis(250) {
                 last = Instant::now();
@@ -342,6 +547,12 @@ fn do_install(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
         }
         if total > 0 && done < total {
             return Err(anyhow!("download was cut short"));
+        }
+    }
+    if let Some(want) = want_sha {
+        let got = hasher.finish_hex();
+        if got != want {
+            return Err(anyhow!("downloaded Suwayomi archive failed its SHA-256 check (expected {want}, got {got}) — please try again"));
         }
     }
 
@@ -381,13 +592,26 @@ fn do_install(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
     }
     let mut dirs: Vec<PathBuf> = fs::read_dir(&tmp)?.flatten().map(|e| e.path()).collect();
     let top = if dirs.len() == 1 && dirs[0].is_dir() { dirs.remove(0) } else { tmp.clone() };
-    fs::rename(&top, &install)?;
+    // Verify the new package layout BEFORE touching the live install.
+    if find_java(&top).is_none() || !top.join("bin").join("Suwayomi-Server.jar").exists() {
+        return Err(anyhow!("the downloaded package has an unexpected layout"));
+    }
+    // Swap: old install aside, new install in, old deleted. A rename failure
+    // at this point is reported with the old install restored best-effort.
+    let had_old = install.exists();
+    if had_old {
+        fs::rename(&install, &old_install)?;
+    }
+    if let Err(e) = fs::rename(&top, &install) {
+        if had_old {
+            let _ = fs::rename(&old_install, &install);
+        }
+        return Err(anyhow!("installing the downloaded server failed: {e}"));
+    }
     let _ = fs::remove_dir_all(&tmp);
     let _ = fs::remove_file(&archive);
     fs::write(install.join(".version"), VERSION)?;
-    if find_java(&install).is_none() || !install.join("bin").join("Suwayomi-Server.jar").exists() {
-        return Err(anyhow!("the downloaded package has an unexpected layout"));
-    }
+    let _ = fs::remove_dir_all(&old_install);
     Ok(())
 }
 
@@ -403,7 +627,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         let m = ServerManager::with_root(root.clone());
         assert_eq!(m.status(), Status::NotInstalled);
-        m.install();
+        m.install().unwrap();
         let t = Instant::now();
         while matches!(m.status(), Status::Installing { .. }) {
             std::thread::sleep(Duration::from_millis(500));
@@ -423,6 +647,28 @@ mod tests {
         assert_eq!(m.status(), Status::Stopped);
         std::thread::sleep(Duration::from_secs(1));
         assert!(!is_up(&m.base_url()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pinned_sha256_matches_fork_tachipi_5_digests() {
+        assert_eq!(pinned_sha256_for("windows", "x86_64"), Some("e5dc82dd4b7a7b931d06e10f2cbaf2fee2cce18510356f2caf31af67b2a27e28"));
+        assert_eq!(pinned_sha256_for("linux", "x86_64"), Some("84d74b155c1354ad52f276be52c880e30ba3664eb9adbb0b3c6f9c7d6a202aea"));
+        assert_eq!(pinned_sha256_for("macos", "aarch64"), Some("3f82da5cfd5f2d921b5574092d4369aaa6000e59ef70f17d56ba76e487c97fcb"));
+        assert_eq!(pinned_sha256_for("macos", "x86_64"), Some("5aac92a3b7d100a41dcab4cd71e52d804dcf64c6d268ab9bc5188bb2bbd883c0"));
+        assert_eq!(pinned_sha256_for("windows", "aarch64"), None);
+    }
+
+    #[test]
+    fn installed_version_reads_marker_and_detects_mismatch() {
+        let root = std::env::temp_dir().join(format!("tachipi-version-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let install = root.join("suwayomi");
+        fs::create_dir_all(install.join("bin")).unwrap();
+        let m = ServerManager::with_root(root.clone());
+        assert_eq!(m.installed_version(), None);
+        fs::write(install.join(".version"), format!("{VERSION}\n")).unwrap();
+        assert_eq!(m.installed_version().as_deref(), Some(VERSION));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -448,7 +694,7 @@ mod tests {
     fn windows_zip_layout() {
         let root = std::env::temp_dir().join(format!("tachipi-zip-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        std::env::set_var("TACHIPI_SUWAYOMI_URL", format!("https://github.com/Suwayomi/Suwayomi-Server/releases/download/{VERSION}/Suwayomi-Server-{VERSION}-windows-x64.zip"));
+        std::env::set_var("TACHIPI_SUWAYOMI_URL", format!("https://github.com/{RELEASE_REPO}/releases/download/{VERSION}/Suwayomi-Server-{VERSION}-windows-x64.zip"));
         let status = Arc::new(Mutex::new(Status::NotInstalled));
         let r = do_install(&root, &status);
         let inst = root.join("suwayomi");

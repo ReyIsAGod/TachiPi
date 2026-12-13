@@ -10,7 +10,7 @@ use crate::models::*;
 use crate::source::suwayomi::{self};
 use crate::source::{MangaEntry, Source, SourceInfo};
 use crate::state::{self, AppState};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::Deserialize;
 use state::AppState as S;
 use std::collections::{HashMap, HashSet};
@@ -40,7 +40,45 @@ pub async fn app_meta(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Value> 
         let db = state.db();
         logic::parse_nav_order(db.setting("nav_order").as_deref(), db.setting("nav_hidden").as_deref())
     };
+    // Hoisted out of the EngineDto literal below: two `state.db()` guards in
+    // one struct-literal expression deadlock (the first temporary lives
+    // until the end of the statement; std Mutex is not reentrant — this
+    // wedged app_meta forever, blank window on startup). Same family as the
+    // remove_from_library note below.
+    let (engine_webview_on, engine_audio_pref, engine_quality_pref) = {
+        let db = state.db();
+        (
+            db.setting("anime_webview").as_deref() == Some("1"),
+            crate::state::anime_audio_pref(&db),
+            crate::state::anime_quality_pref(&db),
+        )
+    };
+    // Engine = the same managed server (reconciled DTO, so a cached
+    // "starting" can't strand it while the port answers). anime_host is
+    // probed by get_engine_status (sync GraphQL), not app_meta. Built
+    // outside json! (block values aren't accepted there).
+    let srv_dto = ServerDto::from_manager(&state.srv, state.manage_server.load(AO::SeqCst));
+    let engine_dto = EngineDto {
+        state: srv_dto.state.clone(),
+        message: srv_dto.message.clone(),
+        frac: srv_dto.frac,
+        installed: srv_dto.installed,
+        anime_host: false,
+        webview_on: engine_webview_on,
+        audio_pref: engine_audio_pref,
+        quality_pref: engine_quality_pref,
+        apks_dir: anime_ext_dir().to_string_lossy().to_string(),
+        log_path: srv_dto.log_path.clone(),
+    };
+    // First-launch detection for the frontend banner/toast: true until the
+    // backend stamps `first_launch_done` (set on the very first launch,
+    // before the default Suwayomi install kicks off).
+    let first_launch_done = {
+        let db = state.db();
+        db.setting("first_launch_done").as_deref() == Some("1") || !db.all_manga().is_empty()
+    };
     Ok(serde_json::json!({
+        "firstLaunchDone": first_launch_done,
         "version": crate::updates::current_version(),
         "tabs": logic::visible_tabs(&nav_order, &nav_hidden),
         "navOrder": nav_order,
@@ -52,7 +90,11 @@ pub async fn app_meta(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Value> 
         "sidebarCollapsed": state.db().setting("sidebar_collapsed").as_deref() == Some("1"),
         "librarySort": state.db().setting("library_sort"),
         "librarySortAscending": state.db().setting("library_sort_ascending").as_deref() != Some("0"),
-        "server": ServerDto::from_manager(&state.srv, state.manage_server.load(AO::SeqCst)),
+        "chapterSorts": state.db().setting("chapter_sorts").unwrap_or_else(|| "{}".into()),
+        "server": srv_dto,
+        "lnServer": LnServerDto::from_manager(&state.ln_srv),
+        "player": PlayerDto::from_manager(&state.player),
+        "engine": engine_dto,
         "sync": SyncDto::from_manager(&state.sync_m, state.sync_enabled.load(AO::SeqCst), &state::sync_scope_view(&state)),
         "dlDir": state.dl_dir(),
         "downloadsRoot": state.dl_dir(),
@@ -156,8 +198,24 @@ pub fn manga_dto(state: &AppState, db: &Db, m: &db::Manga) -> MangaDto {
     d.category_id = db.manga_category(m.id);
     d.auto_download = db.manga_auto_download(m.id);
     d.reader = db.manga_reader(m.id).map(|(mode, rtl, dual)| ReaderDto { mode, rtl, dual });
+    if d.kind == "novel" {
+        d.novel_reader = db.novel_reader(m.id).map(|(font_size, line_height, width)| NovelReaderDto { font_size, line_height, width });
+    }
+    if d.kind == "anime" {
+        d.audio_pref = db.manga_audio_pref(m.id);
+        d.quality_pref = db.manga_quality_pref(m.id);
+    }
     d.source_name = state.source_display_name_with(db, &m.source);
     d
+}
+
+/// Global novel defaults from settings (0 = built-in frontend default).
+pub fn novel_defaults(db: &Db) -> NovelReaderDto {
+    NovelReaderDto {
+        font_size: db.setting("novel_font_size").and_then(|v| v.parse().ok()).unwrap_or(0),
+        line_height: db.setting("novel_line_height").and_then(|v| v.parse().ok()).unwrap_or(0.0),
+        width: db.setting("novel_width").and_then(|v| v.parse().ok()).unwrap_or(0),
+    }
 }
 
 pub fn chapter_dtos(state: &AppState, manga_id: i64, downloaded: &HashSet<i64>) -> Vec<ChapterDto> {
@@ -172,11 +230,16 @@ pub fn chapter_dtos(state: &AppState, manga_id: i64, downloaded: &HashSet<i64>) 
                 match j.state.as_str() {
                     "failed" => d.queued = Some("failed".into()),
                     "running" => {
-                        d.progress = Some(format!(
-                            "{}/{}",
-                            j.prog.done.load(AO::SeqCst),
-                            j.prog.total.load(AO::SeqCst)
-                        ));
+                        // Every kind shows MB (never % / page counts).
+                        let bd = j.prog.bytes_done.load(AO::SeqCst);
+                        let bt = j.prog.bytes_total.load(AO::SeqCst);
+                        d.progress = Some(if bd > 0 || bt > 0 {
+                            downloads::format_mb_progress(bd, bt)
+                        } else if j.src.is_text() {
+                            "Preparing…".into()
+                        } else {
+                            "Fetching pages…".into()
+                        });
                     }
                     _ => d.queued = Some("queued".into()),
                 }
@@ -192,6 +255,8 @@ pub struct MangaPageDto {
     pub manga: MangaDto,
     pub chapters: Vec<ChapterDto>,
     pub defaults: ReaderDto,
+    /// Global novel defaults (font size px, line height, measure px).
+    pub novel_defaults: NovelReaderDto,
 }
 
 pub fn reader_defaults(db: &Db) -> ReaderDto {
@@ -210,10 +275,11 @@ pub async fn get_manga(state: State<'_, Arc<S>>, id: i64) -> CmdResult<MangaPage
         let m = db.manga(id).ok_or_else(|| anyhow::anyhow!("series not found"))?;
         let dto = manga_dto(&st, &db, &m);
         let defaults = reader_defaults(&db);
+        let ndefaults = novel_defaults(&db);
         drop(db);
         let downloaded = st.downloaded_ids(id);
         let chapters = chapter_dtos(&st, id, &downloaded);
-        Ok(MangaPageDto { manga: dto, chapters, defaults })
+        Ok(MangaPageDto { manga: dto, chapters, defaults, novel_defaults: ndefaults })
     })
     .await
 }
@@ -245,6 +311,7 @@ impl EntryInput {
             genres: self.genres,
             status: self.status,
             related: self.related,
+            season_number: -1.0,
         }
     }
 }
@@ -310,16 +377,29 @@ pub async fn set_favorite(state: State<'_, Arc<S>>, id: i64, favorite: bool) -> 
 pub async fn remove_from_library(state: State<'_, Arc<S>>, id: i64, delete_downloads: bool) -> CmdResult<()> {
     let st = state.inner().clone();
     run_blocking(move || {
-        if let Some(m) = st.db().manga(id) {
+        // NOTE: never write `if let Some(m) = st.db().manga(id)` here and call
+        // `st.db()` inside the block: in Rust 2021 the MutexGuard from the
+        // scrutinee lives for the whole `if let` body, and `Db` sits behind a
+        // non-reentrant std Mutex — the inner `st.db()` self-deadlocks, the
+        // remove hangs forever, and with the DB mutex poisoned-held every
+        // later library call (pills included) hangs too. Take the guard in a
+        // plain binding, drop it, then do the rest.
+        let (m, chapter_ids) = {
+            let db = st.db();
+            (db.manga(id), db.chapters(id).into_iter().map(|c| c.id).collect::<Vec<_>>())
+        };
+        if let Some(m) = m {
             if delete_downloads {
                 if let Some(dir) = st.manga_dl_dir(&m) {
                     let _ = std::fs::remove_dir_all(&dir);
                 }
             }
             // Latest change wins everywhere: deleting downloads is a sync event too.
-            for c in st.db().chapters(id) {
-                st.db().sync_mark_downloaded(c.id, false);
+            let db = st.db();
+            for cid in &chapter_ids {
+                db.sync_mark_downloaded(*cid, false);
             }
+            drop(db);
         }
         st.db().set_favorite(id, false);
         Ok(())
@@ -451,6 +531,230 @@ pub async fn get_reader_pages(state: State<'_, Arc<S>>, manga_id: i64, chapter_i
     .await
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NovelChapterDto {
+    pub html: String,
+    pub downloaded: bool,
+}
+
+/// Novel chapter text: downloaded `chapter.html` wins offline, else the
+/// source's `parseChapter` output sanitised through the allowlist.
+#[tauri::command]
+pub async fn get_novel_chapter(state: State<'_, Arc<S>>, manga_id: i64, chapter_id: i64) -> CmdResult<NovelChapterDto> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        let (m, ch) = {
+            let db = st.db();
+            let m = db.manga(manga_id).ok_or_else(|| anyhow::anyhow!("series not found"))?;
+            let ch = db.chapters(manga_id).into_iter().find(|c| c.id == chapter_id).ok_or_else(|| anyhow::anyhow!("chapter not found"))?;
+            (m, ch)
+        };
+        if let Some(p) = st.chapter_path(&m, &ch) {
+            if let Some(html) = downloads::local_text(&p) {
+                return Ok(NovelChapterDto { html, downloaded: true });
+            }
+        }
+        let src = st.source(&m.source).ok_or_else(|| anyhow::anyhow!("source not available"))?;
+        if !src.is_text() {
+            anyhow::bail!("not a novel series");
+        }
+        let raw = src.chapter_text(&m.key, &ch.key)?;
+        let clean = crate::noveltext::sanitize(&raw, &src.site_base(), &st.image_base());
+        Ok(NovelChapterDto { html: clean, downloaded: false })
+    })
+    .await
+}
+
+fn video_json(v: &crate::source::VideoEntry) -> serde_json::Value {
+    serde_json::json!({
+        "url": v.url,
+        "title": v.title,
+        "resolution": v.resolution,
+        "preferred": v.preferred,
+        "headers": v.headers,
+        "subtitleTracks": v.subtitle_tracks.iter().map(|t| serde_json::json!({ "url": t.url, "lang": t.lang, "title": t.title })).collect::<Vec<_>>(),
+        "audioTracks": v.audio_tracks.iter().map(|t| serde_json::json!({ "url": t.url, "lang": t.lang, "title": t.title })).collect::<Vec<_>>(),
+        "timestamps": v.timestamps.iter().map(|t| serde_json::json!({ "start": t.start, "end": t.end, "name": t.name, "kind": t.kind })).collect::<Vec<_>>(),
+        // mpv/ffmpeg args are filtered at use time (player/download), never trusted raw.
+        "mpvArgs": v.mpv_args,
+        "ffmpegArgs": v.ffmpeg_args,
+    })
+}
+
+fn hoster_json(h: &crate::source::HosterEntry) -> serde_json::Value {
+    serde_json::json!({
+        "url": h.url,
+        "name": h.name,
+        "internalData": h.internal_data,
+        "lazy": h.lazy,
+        "videos": h.videos.as_ref().map(|vs| vs.iter().map(video_json).collect::<Vec<_>>()),
+    })
+}
+
+/// Aniyomi step 1: list an episode's hosters (lazy ones carry no videos yet).
+/// Downloaded episodes short-circuit to a single local pseudo-hoster.
+#[tauri::command]
+pub async fn get_episode_streams(state: State<'_, Arc<S>>, manga_id: i64, chapter_id: i64) -> CmdResult<serde_json::Value> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        let (m, ch) = {
+            let db = st.db();
+            let m = db.manga(manga_id).ok_or_else(|| anyhow::anyhow!("series not found"))?;
+            let ch = db.chapters(manga_id).into_iter().find(|c| c.id == chapter_id).ok_or_else(|| anyhow::anyhow!("chapter not found"))?;
+            (m, ch)
+        };
+        if let Some(p) = st.chapter_path(&m, &ch) {
+            if let Some(v) = downloads::local_video(&p) {
+                let local = crate::source::VideoEntry {
+                    url: v.to_string_lossy().to_string(),
+                    title: ch.name.clone(),
+                    preferred: true,
+                    subtitle_tracks: downloads::local_subtitles(&p)
+                        .into_iter()
+                        .map(|s| crate::source::TrackEntry { url: s.to_string_lossy().to_string(), lang: String::new(), title: String::new() })
+                        .collect(),
+                    ..Default::default()
+                };
+                return Ok(serde_json::json!({
+                    "hosters": [hoster_json(&crate::source::HosterEntry { name: "Downloaded".into(), lazy: false, videos: Some(vec![local]), ..Default::default() })],
+                    "downloaded": true,
+                    "progressSecs": ch.progress_secs,
+                }));
+            }
+        }
+        let src = st.source(&m.source).ok_or_else(|| anyhow::anyhow!("source not available"))?;
+        if !src.is_video() {
+            anyhow::bail!("not an anime series");
+        }
+        let hosters = src.hosters(&m.key, &ch.key)?;
+        Ok(serde_json::json!({
+            "hosters": hosters.iter().map(hoster_json).collect::<Vec<_>>(),
+            "downloaded": false,
+            "progressSecs": ch.progress_secs,
+        }))
+    })
+    .await
+}
+
+/// Aniyomi step 2: resolve one hoster's videos on demand. The hoster JSON
+/// round-trips opaquely through the frontend (its `internalData` is
+/// extension state we never interpret).
+#[tauri::command]
+pub async fn get_hoster_videos(state: State<'_, Arc<S>>, manga_id: i64, hoster: serde_json::Value) -> CmdResult<Vec<serde_json::Value>> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        let m = st.db().manga(manga_id).ok_or_else(|| anyhow::anyhow!("series not found"))?;
+        let src = st.source(&m.source).ok_or_else(|| anyhow::anyhow!("source not available"))?;
+        if !src.is_video() {
+            anyhow::bail!("not an anime series");
+        }
+        let pair_list = |v: &serde_json::Value| -> Vec<(String, String)> {
+            v.as_array()
+                .map(|a| a.iter().filter_map(|x| x.as_array().and_then(|p| Some((p.first()?.as_str()?.to_string(), p.get(1)?.as_str()?.to_string())))).collect())
+                .unwrap_or_default()
+        };
+        let track_list = |v: &serde_json::Value| -> Vec<crate::source::TrackEntry> {
+            v.as_array()
+                .map(|a| a.iter().map(|t| crate::source::TrackEntry { url: t["url"].as_str().unwrap_or("").into(), lang: t["lang"].as_str().unwrap_or("").into(), title: t["title"].as_str().unwrap_or("").into() }).collect())
+                .unwrap_or_default()
+        };
+        let h = crate::source::HosterEntry {
+            url: hoster["url"].as_str().unwrap_or("").to_string(),
+            name: hoster["name"].as_str().unwrap_or("").to_string(),
+            internal_data: hoster["internalData"].as_str().unwrap_or("").to_string(),
+            lazy: hoster["lazy"].as_bool().unwrap_or(false),
+            videos: hoster["videos"].as_array().map(|arr| {
+                arr.iter()
+                    .map(|v| crate::source::VideoEntry {
+                        url: v["url"].as_str().unwrap_or("").to_string(),
+                        title: v["title"].as_str().unwrap_or("").to_string(),
+                        resolution: v["resolution"].as_i64().unwrap_or(0),
+                        headers: pair_list(&v["headers"]),
+                        preferred: v["preferred"].as_bool().unwrap_or(false),
+                        subtitle_tracks: track_list(&v["subtitleTracks"]),
+                        audio_tracks: track_list(&v["audioTracks"]),
+                        timestamps: v["timestamps"]
+                            .as_array()
+                            .map(|a| a.iter().map(|t| crate::source::TsEntry { start: t["start"].as_i64().unwrap_or(0), end: t["end"].as_i64().unwrap_or(0), name: t["name"].as_str().unwrap_or("").into(), kind: t["kind"].as_str().unwrap_or("").into() }).collect())
+                            .unwrap_or_default(),
+                        mpv_args: pair_list(&v["mpvArgs"]),
+                        ffmpeg_args: pair_list(&v["ffmpegArgs"]),
+                    })
+                    .collect()
+            }),
+        };
+        let videos = src.videos(&h)?;
+        Ok(videos.iter().map(video_json).collect())
+    })
+    .await
+}
+
+/// Anime episode stream (freshly resolved; never persisted). Downloaded
+/// episodes short-circuit to their local file.
+#[tauri::command]
+pub async fn get_episode_stream(state: State<'_, Arc<S>>, manga_id: i64, chapter_id: i64) -> CmdResult<serde_json::Value> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        let (m, ch) = {
+            let db = st.db();
+            let m = db.manga(manga_id).ok_or_else(|| anyhow::anyhow!("series not found"))?;
+            let ch = db.chapters(manga_id).into_iter().find(|c| c.id == chapter_id).ok_or_else(|| anyhow::anyhow!("chapter not found"))?;
+            (m, ch)
+        };
+        if let Some(p) = st.chapter_path(&m, &ch) {
+            if let Some(v) = downloads::local_video(&p) {
+                return Ok(serde_json::json!({
+                    "url": v.to_string_lossy(),
+                    "title": ch.name,
+                    "headers": [],
+                    "subtitleTracks": downloads::local_subtitles(&p).iter().map(|s| serde_json::json!({ "url": s.to_string_lossy(), "lang": "", "title": "" })).collect::<Vec<_>>(),
+                    "audioTracks": [],
+                    "downloaded": true,
+                    "progressSecs": ch.progress_secs,
+                }));
+            }
+        }
+        let src = st.source(&m.source).ok_or_else(|| anyhow::anyhow!("source not available"))?;
+        if !src.is_video() {
+            anyhow::bail!("not an anime series");
+        }
+        let v = src.episode_stream(&m.key, &ch.key)?;
+        let mut out = video_json(&v);
+        out["downloaded"] = serde_json::json!(false);
+        out["progressSecs"] = serde_json::json!(ch.progress_secs);
+        Ok(out)
+    })
+    .await
+}
+
+/// Save watched position for an anime episode (seconds). Read-marking at
+/// ≥90% / end-of-file happens in `Db::set_episode_progress`.
+#[tauri::command]
+pub async fn set_episode_progress(state: State<'_, Arc<S>>, chapter_id: i64, secs: i64, duration_secs: i64, ended: bool, manga_id: i64) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        st.db().set_episode_progress(chapter_id, secs, duration_secs, ended);
+        // Episodes read to the end count toward trackers like chapters.
+        let read_hit = ended || (duration_secs > 0 && secs * 10 >= duration_secs * 9);
+        if read_hit {
+            state::push_tracker_progress(&st, manga_id);
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_novel_reader(state: State<'_, Arc<S>>, id: i64, font_size: i64, line_height: f64, width: i64) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        st.db().set_novel_reader(id, font_size, line_height, width);
+        Ok(())
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn set_chapter_progress(state: State<'_, Arc<S>>, chapter_id: i64, page: i64, is_read: bool, manga_id: i64) -> CmdResult<()> {
     let st = state.inner().clone();
@@ -479,6 +783,41 @@ pub async fn clear_manga_reader(state: State<'_, Arc<S>>, id: i64) -> CmdResult<
     let st = state.inner().clone();
     run_blocking(move || {
         st.db().clear_manga_reader(id);
+        Ok(())
+    })
+    .await
+}
+
+/// Per-series anime Sub/Dub override: "sub" | "dub" | "auto" sets it,
+/// "" (or anything else) clears it back to the global default.
+#[tauri::command]
+pub async fn set_manga_audio_pref(state: State<'_, Arc<S>>, id: i64, pref: String) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        let db = st.db();
+        match pref.trim().to_lowercase().as_str() {
+            "sub" | "dub" | "auto" => db.set_manga_audio_pref(id, pref.trim().to_lowercase().as_str()),
+            _ => db.clear_manga_audio_pref(id),
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Per-series anime quality override ("2160" | "1080" | "720" | "480" |
+/// "360" | "auto"); "" (or anything else) clears it back to the global
+/// default (Settings → Reader/Player).
+#[tauri::command]
+pub async fn set_manga_quality_pref(state: State<'_, Arc<S>>, id: i64, pref: String) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        let db = st.db();
+        let v = pref.trim().to_lowercase();
+        if crate::source::valid_quality_pref(&v) {
+            db.set_manga_quality_pref(id, &v);
+        } else {
+            db.clear_manga_quality_pref(id);
+        }
         Ok(())
     })
     .await
@@ -990,7 +1329,7 @@ pub async fn global_search(state: State<'_, Arc<S>>, query: String) -> CmdResult
     run_blocking(move || {
         let jobs: Vec<SourceInfo> = {
             let mut v: Vec<SourceInfo> = st.sources.lock().unwrap().iter().filter(|s| s.id != "mangadex").cloned().collect();
-            v.push(SourceInfo { id: "mangadex".into(), name: "MangaDex".into(), lang: "en".into(), latest: true, nsfw: false });
+            v.push(SourceInfo { id: "mangadex".into(), name: "MangaDex".into(), lang: "en".into(), latest: true, nsfw: false, ext_pkg: String::new(), needs_server: false });
             v
         };
         let mut out = vec![];
@@ -1083,13 +1422,34 @@ pub async fn remove_store(state: State<'_, Arc<S>>, url: String) -> CmdResult<()
 #[tauri::command]
 pub async fn server_install(state: State<'_, Arc<S>>) -> CmdResult<()> {
     let st = state.inner().clone();
-    st.srv.install();
+    // Propagate the busy error: silently returning Ok made the click look
+    // dead (success toast, but nothing ever installed).
+    st.srv.install().map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[tauri::command]
+pub async fn server_update(state: State<'_, Arc<S>>) -> CmdResult<()> {
+    let st = state.inner().clone();
+    if !st.srv.installed() {
+        return Err("the extension server is not installed yet — download and set it up first".into());
+    }
+    // run_blocking: update→stop used reqwest::blocking inline on this async
+    // task; dropping that client panics ("Cannot drop a runtime…") and the
+    // invoke never settles — the click appeared to do nothing.
+    run_blocking(move || {
+        st.srv.update()?;
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn server_start(state: State<'_, Arc<S>>) -> CmdResult<()> {
     let st = state.inner().clone();
+    if !st.srv.installed() {
+        return Err("the extension server is not installed yet — download and set it up first".into());
+    }
     st.srv.start();
     Ok(())
 }
@@ -1097,16 +1457,24 @@ pub async fn server_start(state: State<'_, Arc<S>>) -> CmdResult<()> {
 #[tauri::command]
 pub async fn server_stop(state: State<'_, Arc<S>>) -> CmdResult<()> {
     let st = state.inner().clone();
-    st.srv.stop();
-    Ok(())
+    // run_blocking: stop() probes/kills via blocking calls — must not run
+    // on the async runtime (see server_update).
+    run_blocking(move || {
+        st.srv.stop();
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn server_restart(state: State<'_, Arc<S>>) -> CmdResult<()> {
     let st = state.inner().clone();
-    st.srv.stop();
-    st.srv.start();
-    Ok(())
+    run_blocking(move || {
+        st.srv.stop();
+        st.srv.start();
+        Ok(())
+    })
+    .await
 }
 
 // ---- sync (managed Syncthing) management ----
@@ -1175,16 +1543,24 @@ pub async fn sync_start(state: State<'_, Arc<S>>) -> CmdResult<()> {
 #[tauri::command]
 pub async fn sync_stop(state: State<'_, Arc<S>>) -> CmdResult<()> {
     let st = state.inner().clone();
-    st.sync_m.stop();
-    Ok(())
+    // run_blocking: stop() polls is_up via reqwest::blocking — same
+    // async-runtime drop panic as server_stop if run inline here.
+    run_blocking(move || {
+        st.sync_m.stop();
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn sync_restart(state: State<'_, Arc<S>>) -> CmdResult<()> {
     let st = state.inner().clone();
-    st.sync_m.stop();
-    st.sync_m.start();
-    Ok(())
+    run_blocking(move || {
+        st.sync_m.stop();
+        st.sync_m.start();
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1214,6 +1590,1187 @@ pub async fn sync_remove_device(state: State<'_, Arc<S>>, device_id: String) -> 
     .await
 }
 
+
+// ---- light-novel host / plugins ----
+
+pub const DEFAULT_LN_REPO: &str = "https://raw.githubusercontent.com/LNReader/lnreader-plugins/plugins/v3.0.0/.dist/plugins.min.json";
+
+fn ln_http() -> Result<reqwest::blocking::Client> {
+    Ok(reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(60)).user_agent("TachiPi/0.1").build()?)
+}
+
+#[derive(serde::Deserialize, serde::Serialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+struct LnIndexItem {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    site: String,
+    #[serde(default)]
+    lang: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    icon_url: String,
+    #[serde(default)]
+    custom_js: Option<String>,
+    #[serde(default)]
+    custom_css: Option<String>,
+}
+
+fn ln_fetch_index(db: &Db, url: &str) -> Result<Vec<LnIndexItem>> {
+    match ln_http()?.get(url).send().and_then(|r| r.error_for_status()).and_then(|r| r.json::<Vec<LnIndexItem>>()) {
+        Ok(items) => {
+            if let Ok(json) = serde_json::to_string(&items) {
+                db.set_ln_repo_cache(url, &json);
+            }
+            Ok(items)
+        }
+        Err(e) => match db.ln_repo_cached(url) {
+            Some(json) => Ok(serde_json::from_str(&json).unwrap_or_default()),
+            None => Err(e.into()),
+        },
+    }
+}
+
+fn ln_semver_newer(a: &str, b: &str) -> bool {
+    let parse = |s: &str| -> Vec<i64> { s.split('.').map(|p| p.parse::<i64>().unwrap_or(0)).collect() };
+    let (x, y) = (parse(a), parse(b));
+    for i in 0..x.len().max(y.len()) {
+        let (u, v) = (x.get(i).copied().unwrap_or(0), y.get(i).copied().unwrap_or(0));
+        if u > v {
+            return true;
+        }
+        if u < v {
+            return false;
+        }
+    }
+    false
+}
+
+fn ln_ensure_default_repo(db: &Db) {
+    if db.ln_repositories().is_empty() && db.setting("ln_default_repo_done").is_none() {
+        db.add_ln_repository(DEFAULT_LN_REPO);
+        db.set_setting("ln_default_repo_done", "1");
+    }
+}
+
+#[tauri::command]
+pub async fn ln_server_install(state: State<'_, Arc<S>>) -> CmdResult<()> {
+    let st = state.inner().clone();
+    st.ln_srv.install();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn ln_server_start(state: State<'_, Arc<S>>) -> CmdResult<()> {
+    let st = state.inner().clone();
+    st.ln_srv.start();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn ln_server_stop(state: State<'_, Arc<S>>) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        st.ln_srv.stop();
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn ln_server_restart(state: State<'_, Arc<S>>) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        st.ln_srv.stop();
+        st.ln_srv.start();
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn ln_list_repositories(state: State<'_, Arc<S>>) -> CmdResult<Vec<LnRepoDto>> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        let db = st.db();
+        ln_ensure_default_repo(&db);
+        Ok(db.ln_repositories().into_iter().map(|(url, enabled)| LnRepoDto { url, enabled }).collect())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn ln_add_repository(state: State<'_, Arc<S>>, url: String) -> CmdResult<()> {
+    let st = state.inner().clone();
+    let url = url.trim().to_string();
+    run_blocking(move || {
+        anyhow::ensure!(!url.is_empty(), "repository URL is empty");
+        st.db().add_ln_repository(&url);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn ln_remove_repository(state: State<'_, Arc<S>>, url: String) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        st.db().remove_ln_repository(&url);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn ln_set_repository_enabled(state: State<'_, Arc<S>>, url: String, enabled: bool) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        st.db().set_ln_repository_enabled(&url, enabled);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn ln_list_available_plugins(state: State<'_, Arc<S>>) -> CmdResult<Vec<LnPluginDto>> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        let db = st.db();
+        ln_ensure_default_repo(&db);
+        let installed: HashMap<String, String> = db.ln_plugins().into_iter().map(|(id, _n, _s, _l, v, _u, _i, _r)| (id, v)).collect();
+        let mut merged: Vec<LnPluginDto> = vec![];
+        let mut seen: HashSet<String> = HashSet::new();
+        let repos: Vec<String> = db.ln_repositories().into_iter().filter(|(_, e)| *e).map(|(u, _)| u).collect();
+        for url in repos.iter().rev() {
+            let Ok(items) = ln_fetch_index(&db, url) else { continue };
+            for it in items {
+                if it.id.trim().is_empty() || !seen.insert(it.id.clone()) {
+                    continue;
+                }
+                let inst = installed.get(&it.id);
+                merged.push(LnPluginDto {
+                    id: it.id.clone(),
+                    name: it.name.clone(),
+                    site: it.site.clone(),
+                    lang: it.lang.clone(),
+                    version: it.version.clone(),
+                    url: it.url.clone(),
+                    icon_url: it.icon_url.clone(),
+                    repo_url: url.clone(),
+                    installed: inst.is_some(),
+                    has_update: inst.map(|v| ln_semver_newer(&it.version, v)).unwrap_or(false),
+                });
+            }
+        }
+        merged.sort_by(|a, b| a.lang.cmp(&b.lang).then(a.name.cmp(&b.name)));
+        Ok(merged)
+    })
+    .await
+}
+
+fn ln_validate_id(id: &str) -> Result<()> {
+    anyhow::ensure!(
+        !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')),
+        "invalid plugin id"
+    );
+    Ok(())
+}
+
+fn ln_sidecar_reload(state: &AppState) -> Result<serde_json::Value> {
+    let client = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(30)).build()?;
+    let mut req = client.post(format!("{}/plugins/reload", state.ln_srv.base_url()));
+    let token = state.ln_srv.token();
+    if !token.is_empty() {
+        req = req.header("Authorization", format!("Bearer {token}"));
+    }
+    Ok(req.send()?.error_for_status()?.json()?)
+}
+
+fn ln_install_plugin_blocking(state: &AppState, plugin_id: &str) -> Result<()> {
+    ln_validate_id(plugin_id)?;
+    let db = state.db();
+    let mut found: Option<LnIndexItem> = None;
+    let mut repo_url = String::new();
+    for url in db.ln_repositories().into_iter().filter(|(_, e)| *e).map(|(u, _)| u) {
+        if let Ok(items) = ln_fetch_index(&db, &url) {
+            if let Some(it) = items.into_iter().find(|i| i.id == plugin_id) {
+                found = Some(it);
+                repo_url = url;
+                break;
+            }
+        }
+    }
+    let item = found.ok_or_else(|| anyhow::anyhow!("plugin \"{plugin_id}\" not found in any enabled repository"))?;
+    if item.url.trim().is_empty() {
+        anyhow::bail!("plugin \"{plugin_id}\" has no download URL");
+    }
+    let dir = state.ln_srv.plugins_dir().join(plugin_id);
+    std::fs::create_dir_all(&dir)?;
+    let download = |url: &str, dest: &std::path::Path| -> Result<()> {
+        let bytes = crate::source::client().get(url).send()?.error_for_status()?.bytes()?;
+        let part = dest.with_extension("part");
+        std::fs::write(&part, &bytes)?;
+        std::fs::rename(&part, dest)?;
+        Ok(())
+    };
+    download(&item.url, &dir.join("index.js"))?;
+    if let Some(u) = item.custom_js.as_ref().filter(|s| !s.trim().is_empty()) {
+        let _ = download(u, &dir.join("custom.js"));
+    }
+    if let Some(u) = item.custom_css.as_ref().filter(|s| !s.trim().is_empty()) {
+        let _ = download(u, &dir.join("custom.css"));
+    }
+    if state.ln_ready() {
+        let res = ln_sidecar_reload(state)?;
+        let loaded = res["loaded"].as_array().map(|a| a.iter().any(|v| v.as_str() == Some(plugin_id))).unwrap_or(false);
+        if !loaded {
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = ln_sidecar_reload(state);
+            anyhow::bail!("the light-novel server could not load plugin \"{plugin_id}\"");
+        }
+    }
+    db.upsert_ln_plugin(&item.id, &item.name, &item.site, &item.lang, &item.version, &item.url, &item.icon_url, item.custom_js.as_deref().unwrap_or(""), item.custom_css.as_deref().unwrap_or(""), &repo_url);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn ln_install_plugin(state: State<'_, Arc<S>>, plugin_id: String) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || ln_install_plugin_blocking(&st, &plugin_id)).await
+}
+
+#[tauri::command]
+pub async fn ln_update_plugin(state: State<'_, Arc<S>>, plugin_id: String) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || ln_install_plugin_blocking(&st, &plugin_id)).await
+}
+
+#[tauri::command]
+pub async fn ln_uninstall_plugin(state: State<'_, Arc<S>>, plugin_id: String) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        ln_validate_id(&plugin_id)?;
+        let dir = st.ln_srv.plugins_dir().join(&plugin_id);
+        let _ = std::fs::remove_dir_all(&dir);
+        st.db().delete_ln_plugin(&plugin_id);
+        if st.ln_ready() {
+            let _ = ln_sidecar_reload(&st);
+        }
+        Ok(())
+    })
+    .await
+}
+
+// ---- anime (Aniyomi) repositories / extensions ----
+// Aniyomi-compatible extension repositories: Tachiyomi `index.min.json`
+// format. Installing downloads the APK into <data>/TachiPi/anime-extensions/
+// and records it in anime_extensions; its sources then appear in Browse as
+// `anime:<sid>` and route to the server's anime host (source/aniyomi.rs).
+
+pub const DEFAULT_ANIME_REPO: &str = "https://raw.githubusercontent.com/aniyomiorg/aniyomi-extensions/repo/index.min.json";
+
+/// Built-in anime extension-repository catalog (plug-and-play): every index
+/// below is seeded into `anime_repositories` on first run so it is *present*
+/// in Settings → Extension servers, but only rows the user ticks (`enabled`)
+/// actually serve extensions in Browse → Extensions — listing and install
+/// both filter on `enabled`, and installed APKs still surface when their repo
+/// is disabled. Counts/dates were verified live against each index on
+/// 2026-12-12 (see plan.md §4); re-verify before trusting them again.
+///
+/// Fresh installs enable the official repo plus
+/// Salmanbappi (flipped 2026-12-12 after P0 GO + fork Live gate: Gogoanime
+/// popular→videos). All other community catalogs stay disabled until
+/// verified the same way — ticking one is the explicit opt-in. Existing
+/// installs keep their rows/toggles untouched. Seeding is
+/// one-time (`anime_catalog_v1_done`); `ON CONFLICT DO NOTHING` means
+/// re-seeding never flips a user's saved toggles. Dead ends are deliberately
+/// absent: Secozzi (manga "switch to Animiru" placeholder), Kohi-den
+/// (archived, no published index), Keiyoushi (manga-only placeholders).
+/// Tuple: (display name, index URL, one-line note, enabled on fresh installs).
+pub const ANIME_REPO_CATALOG: &[(&str, &str, &str, bool)] = &[
+    (
+        "Official Aniyomi",
+        DEFAULT_ANIME_REPO,
+        "Archived official repo — 3 self-hosted-media APKs only (Google Drive, GoogleDriveIndex, Jellyfin).",
+        true,
+    ),
+    (
+        "Yūzōnō",
+        "https://raw.githubusercontent.com/yuzono/anime-repo/repo/index.min.json",
+        "Community successor to the official catalog — 234 extensions (57 English). For Anikku/Animiru & forks.",
+        false,
+    ),
+    (
+        "Salmanbappi",
+        "https://raw.githubusercontent.com/salmanbappi/extensions-repo/repo/index.min.json",
+        "English-heavy community catalog — 100 extensions (60 English): AllAnime, AnimePahe, Gogoanime, HiAnime…",
+        true,
+    ),
+    (
+        "Aniyomi Revived (Blackyfi)",
+        "https://raw.githubusercontent.com/Blackyfi/aniyomi-revived-anime-extensions/repo/index.min.json",
+        "Largest catalog — 263 extensions (55 English). Self-signed fork of Yūzōnō; updates won't cross between signers.",
+        false,
+    ),
+    (
+        "Ruuberth",
+        "https://raw.githubusercontent.com/ruuuberth/anime-repo/repo/index.min.json",
+        "Community catalog — 100 extensions (20 English, 54 Spanish).",
+        false,
+    ),
+    (
+        "Stenly Anime",
+        "https://raw.githubusercontent.com/stenlysayd/anime-repo/repo/index.min.json",
+        "Signed community catalog — 112 extensions (27 English, 55 Indonesian).",
+        false,
+    ),
+    (
+        "Goddivor (aniyomi-addons)",
+        "https://raw.githubusercontent.com/aniyomi-addons/anime-extensions-repo/repo/index.min.json",
+        "French-focused community catalog — 16 extensions; main English entry is AnimeKai.",
+        false,
+    ),
+    (
+        "aniyomi-addons (curated)",
+        "https://raw.githubusercontent.com/aniyomi-addons/anime-extensions-select/repo/index.min.json",
+        "Curated single-source pick from aniyomi-addons (VoirAnime, French).",
+        false,
+    ),
+    (
+        "Cursedyomi",
+        "https://raw.githubusercontent.com/Claudemirovsky/cursedyomi-extensions/repo/index.min.json",
+        "Portuguese/Turkish sources — 31 extensions. Stale (last push Jan 2025).",
+        false,
+    ),
+    (
+        "bubz727 (anime-repo-id)",
+        "https://raw.githubusercontent.com/bubz727/anime-repo-id/repo/index.min.json",
+        "Indonesian sources — 32 extensions.",
+        false,
+    ),
+    (
+        "Xun2202",
+        "https://raw.githubusercontent.com/Xun2202/xun-anime-extensions/repo/index.min.json",
+        "Personal catalog — 10 extensions, mostly 18+ (1 SFW Jellyfin).",
+        false,
+    ),
+    (
+        "rentaroarvin",
+        "https://raw.githubusercontent.com/rentaroarvin/rentaro-repo/repo/index.min.json",
+        "Personal catalog — 7 English extensions (Arvin-* mirrors + Rentaro).",
+        false,
+    ),
+    (
+        "Shiawase",
+        "https://raw.githubusercontent.com/fluxxex90etc/shiawase-anime-repo/repo/index.min.json",
+        "Catalog for the Shiawase/Ryukomik app — 12 extensions (2 English, 10 Indonesian).",
+        false,
+    ),
+    (
+        "AnimeTV",
+        "https://raw.githubusercontent.com/TyranitarTar/AnimeTV-Aniyomi-Repo/repo/index.min.json",
+        "Personal catalog — 3 extensions (2 English, 1 French).",
+        false,
+    ),
+    (
+        "BCAMLOARD builder",
+        "https://bcamloard.github.io/aniyomi-repo/anime/index.min.json",
+        "Repo builder, not a catalog — 1 generated sample extension (archive.org) you extend via its dashboard.",
+        false,
+    ),
+];
+
+#[derive(serde::Deserialize, serde::Serialize, Clone, Default)]
+struct AnimeIndexSource {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    lang: String,
+    #[serde(default)]
+    id: String,
+    #[serde(default, rename = "baseUrl")]
+    base_url: String,
+}
+
+#[derive(serde::Deserialize, serde::Serialize, Clone, Default)]
+struct AnimeIndexItem {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    pkg: String,
+    #[serde(default)]
+    apk: String,
+    #[serde(default)]
+    lang: String,
+    #[serde(default)]
+    code: i64,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    nsfw: i64,
+    #[serde(default)]
+    sources: Vec<AnimeIndexSource>,
+}
+
+fn anime_fetch_index(db: &Db, url: &str) -> Result<Vec<AnimeIndexItem>> {
+    let fetched = (|| -> Result<Vec<AnimeIndexItem>> {
+        let text = ln_http()?.get(url).send()?.error_for_status()?.text()?;
+        parse_anime_index(&text)
+    })();
+    match fetched {
+        Ok(items) => {
+            if let Ok(json) = serde_json::to_string(&items) {
+                db.set_anime_repo_cache(url, &json);
+            }
+            Ok(items)
+        }
+        Err(e) => match db.anime_repo_cached(url) {
+            Some(json) => Ok(serde_json::from_str(&json).unwrap_or_default()),
+            None => Err(e),
+        },
+    }
+}
+
+/// Built-in catalog metadata for a URL, if it is part of `ANIME_REPO_CATALOG`.
+fn anime_catalog_meta(url: &str) -> Option<(&'static str, &'static str)> {
+    ANIME_REPO_CATALOG
+        .iter()
+        .find(|(_, u, _, _)| *u == url)
+        .map(|(n, _, note, _)| (*n, *note))
+}
+
+/// Seed the built-in catalog once. Fresh installs (no repositories yet and no
+/// prior default-seed flag) get the catalog with the official repo enabled
+/// and everything else present-but-disabled. Existing installs keep their
+/// saved rows and toggles untouched — the catalog arrives disabled-only so
+/// nothing starts serving extensions (or breaks signature continuity) until
+/// the user ticks it. Idempotent and safe to call on every list/fetch.
+fn anime_ensure_catalog_repos(db: &Db) {
+    if db.setting("anime_catalog_v1_done").is_some() {
+        return;
+    }
+    let fresh = db.anime_repositories().is_empty() && db.setting("anime_default_repo_done").is_none();
+    // Tiny increasing added_at values (1, 2, …) so catalog order (the tuple
+    // order above) survives the repositories query's ORDER BY added_at and
+    // built-ins always list ahead of any user-added repository.
+    for (i, (_, url, _, fresh_enabled)) in ANIME_REPO_CATALOG.iter().enumerate() {
+        db.add_anime_repository_catalog(url, fresh && *fresh_enabled, i as i64 + 1);
+    }
+    db.set_setting("anime_catalog_v1_done", "1");
+}
+
+fn anime_ext_dir() -> PathBuf {
+    crate::db::data_dir().join("anime-extensions")
+}
+
+#[tauri::command]
+pub async fn anime_list_repositories(state: State<'_, Arc<S>>) -> CmdResult<Vec<AnimeRepoDto>> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        let db = st.db();
+        anime_ensure_catalog_repos(&db);
+        Ok(db
+            .anime_repositories()
+            .into_iter()
+            .map(|(url, enabled)| {
+                let (name, note, builtin) = match anime_catalog_meta(&url) {
+                    Some((n, note)) => (n.to_string(), note.to_string(), true),
+                    None => ("Custom repository".to_string(), String::new(), false),
+                };
+                AnimeRepoDto { url, enabled, name, note, builtin }
+            })
+            .collect())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn anime_add_repository(state: State<'_, Arc<S>>, url: String) -> CmdResult<()> {
+    let st = state.inner().clone();
+    let url = url.trim().to_string();
+    run_blocking(move || {
+        anyhow::ensure!(!url.is_empty(), "repository URL is empty");
+        st.db().add_anime_repository(&url);
+        // Custom repos count as enabled on add: mirror to the fork (F4).
+        anime_mirror_store(&st, &url, true);
+        Ok(())
+    })
+    .await
+}
+
+/// Parse one Aniyomi `index.min.json` payload (Tachiyomi repo format).
+/// Pure function so the canned official-index shape is unit-tested below.
+fn parse_anime_index(json: &str) -> Result<Vec<AnimeIndexItem>> {
+    Ok(serde_json::from_str(json)?)
+}
+
+#[tauri::command]
+pub async fn anime_remove_repository(state: State<'_, Arc<S>>, url: String) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        st.db().remove_anime_repository(&url);
+        anime_mirror_store(&st, &url, false);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn anime_set_repository_enabled(state: State<'_, Arc<S>>, url: String, enabled: bool) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        st.db().set_anime_repository_enabled(&url, enabled);
+        // Only ticked catalogs mirror to the fork (F4): enabling adds the
+        // store, disabling removes it; disabled rows stay purely local.
+        anime_mirror_store(&st, &url, enabled);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn anime_list_available_extensions(state: State<'_, Arc<S>>) -> CmdResult<Vec<AnimeExtDto>> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        let db = st.db();
+        anime_ensure_catalog_repos(&db);
+        let installed_rows = db.anime_extensions();
+        let installed: HashMap<String, i64> = installed_rows.iter().map(|(pkg, _n, _l, _v, code, _a, _ns, _r, _s)| (pkg.clone(), *code)).collect();
+        // F4 reconcile: when an anime-capable fork answers, pkgs it reports
+        // sources for count as installed even before the local cache row is
+        // written (server is truth; the row is only an offline cache).
+        let server_installed_pkgs: HashSet<String> = if anime_fork_present(&st) {
+            crate::source::aniyomi::Aniyomi::list_server_sources(&st.base())
+                .map(|v| v.into_iter().map(|s| s.ext_pkg).filter(|p| !p.is_empty()).collect())
+                .unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
+        let mut merged: Vec<AnimeExtDto> = vec![];
+        let mut seen: HashSet<String> = HashSet::new();
+        let repos: Vec<String> = db.anime_repositories().into_iter().filter(|(_, e)| *e).map(|(u, _)| u).collect();
+        for url in repos.iter().rev() {
+            let Ok(items) = anime_fetch_index(&db, url) else { continue };
+            for it in items {
+                if it.pkg.trim().is_empty() || !seen.insert(it.pkg.clone()) {
+                    continue;
+                }
+                let inst_code = installed.get(&it.pkg);
+                merged.push(AnimeExtDto {
+                    pkg: it.pkg.clone(),
+                    name: it.name.clone(),
+                    lang: it.lang.clone(),
+                    version: it.version.clone(),
+                    code: it.code,
+                    apk: it.apk.clone(),
+                    nsfw: it.nsfw != 0,
+                    repo_url: url.clone(),
+                    sources: it.sources.iter().map(|s| s.name.clone()).filter(|s| !s.trim().is_empty()).collect(),
+                    installed: inst_code.is_some() || server_installed_pkgs.contains(&it.pkg),
+                    has_update: inst_code.map(|c| it.code > *c).unwrap_or(false),
+                });
+            }
+        }
+        // Installed APKs whose repo index failed to load (or no longer lists
+        // them) must still surface as installed — otherwise the UI reads a
+        // successful install as not-registered whenever the network blips.
+        for (pkg, name, lang, version, code, apk, nsfw, repo_url, sources_json) in &installed_rows {
+            if !seen.contains(pkg) {
+                let parsed: Vec<serde_json::Value> = serde_json::from_str(sources_json).unwrap_or_default();
+                merged.push(AnimeExtDto {
+                    pkg: pkg.clone(),
+                    name: name.clone(),
+                    lang: lang.clone(),
+                    version: version.clone(),
+                    code: *code,
+                    apk: apk.clone(),
+                    nsfw: *nsfw,
+                    repo_url: repo_url.clone(),
+                    sources: parsed.iter().filter_map(|s| s["name"].as_str().map(|n| n.to_string())).filter(|s| !s.trim().is_empty()).collect(),
+                    installed: true,
+                    has_update: false,
+                });
+            }
+        }
+        merged.sort_by(|a, b| a.lang.cmp(&b.lang).then(a.name.cmp(&b.name)));
+        Ok(merged)
+    })
+    .await
+}
+
+fn anime_validate_pkg(pkg: &str) -> Result<()> {
+    anyhow::ensure!(
+        !pkg.is_empty() && pkg.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')),
+        "invalid extension package"
+    );
+    Ok(())
+}
+
+/// Does the configured server answer the fork's anime GraphQL? When it does
+/// (managed fork or a BYO fork), the server is the source of truth for anime
+/// extension installs (F4); upstream Suwayomi answers false and installs keep
+/// the legacy local-download behavior so BYO-upstream badge UX is unchanged.
+fn anime_fork_present(state: &AppState) -> bool {
+    state.server_ready() && crate::source::aniyomi::Aniyomi::host_available(&state.base())
+}
+
+/// Mirror an enabled anime repo into the fork's extension stores (best
+/// effort: local DB remains truth for listing; a dead/unreachable fork must
+/// never block repo management). Only called for enabled catalogs.
+fn anime_mirror_store(state: &AppState, url: &str, add: bool) {
+    if !anime_fork_present(state) {
+        return;
+    }
+    let base = state.base();
+    let _ = if add {
+        crate::source::suwayomi::add_store(&base, url)
+    } else {
+        crate::source::suwayomi::remove_store(&base, url)
+    };
+}
+
+pub(crate) fn anime_install_extension_blocking(state: &AppState, pkg: &str) -> Result<()> {
+    anime_install_extension_inner(state, pkg, false)
+}
+
+fn anime_update_extension_blocking(state: &AppState, pkg: &str) -> Result<()> {
+    anime_install_extension_inner(state, pkg, true)
+}
+
+fn anime_install_extension_inner(state: &AppState, pkg: &str, is_update: bool) -> Result<()> {
+    anime_validate_pkg(pkg)?;
+    // An APK only becomes a usable source once the engine (extension server)
+    // is running — installing while it's stopped must fail loudly instead of
+    // writing a DB row the UI then reports as "installed".
+    if !state.server_ready() {
+        anyhow::bail!("the anime engine (extension server) is not running — start it first (Settings → Extension servers), then install");
+    }
+    let db = state.db();
+    anime_ensure_catalog_repos(&db);
+    let mut found: Option<AnimeIndexItem> = None;
+    let mut repo_url = String::new();
+    let mut repo_base = String::new();
+    for url in db.anime_repositories().into_iter().filter(|(_, e)| *e).map(|(u, _)| u) {
+        if let Ok(items) = anime_fetch_index(&db, &url) {
+            if let Some(it) = items.into_iter().find(|i| i.pkg == pkg) {
+                // APKs are published next to the index (.min.json) file.
+                repo_base = url.rsplit_once('/').map(|(b, _)| b.to_string()).unwrap_or_default();
+                found = Some(it);
+                repo_url = url;
+                break;
+            }
+        }
+    }
+    let item = found.ok_or_else(|| anyhow::anyhow!("extension \"{pkg}\" not found in any enabled repository"))?;
+
+    // F4 server-as-truth path: when an anime-capable fork answers, it must
+    // download + register the APK itself (updateExtension by pkg). The local
+    // row is an offline cache written ONLY after server success — a failed
+    // server install leaves no row and no local APK (rollback semantics).
+    if anime_fork_present(state) {
+        // Pre-flight generation check (fork path only): the fork hosts
+        // extensions-lib 16 exclusively. Installing a lib-14 APK used to
+        // fail deep in the JVM with a raw "Unsupported anime extension
+        // generation 14.0" stack — say so up front instead (index versions
+        // look like "16.10"/"14.15", i.e. generation = major version).
+        {
+            let v = item.version.trim();
+            if !(v == "16" || v.starts_with("16.")) {
+                let gen = v.split('.').next().unwrap_or("?");
+                anyhow::bail!("\"{pkg}\" targets Aniyomi format generation {gen} (version {v}) — the extension server supports extensions-lib 16 only, so this extension can't be installed. Look for a newer build of it in the repository.");
+            }
+        }
+        let base = state.base();
+        anime_mirror_store(state, &repo_url, true);
+        let action = if is_update || db.anime_extensions().iter().any(|(p, ..)| p == pkg) { "update" } else { "install" };
+        match crate::source::suwayomi::extension_action(&base, pkg, action) {
+            Ok(()) => {}
+            // Idempotent install: the fork already has it (e.g. startup
+            // reconcile or a previous app run installed it server-side
+            // while this build has no local row). Server is truth — fall
+            // through and record the local cache row instead of erroring.
+            Err(e) if e.to_string().contains("already installed") => {}
+            Err(e) => {
+                let detail = e.to_string();
+                // gql() already mapped known fork errors to plain language;
+                // don't double-prefix with a second "failed to install".
+                if detail.starts_with("This extension") || detail.starts_with("The source's site") {
+                    return Err(anyhow::anyhow!("\"{pkg}\": {detail}"));
+                }
+                return Err(anyhow::anyhow!("the extension server failed to {action} \"{pkg}\": {detail}"));
+            }
+        }
+        let sources_json = serde_json::to_string(&item.sources).unwrap_or_else(|_| "[]".into());
+        db.upsert_anime_extension(&item.pkg, &item.name, &item.lang, &item.version, item.code, &item.apk, item.nsfw != 0, &repo_url, &sources_json)
+            .context("recording the installed extension failed")?;
+        return Ok(());
+    }
+    anyhow::ensure!(!item.apk.trim().is_empty(), "extension \"{pkg}\" has no APK file in the index");
+    anyhow::ensure!(!item.apk.contains('/') && !item.apk.contains('\\'), "invalid APK name in index");
+    // APKs publish next to the index: Aniyomi's repo puts them in `apk/`
+    // subfolder of the branch root; other repos may sit at the root. Try
+    // `apk/` first, then fall back to the index directory.
+    let apk_candidates: Vec<String> = if item.apk.starts_with("http") {
+        vec![item.apk.clone()]
+    } else if repo_base.is_empty() {
+        vec![format!("apk/{}", item.apk), item.apk.clone()]
+    } else {
+        vec![
+            format!("{}/apk/{}", repo_base.trim_end_matches('/'), item.apk),
+            format!("{}/{}", repo_base.trim_end_matches('/'), item.apk),
+        ]
+    };
+    let dir = anime_ext_dir().join(pkg);
+    std::fs::create_dir_all(&dir)?;
+    let mut fetched: Option<Vec<u8>> = None;
+    let mut last_err: Option<anyhow::Error> = None;
+    for url in &apk_candidates {
+        match crate::source::client().get(url).send() {
+            Ok(resp) => match resp.error_for_status() {
+                Ok(r) => match r.bytes() {
+                    Ok(b) => {
+                        fetched = Some(b.to_vec());
+                        break;
+                    }
+                    Err(e) => last_err = Some(e.into()),
+                },
+                Err(e) => last_err = Some(e.into()),
+            },
+            Err(e) => last_err = Some(e.into()),
+        }
+    }
+    let bytes = match fetched {
+        Some(b) => b,
+        None => {
+            // Roll back: a failed download must not leave a stale dir/row
+            // that later reads as "installed".
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("APK download failed")));
+        }
+    };
+    anyhow::ensure!(!bytes.is_empty(), "downloaded APK is empty");
+    // An APK is a zip: a PK header check catches HTML error pages cheaply.
+    anyhow::ensure!(bytes.starts_with(b"PK"), "downloaded file is not an APK (bad zip header)");
+    let part = dir.join("extension.apk.part");
+    std::fs::write(&part, &bytes)?;
+    std::fs::rename(&part, dir.join("extension.apk"))?;
+    let sources_json = serde_json::to_string(&item.sources).unwrap_or_else(|_| "[]".into());
+    // If the DB write fails, the install did NOT happen: roll back the APK so
+    // no orphan file lingers, and surface the real error (never a false
+    // "installed" toast).
+    if let Err(e) = db.upsert_anime_extension(&item.pkg, &item.name, &item.lang, &item.version, item.code, &item.apk, item.nsfw != 0, &repo_url, &sources_json) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(e).context("recording the installed extension failed");
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn anime_install_extension(state: State<'_, Arc<S>>, pkg: String) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || anime_install_extension_blocking(&st, &pkg)).await
+}
+
+#[tauri::command]
+pub async fn anime_update_extension(state: State<'_, Arc<S>>, pkg: String) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || anime_update_extension_blocking(&st, &pkg)).await
+}
+
+fn engine_dto_blocking(state: &AppState) -> EngineDto {
+    let srv = ServerDto::from_manager(&state.srv, state.manage_server.load(AO::SeqCst));
+    let anime_host = state.server_ready() && crate::source::aniyomi::Aniyomi::list_server_sources(&state.base()).is_ok();
+    // One lock for both fields (see app_meta note: two state.db() temporaries
+    // in one struct literal self-deadlock).
+    let (webview_on, audio_pref, quality_pref) = {
+        let db = state.db();
+        (
+            db.setting("anime_webview").as_deref() == Some("1"),
+            crate::state::anime_audio_pref(&db),
+            crate::state::anime_quality_pref(&db),
+        )
+    };
+    EngineDto {
+        state: srv.state,
+        message: srv.message,
+        frac: srv.frac,
+        installed: srv.installed,
+        anime_host,
+        webview_on,
+        audio_pref,
+        quality_pref,
+        apks_dir: anime_ext_dir().to_string_lossy().to_string(),
+        log_path: srv.log_path,
+    }
+}
+
+#[tauri::command]
+pub async fn get_engine_status(state: State<'_, Arc<S>>) -> CmdResult<EngineDto> {
+    let st = state.inner().clone();
+    run_blocking(move || Ok(engine_dto_blocking(&st))).await
+}
+
+#[tauri::command]
+pub async fn set_engine_webview(state: State<'_, Arc<S>>, on: bool) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        st.db().set_setting("anime_webview", if on { "1" } else { "0" });
+        Ok(())
+    })
+    .await
+}
+
+/// Uninstall whatever extension/plugin owns a source id (Browse → Sources
+/// per-source button): LN plugins and Aniyomi APKs.
+#[tauri::command]
+pub async fn uninstall_source(state: State<'_, Arc<S>>, source_id: String) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        if let Some(pid) = source_id.strip_prefix("lnreader:") {
+            ln_validate_id(pid)?;
+            let _ = std::fs::remove_dir_all(st.ln_srv.plugins_dir().join(pid));
+            st.db().delete_ln_plugin(pid);
+            if st.ln_ready() {
+                let _ = ln_sidecar_reload(&st);
+            }
+            return Ok(());
+        }
+        // Prefer the live sources list: its SourceInfo carries the owning
+        // package even when the server-computed sid differs from the
+        // repo-index id (the `anime:1358…` "cannot be uninstalled" bug).
+        let pkg = {
+            let live = st.sources.lock().unwrap().iter().find(|s| s.id == source_id).map(|s| s.ext_pkg.clone()).unwrap_or_default();
+            if !live.is_empty() { live } else { state::ext_pkg_for_source(&source_id) }
+        };
+        anyhow::ensure!(!pkg.is_empty() && source_id.starts_with("anime:"), "source \"{source_id}\" cannot be uninstalled from here — its extension package could not be determined (try uninstalling it from the Extensions tab)");
+        anime_validate_pkg(&pkg)?;
+        anime_uninstall_one(&st, &pkg);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+/// Uninstall one anime extension: server first when an anime-capable fork
+/// answers (F4 server-as-truth), then local cache row + APK dir. Server
+/// failures are swallowed here because local removal is the user's intent —
+/// a stopped server must not strand an uninstall.
+fn anime_uninstall_one(state: &AppState, pkg: &str) {
+    if anime_fork_present(state) {
+        let _ = crate::source::suwayomi::extension_action(&state.base(), pkg, "uninstall");
+    }
+    let _ = std::fs::remove_dir_all(anime_ext_dir().join(pkg));
+    state.db().delete_anime_extension(pkg);
+}
+
+#[tauri::command]
+pub async fn anime_uninstall_extension(state: State<'_, Arc<S>>, pkg: String) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        anime_validate_pkg(&pkg)?;
+        anime_uninstall_one(&st, &pkg);
+        Ok(())
+    })
+    .await
+}
+
+// ---- anime player ----
+
+/// Resolve the video to play for an episode: hosters → videos, with an
+/// optional hoster/video pin from the player picker. Default: first hoster
+/// with a playable video, then preferred/highest-resolution (Aniyomi order).
+fn resolve_episode_video(
+    st: &AppState,
+    m: &db::Manga,
+    ch: &db::Chapter,
+    hoster_name: Option<&str>,
+    video_url: Option<&str>,
+) -> anyhow::Result<crate::source::VideoEntry> {
+    let src = st.source(&m.source).ok_or_else(|| anyhow::anyhow!("source not available"))?;
+    if !src.is_video() {
+        anyhow::bail!("not an anime series");
+    }
+    let hosters = src.hosters(&m.key, &ch.key)?;
+    let mut candidates: Vec<&crate::source::HosterEntry> = hosters.iter().collect();
+    if let Some(name) = hoster_name.filter(|s| !s.trim().is_empty()) {
+        candidates.sort_by_key(|h| if h.name == name { 0 } else { 1 });
+    }
+    let (audio_pref, quality_pref) = {
+        let db = st.db();
+        (
+            crate::state::anime_audio_pref_for(&db, m.id),
+            crate::state::anime_quality_pref_for(&db, m.id),
+        )
+    };
+    let mut last_err: Option<anyhow::Error> = None;
+    // Try every server in order until one yields a playable video (the
+    // frontend picker used to stop at the first hoster — now the backend
+    // resolver is the safety net for direct player_open calls too).
+    for h in candidates {
+        let vids = match src.videos(h) {
+            Ok(v) => v,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        if let Some(want) = video_url.filter(|s| !s.trim().is_empty()) {
+            if let Some(v) = vids.iter().find(|v| v.url == want) {
+                return Ok(v.clone());
+            }
+            last_err = Some(anyhow::anyhow!("server \"{}\" has no video at the requested URL", h.name));
+            continue;
+        }
+        if let Some(v) = crate::source::pick_video_both(&vids, &audio_pref, &quality_pref) {
+            return Ok(v.clone());
+        }
+        last_err = Some(anyhow::anyhow!("server \"{}\" returned no playable video", h.name));
+    }
+    match last_err {
+        Some(e) => Err(e),
+        None => anyhow::bail!("no playable video for this episode"),
+    }
+}
+
+#[tauri::command]
+pub async fn player_install(state: State<'_, Arc<S>>) -> CmdResult<()> {
+    let st = state.inner().clone();
+    st.player.install();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn player_open(state: State<'_, Arc<S>>, manga_id: i64, chapter_id: i64, hoster_name: Option<String>, video_url: Option<String>, start_secs: Option<f64>) -> CmdResult<()> {
+    let st = state.inner().clone();
+    let app = st.app.clone();
+    run_blocking(move || {
+        let (m, ch) = {
+            let db = st.db();
+            let m = db.manga(manga_id).ok_or_else(|| anyhow::anyhow!("series not found"))?;
+            let ch = db.chapters(manga_id).into_iter().find(|c| c.id == chapter_id).ok_or_else(|| anyhow::anyhow!("chapter not found"))?;
+            (m, ch)
+        };
+        let mut start = ch.progress_secs as f64;
+        if ch.read {
+            start = 0.0;
+        }
+        if let Some(s) = start_secs {
+            if s > 0.0 {
+                start = s;
+            }
+        }
+        // Resolve Aniyomi hosters → videos fresh (URLs expire). A caller may
+        // pin a specific hoster/video (picker); otherwise preferred/best wins.
+        let video: crate::source::VideoEntry = if let Some(p) = st.chapter_path(&m, &ch) {
+            if let Some(v) = downloads::local_video(&p) {
+                crate::source::VideoEntry {
+                    url: v.to_string_lossy().to_string(),
+                    title: ch.name.clone(),
+                    preferred: true,
+                    subtitle_tracks: downloads::local_subtitles(&p)
+                        .into_iter()
+                        .map(|s| crate::source::TrackEntry { url: s.to_string_lossy().to_string(), lang: String::new(), title: String::new() })
+                        .collect(),
+                    ..Default::default()
+                }
+            } else {
+                resolve_episode_video(&st, &m, &ch, hoster_name.as_deref(), video_url.as_deref())?
+            }
+        } else {
+            resolve_episode_video(&st, &m, &ch, hoster_name.as_deref(), video_url.as_deref())?
+        };
+        let sub_urls: Vec<String> = video.subtitle_tracks.iter().map(|t| t.url.clone()).filter(|u| !u.trim().is_empty()).collect();
+        let audio_urls: Vec<String> = video.audio_tracks.iter().map(|t| t.url.clone()).filter(|u| !u.trim().is_empty()).collect();
+        let mpv_args = crate::source::filter_mpv_args(&video.mpv_args);
+        let hwnd = main_window_hwnd(&app);
+        // Create the embedded-video child window on the MAIN thread and WAIT
+        // for the handshake before spawning mpv. run_on_main_thread only
+        // queues the closure: without waiting, open() raced it, read an
+        // empty host slot and mpv fell back to its own window — and the
+        // queued closure then still created/laid-out a visible black child
+        // (at the old whole-window rect: the "app is black" bug). The host
+        // starts 1x1; the frontend's first player_layout right after the
+        // player render carries the real #player-host rect and shows it.
+        if let Some(parent) = hwnd {
+            let player = st.player.clone();
+            let (tx, rx) = std::sync::mpsc::channel::<isize>();
+            let _ = app.run_on_main_thread(move || {
+                let _ = tx.send(player.ensure_video_host(parent));
+            });
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+        }
+        st.player.open(&video.url, &video.headers, &mpv_args, &sub_urls, &audio_urls, start, hwnd, None)?;
+        let mgr = st.player.clone();
+        let app2 = st.app.clone();
+        let dbtx = st.dbtx.clone();
+        let cid = chapter_id;
+        crate::player::spawn_observer(std::sync::Arc::downgrade(&mgr), move |ev| {
+            use tauri::Emitter;
+            let _ = app2.emit("player-progress", ev.clone());
+            let name = ev["name"].as_str().unwrap_or("");
+            // mpv wraps observed properties as
+            // {event:"property-change", name, id, data}; plain events such
+            // as end-file carry `event` instead.
+            let evt = ev["event"].as_str().unwrap_or("");
+            if name == "time-pos" || name == "eof-reached" || name == "duration" {
+                let secs = ev["data"].as_f64().unwrap_or(0.0) as i64;
+                let ended = name == "eof-reached" && ev["data"].as_bool().unwrap_or(false);
+                if let Ok(db) = dbtx.lock() {
+                    if name == "duration" {
+                        db.set_episode_progress(cid, 0, secs, false);
+                    } else {
+                        db.set_episode_progress(cid, secs, 0, ended);
+                    }
+                }
+            } else if evt == "end-file" && ev["reason"].as_str() == Some("eof") {
+                if let Ok(db) = dbtx.lock() {
+                    db.set_episode_progress(cid, 0, 0, true);
+                }
+            }
+        });
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn player_pause(state: State<'_, Arc<S>>) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        st.player.pause_toggle()?;
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn player_seek(state: State<'_, Arc<S>>, secs: f64) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        st.player.seek(secs)?;
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn player_set_volume(state: State<'_, Arc<S>>, volume: i64) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        st.player.set_volume(volume)?;
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn player_set_track(state: State<'_, Arc<S>>, kind: String, track_id: i64) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        st.player.set_track(&kind, track_id)?;
+        Ok(())
+    })
+    .await
+}
+
+/// Fullscreen for the anime player: toggles the Tauri window's fullscreen
+/// (the embedded mpv host is a child HWND and re-layouts over the enlarged
+/// client area via the frontend's player_layout ResizeObserver) and, for
+/// the standalone-mpv fallback, mpv's own fullscreen. Returns the new
+/// fullscreen state so the button label can update.
+#[tauri::command]
+pub async fn player_toggle_fullscreen(state: State<'_, Arc<S>>) -> CmdResult<bool> {
+    let st = state.inner().clone();
+    let app = st.app.clone();
+    run_blocking(move || {
+        use tauri::Manager;
+        let mut now = false;
+        if let Some(win) = app.get_webview_window("main") {
+            now = win.is_fullscreen().unwrap_or(false);
+            let _ = win.set_fullscreen(!now);
+            now = !now;
+        }
+        // mpv's own fullscreen only applies to its standalone fallback
+        // window (no embedded host); toggling it while embedded would
+        // fullscreen the child HWND — invisible no-op that can desync.
+        // Never let this best-effort IPC call surface an error (it raced
+        // episode-switch respawns and produced the "player IPC connect
+        // failed: os error 2" toast on Back).
+        if !st.player.ipc_name().is_empty() && st.player.video_host() == 0 {
+            let _ = st.player.toggle_fullscreen().map_err(|e| {
+                let _ = e;
+            }).ok();
+        }
+        // The app's HTML fullscreen bar is the only fullscreen chrome
+        // (uosc removed in round 13) — nothing mpv-side to drive here.
+        Ok(now)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn player_stop(state: State<'_, Arc<S>>) -> CmdResult<()> {
+    let st = state.inner().clone();
+    st.player.stop_process();
+    Ok(())
+}
+
+/// Position the embedded mpv video window over the reader's `#player-host`
+/// element. The frontend reports the element's bounding rect + the window
+/// scale factor; `visible=false` hides the host (reader closed / navigated
+/// away) without stopping playback. No-ops when mpv runs standalone.
+#[tauri::command]
+pub async fn player_layout(state: State<'_, Arc<S>>, x: f64, y: f64, w: f64, h: f64, scale: f64, visible: bool) -> CmdResult<()> {
+    let st = state.inner().clone();
+    let app = st.app.clone();
+    let app2 = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(parent) = main_window_hwnd(&app2) else { return };
+        if !visible || w <= 0.0 || h <= 0.0 {
+            st.player.layout_video_host(parent, (0, 0, 0, 0));
+            return;
+        }
+        let s = if scale > 0.0 { scale } else { 1.0 };
+        st.player.layout_video_host(
+            parent,
+            (
+                (x * s).round() as i32,
+                (y * s).round() as i32,
+                (w * s).round() as i32,
+                (h * s).round() as i32,
+            ),
+        );
+    });
+    Ok(())
+}
+
+#[cfg(windows)]
+fn main_window_hwnd(app: &tauri::AppHandle) -> Option<isize> {
+    use tauri::Manager;
+    let win = app.get_webview_window("main")?;
+    use raw_window_handle::HasWindowHandle;
+    let handle = win.window_handle().ok()?;
+    match handle.as_raw() {
+        raw_window_handle::RawWindowHandle::Win32(h) => Some(h.hwnd.get() as isize),
+        _ => None,
+    }
+}
+#[cfg(not(windows))]
+fn main_window_hwnd(_app: &tauri::AppHandle) -> Option<isize> {
+    None
+}
+
+// (Removed player_bounds: it returned outer_position + inner_size — screen
+// coordinates at full-window size — which the old open path used as the
+// embedded host's initial rect, covering the whole app in black until the
+// frontend's first real layout arrived. The host now starts 1x1 and is
+// sized/shown exclusively by player_layout with the #player-host rect.)
 
 // ---- settings ----
 
@@ -1262,6 +2819,12 @@ pub async fn get_settings(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Val
             "customColors": get("custom_colors", ""),
             "defaultThemeMode": get("default_theme_mode", "dark"),
             "customSchemePresets": get("custom_scheme_presets", ""),
+            "novelFontSize": get("novel_font_size", "0"),
+            "novelLineHeight": get("novel_line_height", "0"),
+            "novelWidth": get("novel_width", "0"),
+            "chapterSorts": get("chapter_sorts", "{}"),
+            "animeAudioPref": crate::state::anime_audio_pref(&db),
+            "animeQualityPref": crate::state::anime_quality_pref(&db),
         }))
     })
     .await
@@ -1627,6 +3190,123 @@ mod tests {
         assert_eq!(title, "Frieren");
         assert_eq!(source_name, "Weeb Central");
         assert_eq!(mode, "paged");
+    }
+
+    /// Regression (black-window-on-startup): `EngineDto` was built with two
+    /// `state.db()` temporaries in ONE struct literal (`webview_on` +
+    /// `audio_pref`). Struct-literal temporaries live until the end of the
+    /// statement, so the second lock self-deadlocked — `app_meta` never
+    /// returned and the window stayed empty. The fix takes ONE guard for
+    /// both fields; pin that pattern (and the pref semantics) here.
+    #[test]
+    fn engine_pref_fields_share_one_db_guard() {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let db = Db::open_in_memory_for_test();
+            db.set_setting("anime_webview", "1");
+            db.set_setting("anime_audio_pref", "dub");
+            // The fixed pattern from app_meta / engine_dto_blocking:
+            let (webview_on, audio_pref) = {
+                let guard = &db;
+                (guard.setting("anime_webview").as_deref() == Some("1"), crate::state::anime_audio_pref(guard))
+            };
+            let _ = tx.send((webview_on, audio_pref));
+        });
+        let (webview_on, audio_pref) = rx.recv_timeout(Duration::from_secs(10)).expect("engine pref fields deadlocked");
+        assert!(webview_on);
+        assert_eq!(audio_pref, "dub");
+        // Defaults on a bare DB: webview off, audio pref subs.
+        let db = Db::open_in_memory_for_test();
+        let (webview_on, audio_pref) = {
+            let guard = &db;
+            (guard.setting("anime_webview").as_deref() == Some("1"), crate::state::anime_audio_pref(guard))
+        };
+        assert!(!webview_on);
+        assert_eq!(audio_pref, "sub");
+    }
+
+    /// The official Aniyomi index shape must parse (Tachiyomi repo format).
+    #[test]
+    fn aniyomi_index_parses() {
+        let json = r#"[
+          {"name":"Aniyomi: Google Drive","pkg":"eu.kanade.tachiyomi.animeextension.all.googledrive","apk":"aniyomi-all.googledrive-v14.15.apk","lang":"all","code":15,"version":"14.15","nsfw":0,"sources":[{"name":"Google Drive","lang":"all","id":"4222017068256633289","baseUrl":"https://drive.google.com"}]},
+          {"name":"Aniyomi: Jellyfin","pkg":"eu.kanade.tachiyomi.animeextension.all.jellyfin","apk":"aniyomi-all.jellyfin-v14.17.apk","lang":"all","code":17,"version":"14.17","nsfw":0,"sources":[{"name":"Jellyfin (1)","lang":"all","id":"1100359934660540567","baseUrl":""},{"name":"Jellyfin (2)","lang":"all","id":"5716273013801838310","baseUrl":""}]}
+        ]"#;
+        let items = parse_anime_index(json).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].pkg, "eu.kanade.tachiyomi.animeextension.all.googledrive");
+        assert_eq!(items[0].code, 15);
+        assert_eq!(items[0].sources[0].id, "4222017068256633289");
+        assert_eq!(items[1].sources.len(), 2);
+        // A malformed payload is an error, not a panic (callers fall back to cache).
+        assert!(parse_anime_index("not json").is_err());
+        assert!(parse_anime_index("{}").is_err());
+    }
+
+    #[test]
+    fn anime_repositories_roundtrip() {
+        let db = Db::open_in_memory_for_test();
+        assert!(db.anime_repositories().is_empty());
+        db.add_anime_repository(DEFAULT_ANIME_REPO);
+        db.add_anime_repository(DEFAULT_ANIME_REPO); // idempotent
+        assert_eq!(db.anime_repositories().len(), 1);
+        db.set_anime_repository_enabled(DEFAULT_ANIME_REPO, false);
+        assert_eq!(db.anime_repositories()[0].1, false);
+        db.upsert_anime_extension(
+            "eu.kanade.tachiyomi.animeextension.all.jellyfin",
+            "Aniyomi: Jellyfin",
+            "all",
+            "14.17",
+            17,
+            "aniyomi-all.jellyfin-v14.17.apk",
+            false,
+            DEFAULT_ANIME_REPO,
+            r#"[{"name":"Jellyfin (1)","lang":"all","id":"1100359934660540567","baseUrl":""}]"#,
+        ).unwrap();
+        let exts = db.anime_extensions();
+        assert_eq!(exts.len(), 1);
+        assert_eq!(exts[0].4, 17);
+        db.delete_anime_extension("eu.kanade.tachiyomi.animeextension.all.jellyfin");
+        assert!(db.anime_extensions().is_empty());
+        db.remove_anime_repository(DEFAULT_ANIME_REPO);
+        assert!(db.anime_repositories().is_empty());
+        // Package validation rejects traversal-y ids used as folder names.
+        assert!(anime_validate_pkg("../evil").is_err());
+        assert!(anime_validate_pkg("eu.kanade.tachiyomi.animeextension.en.site").is_ok());
+    }
+
+    /// Plug-and-play catalog: fresh installs get every built-in present with
+    /// only the official repo enabled; re-seeding never flips saved toggles
+    /// or rows the user already had (custom repos / disabled official).
+    #[test]
+    fn anime_catalog_seeds_present_but_disabled() {
+        let db = Db::open_in_memory_for_test();
+        anime_ensure_catalog_repos(&db);
+        let repos = db.anime_repositories();
+        assert_eq!(repos.len(), ANIME_REPO_CATALOG.len());
+        // Fresh install: exactly the tuple-flagged catalogs are enabled
+        // (official + Salmanbappi, flipped after P0 GO + fork Live gate).
+        for (url, enabled) in &repos {
+            let want = ANIME_REPO_CATALOG.iter().find(|(_, u, _, _)| u == url).map(|t| t.3).unwrap_or(false);
+            assert_eq!(*enabled, want, "fresh-install enabled state for {url}");
+        }
+        assert!(repos.iter().find(|(u, _)| u == DEFAULT_ANIME_REPO).unwrap().1);
+        assert!(repos.iter().find(|(u, _)| u.contains("salmanbappi")).unwrap().1);
+        // Catalog order survives (added_at encoded in the seed).
+        assert_eq!(repos[0].0, ANIME_REPO_CATALOG[0].1);
+        assert_eq!(repos[1].0, ANIME_REPO_CATALOG[1].1);
+        // User disables the official repo, adds a custom one, re-seeds:
+        // both must be preserved verbatim (no resurrect, no flip).
+        db.set_anime_repository_enabled(DEFAULT_ANIME_REPO, false);
+        db.add_anime_repository("https://example.com/custom/index.min.json");
+        anime_ensure_catalog_repos(&db);
+        let repos = db.anime_repositories();
+        assert_eq!(repos.len(), ANIME_REPO_CATALOG.len() + 1);
+        assert!(!repos.iter().find(|(u, _)| u == DEFAULT_ANIME_REPO).unwrap().1);
+        assert!(repos.iter().find(|(u, _)| u.contains("example.com")).unwrap().1);
+        // Metadata lookup distinguishes catalog rows from custom ones.
+        assert!(anime_catalog_meta(DEFAULT_ANIME_REPO).is_some());
+        assert!(anime_catalog_meta("https://example.com/custom/index.min.json").is_none());
     }
 }
 

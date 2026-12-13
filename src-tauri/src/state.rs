@@ -4,9 +4,11 @@
 
 use crate::db::{self, Db};
 use crate::downloads::{self, Progress};
+use crate::lnserver::{LnServerManager, Status as LnStatus};
+use crate::player::{PlayerManager, Status as PlayerStatus};
 use crate::server::{ServerManager, Status as SrvStatus};
 use crate::sync::{Status as SyncStatus, SyncManager};
-use crate::source::{mangadex::MangaDex, suwayomi::{self, Suwayomi}, Source, SourceInfo};
+use crate::source::{aniyomi::Aniyomi, lnreader::LnReader, mangadex::MangaDex, suwayomi::{self, Suwayomi}, Source, SourceInfo};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AO};
@@ -32,6 +34,8 @@ pub struct DlJob {
 pub struct AppState {
     pub dbtx: Arc<Mutex<Db>>,
     pub srv: ServerManager,
+    pub ln_srv: Arc<LnServerManager>,
+    pub player: Arc<PlayerManager>,
     pub sources: Mutex<Vec<SourceInfo>>,
     pub dl_dir: Mutex<String>,
     pub server_url: Mutex<String>,
@@ -53,20 +57,20 @@ pub struct AppState {
 pub fn default_downloads_dir() -> PathBuf {
     let mut candidates: Vec<PathBuf> = vec![];
     if let Some(d) = dirs::document_dir() {
-        candidates.push(d.join("TachiyomiJ2K").join("downloads"));
+        candidates.push(d.join("TachiPi").join("downloads"));
     }
     if let Ok(od) = std::env::var("OneDrive") {
-        candidates.push(PathBuf::from(od).join("Documents").join("TachiyomiJ2K").join("downloads"));
+        candidates.push(PathBuf::from(od).join("Documents").join("TachiPi").join("downloads"));
     }
     if let Some(h) = dirs::home_dir() {
-        candidates.push(h.join("OneDrive").join("Documents").join("TachiyomiJ2K").join("downloads"));
+        candidates.push(h.join("OneDrive").join("Documents").join("TachiPi").join("downloads"));
     }
     for c in &candidates {
         if downloads::scan_downloaded_series(c).iter().any(|s| s.chapters > 0) {
             return c.clone();
         }
     }
-    candidates.into_iter().next().unwrap_or_else(|| PathBuf::from(".").join("TachiyomiJ2K").join("downloads"))
+    candidates.into_iter().next().unwrap_or_else(|| PathBuf::from(".").join("TachiPi").join("downloads"))
 }
 
 impl AppState {
@@ -87,6 +91,8 @@ impl AppState {
         let state = Arc::new(Self {
             dbtx: Arc::new(Mutex::new(db)),
             srv,
+            ln_srv: Arc::new(LnServerManager::new()),
+            player: Arc::new(PlayerManager::new()),
             sources: Mutex::new(Vec::new()),
             dl_dir: Mutex::new(dl_dir),
             server_url: Mutex::new(server_url),
@@ -101,6 +107,28 @@ impl AppState {
             image_base: Mutex::new(String::new()),
         });
         state.spawn_image_server();
+        // Very first launch ever (no setting recorded, no library yet, server
+        // not installed): install Suwayomi by default. The existing banner
+        // shows the download progress (the server status already carries
+        // "Downloading… X / Y MB") and thanks the user for their patience.
+        // `first_launch_done` is stamped before kicking off so a failed or
+        // interrupted download never re-fires this on every launch — the
+        // banner's retry button covers recovery. Users who run their own
+        // server (manage_server off) are left alone.
+        let first_launch = {
+            let db = state.dbtx.lock().unwrap();
+            db.setting("first_launch_done").as_deref() != Some("1")
+                && db.all_manga().is_empty()
+                && !state.srv.installed()
+        };
+        if first_launch {
+            state.dbtx.lock().unwrap().set_setting("first_launch_done", "1");
+            if manage {
+                if let Err(e) = state.srv.install() {
+                    eprintln!("first-launch Suwayomi install failed to start: {e}");
+                }
+            }
+        }
         // one-shot installer setup request (same contract as the egui build)
         if manage && !state.srv.installed() {
             if let Some(key) = state.srv.installer_setup_request() {
@@ -110,7 +138,7 @@ impl AppState {
                 };
                 if !already {
                     state.dbtx.lock().unwrap().set_setting("installer_suwayomi_key", &key);
-                    state.srv.install();
+                    let _ = state.srv.install();
                 }
                 state.srv.clear_installer_setup_requests();
             }
@@ -143,6 +171,12 @@ impl AppState {
             state.sync_m.start();
         }
         state.spawn_sync_watcher();
+        // Light-novel sidecar: autostart only if already installed (never auto-download).
+        if state.ln_srv.installed() {
+            state.ln_srv.start();
+        }
+        state.spawn_ln_watcher();
+        state.spawn_player_watcher();
         state
     }
 
@@ -167,11 +201,15 @@ impl AppState {
     }
 
     pub fn source(&self, id: &str) -> Option<Arc<dyn Source>> {
-        make_source(id, &self.base())
+        make_source(id, &self.base(), &self.ln_srv)
+    }
+
+    pub fn ln_ready(&self) -> bool {
+        self.ln_srv.status() == LnStatus::Running
     }
 
     pub fn builtin_sources() -> Vec<SourceInfo> {
-        vec![SourceInfo { id: "mangadex".into(), name: "MangaDex".into(), lang: "en".into(), latest: true, nsfw: false }]
+        vec![SourceInfo { id: "mangadex".into(), name: "MangaDex".into(), lang: "en".into(), latest: true, nsfw: false, ext_pkg: String::new(), needs_server: false }]
     }
 
     pub fn load_sources_blocking(&self) -> Vec<SourceInfo> {
@@ -179,6 +217,74 @@ impl AppState {
         if self.server_ready() {
             if let Ok(s) = suwayomi::list_sources(&self.base()) {
                 v.extend(s);
+            }
+        }
+        // Installed LN plugins become sources (`lnreader:<pluginId>`).
+        if self.ln_ready() {
+            let db = self.db();
+            for (id, name, _site, lang, _ver, _url, _icon, _repo) in db.ln_plugins() {
+                let lang = if lang.trim().is_empty() { "en".to_string() } else { lang };
+                v.push(SourceInfo { id: format!("lnreader:{id}"), name, lang, latest: true, nsfw: false, ext_pkg: id, needs_server: false });
+            }
+        }
+        // Installed Aniyomi APK extensions become `anime:<sid>` sources. One
+        // SourceInfo per APK source (from the index `sources[]` we recorded at
+        // install time). They are ALWAYS listed when installed — hiding them
+        // when the server can't answer anime GraphQL made installs look lost
+        // (Todo.md: "anime extensions not showing up in sources tab"). When
+        // no anime host answers (`host_available` false — upstream Suwayomi
+        // is manga-only), each is flagged `needs_server` so the UI badges it
+        // and explains instead of erroring on click; the flag clears itself
+        // once an anime-capable server runs. (Existing library rows and
+        // delete-downloads resolve names via the saved `sources` table.)
+        let anime_host = self.server_ready() && Aniyomi::host_available(&self.base());
+        {
+            let db = self.db();
+            for (pkg, _name, lang, _ver, _code, _apk, nsfw, _repo, sources_json) in db.anime_extensions() {
+                let lang = if lang.trim().is_empty() { "en".to_string() } else { lang };
+                let parsed: Vec<serde_json::Value> = serde_json::from_str(&sources_json).unwrap_or_default();
+                if parsed.is_empty() {
+                    // No recorded sources (shouldn't happen): surface the APK itself.
+                    v.push(SourceInfo { id: format!("anime:{pkg}"), name: pkg.rsplit('.').next().unwrap_or(&pkg).to_string(), lang, latest: true, nsfw, ext_pkg: pkg.clone(), needs_server: !anime_host });
+                } else {
+                    for s in &parsed {
+                        let sid = s["id"].as_str().unwrap_or("").trim();
+                        let sname = s["name"].as_str().unwrap_or("").trim();
+                        if sid.is_empty() {
+                            continue;
+                        }
+                        let slang = s["lang"].as_str().filter(|x| !x.trim().is_empty()).unwrap_or(&lang).to_string();
+                        v.push(SourceInfo {
+                            id: format!("anime:{sid}"),
+                            name: if sname.is_empty() { sid.to_string() } else { sname.to_string() },
+                            lang: slang,
+                            latest: true,
+                            nsfw,
+                            ext_pkg: pkg.clone(),
+                            needs_server: !anime_host,
+                        });
+                    }
+                }
+            }
+        }
+        // Anime sources the server itself reports (a forked Suwayomi with an
+        // AnimeSource host): merged in when the anime GraphQL answers. The
+        // server is authoritative for `anime:<sid>` keys: the fork registers
+        // whatever id the APK computes (generateId(name, lang, versionId)),
+        // which can differ from the repo-index id recorded at install time.
+        // Dedupe by package — a server row replaces any local row for the
+        // same pkg, keeping exactly the keys the server will accept.
+        if self.server_ready() {
+            if let Ok(s) = Aniyomi::list_server_sources(&self.base()) {
+                let server_pkgs: HashSet<&str> = s.iter().map(|i| i.ext_pkg.as_str()).filter(|p| !p.is_empty()).collect();
+                if !server_pkgs.is_empty() {
+                    v.retain(|x| !(x.id.starts_with("anime:") && server_pkgs.contains(x.ext_pkg.as_str())));
+                }
+                for info in s {
+                    if !v.iter().any(|x| x.id == info.id) {
+                        v.push(info);
+                    }
+                }
             }
         }
         self.db().save_sources(&v);
@@ -245,10 +351,10 @@ impl AppState {
             let guard = self.sources.lock().unwrap();
             guard.iter().find(|s| s.id == id).cloned()
         };
-        live.or_else(|| self.db().source_info(id).map(|(name, lang)| SourceInfo { id: id.into(), name, lang, latest: true, nsfw: false }))
+        live.or_else(|| self.db().source_info(id).map(|(name, lang)| SourceInfo { id: id.into(), name, lang, latest: true, nsfw: false, ext_pkg: ext_pkg_for_source(id), needs_server: id.starts_with("anime:") }))
             .or_else(|| {
                 if id == "mangadex" {
-                    Some(SourceInfo { id: id.into(), name: "MangaDex".into(), lang: "en".into(), latest: true, nsfw: false })
+                    Some(SourceInfo { id: id.into(), name: "MangaDex".into(), lang: "en".into(), latest: true, nsfw: false, ext_pkg: String::new(), needs_server: false })
                 } else {
                     None
                 }
@@ -310,26 +416,69 @@ impl AppState {
     }
 }
 
+/// One job as the frontend sees it (Downloads tab + series-page rows):
+/// page/percent counters for the bar, byte counters for the MB label.
+fn job_json(state: &AppState, j: &DlJob) -> serde_json::Value {
+    let (done, total) = (j.prog.done.load(AO::SeqCst), j.prog.total.load(AO::SeqCst));
+    let (bytes_done, bytes_total) = (j.prog.bytes_done.load(AO::SeqCst), j.prog.bytes_total.load(AO::SeqCst));
+    serde_json::json!({
+        "id": j.id,
+        "chapterId": j.chapter_id,
+        "mangaTitle": j.manga_title,
+        "chapterName": j.chapter_name,
+        "state": j.state,
+        "error": j.error,
+        "done": done,
+        "total": total,
+        "frac": if total == 0 { 0.0 } else { done as f64 / total as f64 },
+        "bytesDone": bytes_done,
+        "bytesTotal": bytes_total,
+        "bytesFrac": if bytes_total == 0 { 0.0 } else { bytes_done as f64 / bytes_total as f64 },
+        "kind": if j.src.is_video() { "video" } else if j.src.is_text() { "text" } else { "pages" },
+        "paused": state.dl_paused.load(AO::SeqCst),
+    })
+}
+
 /// Queue snapshot for `get_downloads` (mirrors the `downloads-changed` payload).
 pub fn snapshot_jobs(state: &AppState) -> Vec<serde_json::Value> {
     let q = state.dl_queue.lock().unwrap();
-    q.iter()
-        .map(|j| {
-            let (done, total) = (j.prog.done.load(AO::SeqCst), j.prog.total.load(AO::SeqCst));
-            serde_json::json!({
-                "id": j.id,
-                "chapterId": j.chapter_id,
-                "mangaTitle": j.manga_title,
-                "chapterName": j.chapter_name,
-                "state": j.state,
-                "error": j.error,
-                "done": done,
-                "total": total,
-                "frac": if total == 0 { 0.0 } else { done as f64 / total as f64 },
-                "paused": state.dl_paused.load(AO::SeqCst),
-            })
-        })
-        .collect()
+    q.iter().map(|j| job_json(state, j)).collect()
+}
+
+/// Owning extension package for a source id (offline fallback): LN plugin id
+/// for `lnreader:<id>`; the APK pkg whose recorded sources contain an
+/// `anime:<sid>`; "" otherwise.
+pub fn ext_pkg_for_source(id: &str) -> String {
+    if let Some(pid) = id.strip_prefix("lnreader:") {
+        return pid.to_string();
+    }
+    if let Some(sid) = id.strip_prefix("anime:") {
+        if let Ok(db) = Db::open_existing() {
+            let rows = db.anime_extensions();
+            for (pkg, _n, _l, _v, _c, _a, _ns, _r, sources_json) in &rows {
+                let parsed: Vec<serde_json::Value> = serde_json::from_str(sources_json).unwrap_or_default();
+                if parsed.iter().any(|s| s["id"].as_str().map(str::trim) == Some(sid.trim())) {
+                    return pkg.clone();
+                }
+            }
+            // The fork computes source ids itself (generateId(name, lang,
+            // versionId)), so a server-reported `anime:<sid>` may not match
+            // the repo-index id recorded at install time — that mismatch
+            // returned "" here and the Sources-tab Uninstall button failed
+            // with "cannot be uninstalled from here". When exactly one
+            // anime APK is installed, it is unambiguously the owner.
+            if rows.len() == 1 {
+                return rows[0].0.clone();
+            }
+            // Fallback-row case: load_sources_blocking emits `anime:<pkg>`
+            // when an installed APK recorded no sources, so a dotted sid is
+            // a package name. Numeric sids are server-generated source ids,
+            // never package names — only match dotted sids against actual
+            // installed packages (handled above); nothing else is safe.
+            let _ = sid;
+        }
+    }
+    String::new()
 }
 
 /// Display name for a source id: live list first, then the saved sources
@@ -347,34 +496,48 @@ pub fn resolve_source_name(live: &[SourceInfo], db: &Db, id: &str) -> String {
     id.to_string()
 }
 
-pub fn make_source(id: &str, base: &str) -> Option<Arc<dyn Source>> {
+pub fn make_source(id: &str, base: &str, ln: &Arc<LnServerManager>) -> Option<Arc<dyn Source>> {
     if id == "mangadex" {
         return Some(Arc::new(MangaDex));
     }
-    id.strip_prefix("tachidesk:").map(|sid| Arc::new(Suwayomi::new(base, sid)) as Arc<dyn Source>)
+    if let Some(sid) = id.strip_prefix("tachidesk:") {
+        return Some(Arc::new(Suwayomi::new(base, sid)));
+    }
+    if let Some(plugin_id) = id.strip_prefix("lnreader:") {
+        // Site base comes from the installed-plugin row (saved at install time).
+        let site = ln_site_for_plugin(ln, plugin_id);
+        return Some(LnReader::new(&ln.base_url(), &ln.token(), plugin_id, &site));
+    }
+    if let Some(sid) = id.strip_prefix("anime:") {
+        // Aniyomi APK extension source, hosted by the Suwayomi server's anime
+        // GraphQL (see source/aniyomi.rs — upstream Suwayomi is manga-only,
+        // so these calls error clearly until an anime-host server exists).
+        if sid.trim().is_empty() {
+            return None;
+        }
+        return Some(Arc::new(Aniyomi::new(base, sid)));
+    }
+    None
+}
+
+/// Plugin `site` is persisted in the sources table only as (name, lang); the
+/// authoritative site is read from `ln_plugins` via a fresh DB connection.
+fn ln_site_for_plugin(ln: &LnServerManager, plugin_id: &str) -> String {
+    let _ = ln;
+    match Db::open_existing() {
+        Ok(db) => db
+            .ln_plugins()
+            .into_iter()
+            .find(|(id, _, _, _, _, _, _, _)| id == plugin_id)
+            .map(|(_, _, site, _, _, _, _, _)| site)
+            .unwrap_or_default(),
+        Err(_) => String::new(),
+    }
 }
 
 pub fn emit_jobs(app: &AppHandle, state: &AppState) {
     use tauri::Emitter;
-    let q = state.dl_queue.lock().unwrap();
-    let jobs: Vec<serde_json::Value> = q
-        .iter()
-        .map(|j| {
-            let (done, total) = (j.prog.done.load(AO::SeqCst), j.prog.total.load(AO::SeqCst));
-            serde_json::json!({
-                "id": j.id,
-                "chapterId": j.chapter_id,
-                "mangaTitle": j.manga_title,
-                "chapterName": j.chapter_name,
-                "state": j.state,
-                "error": j.error,
-                "done": done,
-                "total": total,
-                "frac": if total == 0 { 0.0 } else { done as f64 / total as f64 },
-                "paused": state.dl_paused.load(AO::SeqCst),
-            })
-        })
-        .collect();
+    let jobs = snapshot_jobs(state);
     let _ = app.emit("downloads-changed", jobs);
 }
 
@@ -389,9 +552,9 @@ pub fn pump_downloads(state: Arc<AppState>) {
         let mut q = state.dl_queue.lock().unwrap();
         let Some(j) = q.iter_mut().find(|j| j.state == "queued") else { return };
         j.state = "running".into();
-        (j.id, j.src.clone(), j.mkey.clone(), j.ckey.clone(), j.mdir.clone(), j.dirname.clone(), j.cbz, j.prog.clone())
+        (j.id, j.src.clone(), j.mkey.clone(), j.ckey.clone(), j.mdir.clone(), j.dirname.clone(), j.cbz, j.prog.clone(), j.chapter_id)
     };
-    let (id, src, mk, ck, dir, name, cbz, prog) = job;
+    let (id, src, mk, ck, dir, name, cbz, prog, chapter_id) = job;
     // progress ticker: push snapshots while this job runs
     {
         let st = state.clone();
@@ -409,10 +572,116 @@ pub fn pump_downloads(state: Arc<AppState>) {
     }
     let st = state.clone();
     std::thread::spawn(move || {
-        let r = downloads::download_chapter(&*src, &mk, &ck, &dir, &name, cbz, &prog);
+        let r = if src.is_text() {
+            match src.chapter_text(&mk, &ck) {
+                Ok(raw) => {
+                    let clean = crate::noveltext::sanitize(&raw, &src.site_base(), &st.image_base());
+                    downloads::download_text_chapter(&clean, &dir, &name, &prog)
+                }
+                Err(e) => Err(e),
+            }
+        } else if src.is_video() {
+            // Aniyomi flow: hosters → videos, pick preferred/best fresh at
+            // queue time (stream URLs expire — never resolved at browse time).
+            let ffmpeg = st.player.ffmpeg_binary();
+            let (audio_pref, quality_pref) = {
+                let db = st.db();
+                (
+                    anime_audio_pref_for_chapter(&db, chapter_id),
+                    anime_quality_pref_for_chapter(&db, chapter_id),
+                )
+            };
+            let resolved = (|| -> anyhow::Result<crate::source::VideoEntry> {
+                let hosters = src.hosters(&mk, &ck)?;
+                let mut last_err: Option<anyhow::Error> = None;
+                // Try every server in order until one yields a playable
+                // video; only fail when all of them have been tried.
+                for h in &hosters {
+                    match src.videos(h) {
+                        Ok(vids) => {
+                            if let Some(v) = crate::source::pick_video_both(&vids, &audio_pref, &quality_pref) {
+                                return Ok(v.clone());
+                            }
+                            last_err = Some(anyhow::anyhow!("server \"{}\" returned no playable video", h.name));
+                        }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                match last_err {
+                    Some(e) => Err(e),
+                    None => anyhow::bail!("no playable video for this episode"),
+                }
+            })();
+            match (ffmpeg, resolved) {
+                (Some(ff), Ok(video)) => downloads::download_episode(&ff, &video, &dir, &name, &prog),
+                (None, _) => Err(anyhow::anyhow!("ffmpeg is not installed — install the anime player from Settings → Anime")),
+                (_, Err(e)) => Err(e),
+            }
+        } else {
+            downloads::download_chapter(&*src, &mk, &ck, &dir, &name, cbz, &prog)
+        };
         finish_download(&st, id, r);
     });
     emit_jobs(&state.app, &state);
+}
+
+/// User's anime Sub/Dub preference ("sub" | "dub" | "auto"; default "sub"
+/// for downloads/playback so Sub variants win over Dub when both exist).
+/// This is the global default (Settings → Reader/Player).
+pub fn anime_audio_pref(db: &Db) -> String {
+    match db.setting("anime_audio_pref").as_deref() {
+        Some("dub") => "dub".into(),
+        Some("auto") => "auto".into(),
+        _ => "sub".into(),
+    }
+}
+
+/// Effective Sub/Dub preference for one series: its per-series override
+/// (anime series page) wins over the global default.
+pub fn anime_audio_pref_for(db: &Db, manga_id: i64) -> String {
+    db.manga_audio_pref(manga_id).unwrap_or_else(|| anime_audio_pref(db))
+}
+
+/// Global default video quality ("1080" unless the user picked another in
+/// Settings → Reader/Player; "auto" = source default). Heights are strings
+/// ("2160" | "1080" | "720" | "480" | "360" | "auto").
+pub fn anime_quality_pref(db: &Db) -> String {
+    match db.setting("anime_quality_pref").as_deref() {
+        Some(v) if crate::source::valid_quality_pref(v) => v.trim().to_lowercase(),
+        _ => "1080".to_string(),
+    }
+}
+
+/// Effective quality for one series: its per-series override (anime series
+/// page) wins over the global default.
+pub fn anime_quality_pref_for(db: &Db, manga_id: i64) -> String {
+    db.manga_quality_pref(manga_id).unwrap_or_else(|| anime_quality_pref(db))
+}
+
+/// Effective quality for a chapter's series (download jobs carry the
+/// chapter id, not the series id).
+pub fn anime_quality_pref_for_chapter(db: &Db, chapter_id: i64) -> String {
+    let manga_id = db
+        .0
+        .query_row("SELECT manga_id FROM chapter WHERE id=?", [chapter_id], |r| r.get::<_, i64>(0))
+        .ok();
+    match manga_id {
+        Some(id) => anime_quality_pref_for(db, id),
+        None => anime_quality_pref(db),
+    }
+}
+
+/// Effective preference for a chapter's series (download jobs carry the
+/// chapter id, not the series id).
+pub fn anime_audio_pref_for_chapter(db: &Db, chapter_id: i64) -> String {
+    let manga_id = db
+        .0
+        .query_row("SELECT manga_id FROM chapter WHERE id=?", [chapter_id], |r| r.get::<_, i64>(0))
+        .ok();
+    match manga_id {
+        Some(id) => anime_audio_pref_for(db, id),
+        None => anime_audio_pref(db),
+    }
 }
 
 pub fn finish_download(state: &Arc<AppState>, id: u64, r: anyhow::Result<()>) {
@@ -427,6 +696,11 @@ pub fn finish_download(state: &Arc<AppState>, id: u64, r: anyhow::Result<()>) {
                     // Downloaded-marker sync: stamp before releasing the queue lock path below.
                     drop(q);
                     state.db().sync_mark_downloaded(chid, true);
+                    // Emit the removal NOW: the per-job ticker only fires
+                    // while its job is "running", and pump_downloads emits
+                    // nothing when the queue is empty — without this the
+                    // Downloads tab froze on the last tick (99%) forever.
+                    emit_jobs(&state.app, state);
                     pump_downloads(state.clone());
                     return;
                 }
@@ -577,6 +851,74 @@ pub fn reconcile_user_stores(state: &AppState) {
     for url in suwayomi::default_stores_to_add(&user_added, &present) {
         let _ = suwayomi::add_store(&base, &url);
     }
+    migrate_anime_extensions(state, &base);
+}
+
+/// One-time (idempotent) migration of pre-fork anime installs to the fork:
+/// installs made before the anime-host server existed live only as local
+/// `anime_extensions` rows, so the fork has no stores/sources for them and
+/// every anime click fails with "source not found". When an anime-capable
+/// fork answers: mirror every *enabled* anime repo into its stores, trigger
+/// a store fetch, then install any locally-known package the server reports
+/// no sources for. Packages whose recorded version is not lib 16 are skipped
+/// (the fork only hosts lib-16 APKs; e.g. official-repo Jellyfin/GoogleDrive).
+/// Best effort throughout — failures are retried on the next launch and
+/// never block startup.
+fn migrate_anime_extensions(state: &AppState, base: &str) {
+    if !state.server_ready() || !Aniyomi::host_available(base) {
+        return;
+    }
+    let local: Vec<(String, String, String)> = {
+        let db = state.db();
+        db.anime_extensions()
+            .into_iter()
+            .map(|(pkg, _n, _l, ver, _c, _a, _ns, _r, _s)| (pkg, ver, String::new()))
+            .collect()
+    };
+    let server_pkgs: HashSet<String> = Aniyomi::list_server_sources(base)
+        .map(|v| v.into_iter().map(|s| s.ext_pkg).filter(|p| !p.is_empty()).collect())
+        .unwrap_or_default();
+    // Reverse leg: packages the server already hosts but this build has no
+    // local cache row for (server data survived an app-data reset, or the
+    // rows were removed while the server kept the installs). Record them
+    // through the normal install path (idempotent on the fork) so Browse,
+    // offline listing, and uninstall all see a consistent state.
+    let local_pkgs: HashSet<&str> = local.iter().map(|(p, _, _)| p.as_str()).collect();
+    for pkg in server_pkgs.iter().filter(|p| !local_pkgs.contains(p.as_str())) {
+        let _ = crate::commands::anime_install_extension_blocking(state, pkg);
+    }
+    let missing: Vec<String> = local
+        .iter()
+        .filter(|(pkg, ver, _)| !server_pkgs.contains(pkg) && anime_lib_is_supported(ver))
+        .map(|(pkg, _, _)| pkg.clone())
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    // Mirror enabled anime repos, then refresh the fork's store indexes so
+    // the packages exist server-side before installing them.
+    let enabled_repos: Vec<String> = state
+        .db()
+        .anime_repositories()
+        .into_iter()
+        .filter(|(_, e)| *e)
+        .map(|(u, _)| u)
+        .collect();
+    for url in &enabled_repos {
+        let _ = suwayomi::add_store(base, url);
+    }
+    let _ = crate::source::suwayomi::gql(base, "mutation { fetchExtensions(input: {}) { extensions { pkgName } } }", serde_json::json!({}));
+    for pkg in &missing {
+        let _ = suwayomi::extension_action(base, pkg, "install");
+    }
+}
+
+/// Does this recorded extension version target extensions-lib 16 (the only
+/// generation the anime-host fork installs)? Index versions look like
+/// "16.10"; lib-14 APKs (official Jellyfin/GoogleDrive) are correctly
+/// rejected server-side, so skip them quietly here.
+fn anime_lib_is_supported(version: &str) -> bool {
+    version.trim().strip_prefix("16.").is_some() || version.trim() == "16"
 }
 
 // ---------- server watcher ----------
@@ -622,6 +964,63 @@ impl AppState {
                     let dto = crate::models::ServerDto::from_manager(&st.srv, manage);
                     let _ = st.app.emit("server-changed", serde_json::to_value(&dto).unwrap_or(serde_json::Value::Null));
                     last_install_emit = std::time::Instant::now();
+                }
+                last = cur;
+            }
+        });
+    }
+}
+
+// ---------- ln-host watcher ----------
+
+impl AppState {
+    /// Polls the LN sidecar like the server watcher: emits `lnserver-changed`
+    /// (throttled while installing), auto-starts after a fresh install.
+    pub fn spawn_ln_watcher(self: &Arc<Self>) {
+        let st = self.clone();
+        std::thread::spawn(move || {
+            let mut last = st.ln_srv.status();
+            let mut last_emit = std::time::Instant::now();
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                st.ln_srv.check();
+                let cur = st.ln_srv.status();
+                if matches!(last, LnStatus::Installing { .. }) && cur == LnStatus::Stopped {
+                    st.ln_srv.start();
+                }
+                let state_changed = cur != last;
+                let progress_tick = matches!(cur, LnStatus::Installing { .. } | LnStatus::Starting) && last_emit.elapsed() >= std::time::Duration::from_millis(1000);
+                if state_changed || progress_tick {
+                    use tauri::Emitter;
+                    let dto = crate::models::LnServerDto::from_manager(&st.ln_srv);
+                    let _ = st.app.emit("lnserver-changed", serde_json::to_value(&dto).unwrap_or(serde_json::Value::Null));
+                    last_emit = std::time::Instant::now();
+                }
+                last = cur;
+            }
+        });
+    }
+}
+
+// ---------- player watcher ----------
+
+impl AppState {
+    /// Polls the anime player install status: emits `player-changed`.
+    pub fn spawn_player_watcher(self: &Arc<Self>) {
+        let st = self.clone();
+        std::thread::spawn(move || {
+            let mut last = st.player.status();
+            let mut last_emit = std::time::Instant::now();
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                let cur = st.player.status();
+                let state_changed = cur != last;
+                let progress_tick = matches!(cur, PlayerStatus::Installing { .. }) && last_emit.elapsed() >= std::time::Duration::from_millis(1000);
+                if state_changed || progress_tick {
+                    use tauri::Emitter;
+                    let dto = crate::models::PlayerDto::from_manager(&st.player);
+                    let _ = st.app.emit("player-changed", serde_json::to_value(&dto).unwrap_or(serde_json::Value::Null));
+                    last_emit = std::time::Instant::now();
                 }
                 last = cur;
             }
