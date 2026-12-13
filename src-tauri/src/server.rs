@@ -235,25 +235,25 @@ impl ServerManager {
         }
     }
 
-    pub fn install(&self) {
-        self.install_inner(false);
+    pub fn install(&self) -> Result<()> {
+        self.install_inner(false)
     }
 
     /// Replace only the install directory with the pinned release, then start
     /// it again. `suwayomi-data` is a sibling directory and is deliberately
     /// never removed or modified by the install/upgrade path.
-    pub fn update(&self) {
-        self.install_inner(true);
+    pub fn update(&self) -> Result<()> {
+        self.install_inner(true)
     }
 
-    fn install_inner(&self, restart_after: bool) {
+    fn install_inner(&self, restart_after: bool) -> Result<()> {
+        // Busy must be loud: a silent return here is what made "Update
+        // server" look dead — the frontend only ever saw the success toast.
         if matches!(self.status(), Status::Installing { .. } | Status::Starting) {
-            return;
+            return Err(anyhow!("the extension server is already busy (installing or starting) — try again in a moment"));
         }
-        if restart_after {
-            self.stop();
-        } else if matches!(self.status(), Status::Running) {
-            return;
+        if !restart_after && matches!(self.status(), Status::Running) {
+            return Err(anyhow!("the extension server is already running — stop it first, or use Update server"));
         }
         set(&self.status, Status::Installing { msg: "Preparing…".into(), frac: 0.0 });
         let (status, root) = (self.status.clone(), self.root.clone());
@@ -263,14 +263,21 @@ impl ServerManager {
             // Never touch the install dir while a server process may still
             // hold its files open (Windows: rename/delete then fails with
             // "Access is denied" and can strand a half-deleted install).
-            // Wait, bounded, for the port to go quiet first.
+            // Wait, bounded, for the port to go quiet first. stop() runs HERE,
+            // on this dedicated thread — never on the caller's thread: stop
+            // (and the wait below) use reqwest::blocking, and creating then
+            // dropping a blocking client inside a Tokio async context panics
+            // ("Cannot drop a runtime in a context where blocking is not
+            // allowed"), which used to kill the update command before it
+            // ever set Installing — the click appeared to do nothing.
             if restart_after {
+                mgr.stop();
                 let deadline = Instant::now() + Duration::from_secs(20);
                 while is_up(&base) && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(500));
                 }
                 if is_up(&base) {
-                    set(&status, Status::Failed("Install failed: the running server did not stop â€” close it and try again".into()));
+                    set(&status, Status::Failed("Install failed: the running server did not stop — close it and try again".into()));
                     return;
                 }
             }
@@ -291,6 +298,7 @@ impl ServerManager {
                 }
             }
         });
+        Ok(())
     }
 
     fn clone_handle(&self) -> Self {
@@ -369,8 +377,13 @@ impl ServerManager {
         // still locks the install files. Killing only the owned child left
         // it alive, so the updater then failed mid-swap with
         // "Access is denied" after deleting the old install. Terminate the
-        // listening process on our port instead.
-        if !killed_owned && is_up(&self.base_url()) {
+        // listening process on our port instead. Deliberately NO is_up()
+        // HTTP probe guarding this: is_up builds a reqwest::blocking client,
+        // and dropping one on a Tokio async worker panics (see install_inner).
+        // kill_port_listener verifies the listener's exe lives under our
+        // install dir itself, so calling it unconditionally is safe — when
+        // nothing is listening it simply finds no pid and does nothing.
+        if !killed_owned {
             kill_port_listener(PORT, &self.install_dir());
         }
         let s = if self.installed() { Status::Stopped } else { Status::NotInstalled };
@@ -614,7 +627,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         let m = ServerManager::with_root(root.clone());
         assert_eq!(m.status(), Status::NotInstalled);
-        m.install();
+        m.install().unwrap();
         let t = Instant::now();
         while matches!(m.status(), Status::Installing { .. }) {
             std::thread::sleep(Duration::from_millis(500));

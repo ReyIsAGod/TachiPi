@@ -116,7 +116,7 @@ impl AppState {
                 };
                 if !already {
                     state.dbtx.lock().unwrap().set_setting("installer_suwayomi_key", &key);
-                    state.srv.install();
+                    let _ = state.srv.install();
                 }
                 state.srv.clear_installer_setup_requests();
             }

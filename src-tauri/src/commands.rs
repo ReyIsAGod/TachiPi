@@ -1390,7 +1390,9 @@ pub async fn remove_store(state: State<'_, Arc<S>>, url: String) -> CmdResult<()
 #[tauri::command]
 pub async fn server_install(state: State<'_, Arc<S>>) -> CmdResult<()> {
     let st = state.inner().clone();
-    st.srv.install();
+    // Propagate the busy error: silently returning Ok made the click look
+    // dead (success toast, but nothing ever installed).
+    st.srv.install().map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -1400,8 +1402,14 @@ pub async fn server_update(state: State<'_, Arc<S>>) -> CmdResult<()> {
     if !st.srv.installed() {
         return Err("the extension server is not installed yet — download and set it up first".into());
     }
-    st.srv.update();
-    Ok(())
+    // run_blocking: update→stop used reqwest::blocking inline on this async
+    // task; dropping that client panics ("Cannot drop a runtime…") and the
+    // invoke never settles — the click appeared to do nothing.
+    run_blocking(move || {
+        st.srv.update()?;
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1417,16 +1425,24 @@ pub async fn server_start(state: State<'_, Arc<S>>) -> CmdResult<()> {
 #[tauri::command]
 pub async fn server_stop(state: State<'_, Arc<S>>) -> CmdResult<()> {
     let st = state.inner().clone();
-    st.srv.stop();
-    Ok(())
+    // run_blocking: stop() probes/kills via blocking calls — must not run
+    // on the async runtime (see server_update).
+    run_blocking(move || {
+        st.srv.stop();
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn server_restart(state: State<'_, Arc<S>>) -> CmdResult<()> {
     let st = state.inner().clone();
-    st.srv.stop();
-    st.srv.start();
-    Ok(())
+    run_blocking(move || {
+        st.srv.stop();
+        st.srv.start();
+        Ok(())
+    })
+    .await
 }
 
 // ---- sync (managed Syncthing) management ----
@@ -1495,16 +1511,24 @@ pub async fn sync_start(state: State<'_, Arc<S>>) -> CmdResult<()> {
 #[tauri::command]
 pub async fn sync_stop(state: State<'_, Arc<S>>) -> CmdResult<()> {
     let st = state.inner().clone();
-    st.sync_m.stop();
-    Ok(())
+    // run_blocking: stop() polls is_up via reqwest::blocking — same
+    // async-runtime drop panic as server_stop if run inline here.
+    run_blocking(move || {
+        st.sync_m.stop();
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn sync_restart(state: State<'_, Arc<S>>) -> CmdResult<()> {
     let st = state.inner().clone();
-    st.sync_m.stop();
-    st.sync_m.start();
-    Ok(())
+    run_blocking(move || {
+        st.sync_m.stop();
+        st.sync_m.start();
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1620,16 +1644,22 @@ pub async fn ln_server_start(state: State<'_, Arc<S>>) -> CmdResult<()> {
 #[tauri::command]
 pub async fn ln_server_stop(state: State<'_, Arc<S>>) -> CmdResult<()> {
     let st = state.inner().clone();
-    st.ln_srv.stop();
-    Ok(())
+    run_blocking(move || {
+        st.ln_srv.stop();
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn ln_server_restart(state: State<'_, Arc<S>>) -> CmdResult<()> {
     let st = state.inner().clone();
-    st.ln_srv.stop();
-    st.ln_srv.start();
-    Ok(())
+    run_blocking(move || {
+        st.ln_srv.stop();
+        st.ln_srv.start();
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
