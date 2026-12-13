@@ -45,9 +45,13 @@ pub async fn app_meta(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Value> 
     // until the end of the statement; std Mutex is not reentrant — this
     // wedged app_meta forever, blank window on startup). Same family as the
     // remove_from_library note below.
-    let (engine_webview_on, engine_audio_pref) = {
+    let (engine_webview_on, engine_audio_pref, engine_quality_pref) = {
         let db = state.db();
-        (db.setting("anime_webview").as_deref() == Some("1"), crate::state::anime_audio_pref(&db))
+        (
+            db.setting("anime_webview").as_deref() == Some("1"),
+            crate::state::anime_audio_pref(&db),
+            crate::state::anime_quality_pref(&db),
+        )
     };
     // Engine = the same managed server (reconciled DTO, so a cached
     // "starting" can't strand it while the port answers). anime_host is
@@ -62,10 +66,19 @@ pub async fn app_meta(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Value> 
         anime_host: false,
         webview_on: engine_webview_on,
         audio_pref: engine_audio_pref,
+        quality_pref: engine_quality_pref,
         apks_dir: anime_ext_dir().to_string_lossy().to_string(),
         log_path: srv_dto.log_path.clone(),
     };
+    // First-launch detection for the frontend banner/toast: true until the
+    // backend stamps `first_launch_done` (set on the very first launch,
+    // before the default Suwayomi install kicks off).
+    let first_launch_done = {
+        let db = state.db();
+        db.setting("first_launch_done").as_deref() == Some("1") || !db.all_manga().is_empty()
+    };
     Ok(serde_json::json!({
+        "firstLaunchDone": first_launch_done,
         "version": crate::updates::current_version(),
         "tabs": logic::visible_tabs(&nav_order, &nav_hidden),
         "navOrder": nav_order,
@@ -190,6 +203,7 @@ pub fn manga_dto(state: &AppState, db: &Db, m: &db::Manga) -> MangaDto {
     }
     if d.kind == "anime" {
         d.audio_pref = db.manga_audio_pref(m.id);
+        d.quality_pref = db.manga_quality_pref(m.id);
     }
     d.source_name = state.source_display_name_with(db, &m.source);
     d
@@ -216,16 +230,15 @@ pub fn chapter_dtos(state: &AppState, manga_id: i64, downloaded: &HashSet<i64>) 
                 match j.state.as_str() {
                     "failed" => d.queued = Some("failed".into()),
                     "running" => {
-                        let done = j.prog.done.load(AO::SeqCst);
-                        let total = j.prog.total.load(AO::SeqCst);
-                        d.progress = Some(if j.src.is_video() {
-                            // Anime episodes count percent (ffmpeg 0–100 with
-                            // total=100), not "99/100".
-                            if total > 0 { format!("{}%", (done * 100 / total.max(1)).min(100)) } else { "Preparing…".into() }
-                        } else if total > 0 {
-                            format!("{done}/{total}")
-                        } else {
+                        // Every kind shows MB (never % / page counts).
+                        let bd = j.prog.bytes_done.load(AO::SeqCst);
+                        let bt = j.prog.bytes_total.load(AO::SeqCst);
+                        d.progress = Some(if bd > 0 || bt > 0 {
+                            downloads::format_mb_progress(bd, bt)
+                        } else if j.src.is_text() {
                             "Preparing…".into()
+                        } else {
+                            "Fetching pages…".into()
                         });
                     }
                     _ => d.queued = Some("queued".into()),
@@ -785,6 +798,25 @@ pub async fn set_manga_audio_pref(state: State<'_, Arc<S>>, id: i64, pref: Strin
         match pref.trim().to_lowercase().as_str() {
             "sub" | "dub" | "auto" => db.set_manga_audio_pref(id, pref.trim().to_lowercase().as_str()),
             _ => db.clear_manga_audio_pref(id),
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Per-series anime quality override ("2160" | "1080" | "720" | "480" |
+/// "360" | "auto"); "" (or anything else) clears it back to the global
+/// default (Settings → Reader/Player).
+#[tauri::command]
+pub async fn set_manga_quality_pref(state: State<'_, Arc<S>>, id: i64, pref: String) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        let db = st.db();
+        let v = pref.trim().to_lowercase();
+        if crate::source::valid_quality_pref(&v) {
+            db.set_manga_quality_pref(id, &v);
+        } else {
+            db.clear_manga_quality_pref(id);
         }
         Ok(())
     })
@@ -2356,9 +2388,13 @@ fn engine_dto_blocking(state: &AppState) -> EngineDto {
     let anime_host = state.server_ready() && crate::source::aniyomi::Aniyomi::list_server_sources(&state.base()).is_ok();
     // One lock for both fields (see app_meta note: two state.db() temporaries
     // in one struct literal self-deadlock).
-    let (webview_on, audio_pref) = {
+    let (webview_on, audio_pref, quality_pref) = {
         let db = state.db();
-        (db.setting("anime_webview").as_deref() == Some("1"), crate::state::anime_audio_pref(&db))
+        (
+            db.setting("anime_webview").as_deref() == Some("1"),
+            crate::state::anime_audio_pref(&db),
+            crate::state::anime_quality_pref(&db),
+        )
     };
     EngineDto {
         state: srv.state,
@@ -2368,6 +2404,7 @@ fn engine_dto_blocking(state: &AppState) -> EngineDto {
         anime_host,
         webview_on,
         audio_pref,
+        quality_pref,
         apks_dir: anime_ext_dir().to_string_lossy().to_string(),
         log_path: srv.log_path,
     }
@@ -2464,20 +2501,41 @@ fn resolve_episode_video(
     if let Some(name) = hoster_name.filter(|s| !s.trim().is_empty()) {
         candidates.sort_by_key(|h| if h.name == name { 0 } else { 1 });
     }
+    let (audio_pref, quality_pref) = {
+        let db = st.db();
+        (
+            crate::state::anime_audio_pref_for(&db, m.id),
+            crate::state::anime_quality_pref_for(&db, m.id),
+        )
+    };
+    let mut last_err: Option<anyhow::Error> = None;
+    // Try every server in order until one yields a playable video (the
+    // frontend picker used to stop at the first hoster — now the backend
+    // resolver is the safety net for direct player_open calls too).
     for h in candidates {
-        let vids = src.videos(h)?;
+        let vids = match src.videos(h) {
+            Ok(v) => v,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
         if let Some(want) = video_url.filter(|s| !s.trim().is_empty()) {
             if let Some(v) = vids.iter().find(|v| v.url == want) {
                 return Ok(v.clone());
             }
+            last_err = Some(anyhow::anyhow!("server \"{}\" has no video at the requested URL", h.name));
             continue;
         }
-        let pref = crate::state::anime_audio_pref_for(&st.db(), m.id);
-        if let Some(v) = crate::source::pick_video_pref(&vids, &pref) {
+        if let Some(v) = crate::source::pick_video_both(&vids, &audio_pref, &quality_pref) {
             return Ok(v.clone());
         }
+        last_err = Some(anyhow::anyhow!("server \"{}\" returned no playable video", h.name));
     }
-    anyhow::bail!("no playable video for this episode")
+    match last_err {
+        Some(e) => Err(e),
+        None => anyhow::bail!("no playable video for this episode"),
+    }
 }
 
 #[tauri::command]
@@ -2766,6 +2824,7 @@ pub async fn get_settings(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Val
             "novelWidth": get("novel_width", "0"),
             "chapterSorts": get("chapter_sorts", "{}"),
             "animeAudioPref": crate::state::anime_audio_pref(&db),
+            "animeQualityPref": crate::state::anime_quality_pref(&db),
         }))
     })
     .await

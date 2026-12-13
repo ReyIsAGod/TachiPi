@@ -79,6 +79,14 @@ pub fn friendly_server_error(msg: &str) -> String {
     if low.contains("no such host") {
         return "The source's site couldn't be reached (domain not found) — it may be down. Try again later, or pick a different source.".into();
     }
+    if low.contains("lateinit") {
+        // The extension crashed on an uninitialized `url` field while
+        // building its episode/anime list ("lateinit property url has not
+        // been initialized" from /fetchAnimeAndEpisodes). The server-side
+        // extension is broken for this series — say so plainly instead of
+        // surfacing the raw Kotlin/UninitializedPropertyAccessException.
+        return "This source couldn't load this anime — one of its episodes has no playable URL yet (the extension returned it without one). Try another episode or a different source.".into();
+    }
     msg.to_string()
 }
 
@@ -392,6 +400,10 @@ mod tests {
         // Unknown errors pass through untouched (e.g. source-not-found).
         let other = friendly_server_error("Exception while fetching data (/fetchSourceAnime) : Anime source 7055 not found");
         assert!(other.contains("not found"), "{other}");
+        // Todo item: lateinit url crash from /fetchAnimeAndEpisodes.
+        let late = friendly_server_error("Exception while fetching data (/fetchAnimeAndEpisodes) : lateinit property url has not been initialized");
+        assert!(late.contains("couldn't load this anime") && late.contains("no playable URL"), "{late}");
+        assert!(!late.contains("lateinit"), "{late}");
     }
 
     #[test]

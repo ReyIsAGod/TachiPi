@@ -607,11 +607,10 @@ let proc = null;
     S.reader = null;
     await openPlayer(0);
     await new Promise(r => setTimeout(r, 300));
-    // Aniyomi flow: 2 hosters → picker first, no playback yet.
-    const pickerShown = !!document.querySelector('[data-pl-hoster="0"]') && !!document.querySelector('[data-pl-hoster="1"]');
-    const pickerNoPlay = !calls.includes('player_open');
-    // Pick the first hoster (eager videos) → quality picker + skip button.
-    document.querySelector('[data-pl-hoster="0"]')?.click();
+    // Aniyomi flow: servers are tried silently in order — NO picker is
+    // shown; the first server plays directly (quality picker + skip remain).
+    const pickerShown = !document.querySelector('[data-pl-hoster="0"]') && !document.body.textContent.includes('Choose a server');
+    const pickerNoPlay = calls.includes('player_open');
     await new Promise(r => setTimeout(r, 300));
     const host = document.querySelector('#player-host');
     const boundsOk = !!host && host.getBoundingClientRect().width > 16 && host.getBoundingClientRect().height > 16;
@@ -624,24 +623,26 @@ let proc = null;
     S.categories = []; S.bookmarkedOnly = false; S.chapterQuery = '';
     renderManga();
     const pctOk = document.body.textContent.includes('42% watched');
-    // 4)+6) downloads: % label for video jobs, pages for manga, and the
-    // nav button survives in-place ticks (same DOM node = click lands).
+    // 4)+6) downloads: MB labels for every kind (never % / page counts),
+    // and the nav button survives in-place ticks (same DOM node = click lands).
     S.downloads = { jobs: [
-      { id: 1, mangaTitle: 'Anime Show', chapterName: 'Ep 2', state: 'running', done: 37, total: 100, frac: 0.37, kind: 'video' },
-      { id: 2, mangaTitle: 'Manga One', chapterName: 'Ch 3', state: 'running', done: 4, total: 20, frac: 0.2, kind: 'pages' },
+      { id: 1, mangaTitle: 'Anime Show', chapterName: 'Ep 2', state: 'running', done: 37, total: 100, frac: 0.37, kind: 'video', bytesDone: 87.4 * 1048576, bytesTotal: 0 },
+      { id: 2, mangaTitle: 'Manga One', chapterName: 'Ch 3', state: 'running', done: 4, total: 20, frac: 0.2, kind: 'pages', bytesDone: 5.2 * 1048576, bytesTotal: 26.0 * 1048576 },
+      { id: 3, mangaTitle: 'Novel One', chapterName: 'Ch 1', state: 'running', done: 0, total: 1, frac: 0, kind: 'text', bytesDone: 0.3 * 1048576, bytesTotal: 0.8 * 1048576 },
     ], paused: false, dlDir: '' };
     S.tab = 'downloads'; S.manga = null; S.reader = null;
     renderDownloads();
     const dlHtml = document.querySelector('#view-downloads').textContent;
-    const pctLabelOk = dlHtml.includes('37%') && dlHtml.includes('4/20 pages') && !dlHtml.includes('37/100 pages');
+    const pctLabelOk = dlHtml.includes('87.4 MB') && dlHtml.includes('5.2 / 26.0 MB') && dlHtml.includes('0.3 / 0.8 MB')
+      && !dlHtml.includes('37%') && !dlHtml.includes('4/20 pages');
     renderNav();
     const navBtn = document.querySelector('#nav [data-tab="downloads"]');
     const navBefore = navBtn;
     updateDownloadsBadge();
     const navAfter = document.querySelector('#nav [data-tab="downloads"]');
-    S.downloads.jobs[0] = { ...S.downloads.jobs[0], done: 40, frac: 0.4 };
+    S.downloads.jobs[0] = { ...S.downloads.jobs[0], bytesDone: 92.0 * 1048576 };
     const inPlaceOk = updateDownloadsInPlace() === true
-      && document.querySelector('[data-dl-text]').textContent === '40%';
+      && document.querySelector('[data-dl-text]').textContent === '92.0 MB';
     // Filler badge + preview thumb on the series page (Aniyomi metadata).
     S.chapters = [{ id: 92, name: 'Episode 92', read: false, lastPage: 0, bookmark: false, progressSecs: 0, durationSecs: 0, filler: true, previewUrl: 'https://img.example/p.jpg', downloaded: false }];
     S.manga = { id: 9, title: 'Anime Show', kind: 'anime', source: 'anime:1', favorite: true, categoryId: 0, autoDownload: true };
@@ -665,8 +666,6 @@ let proc = null;
     S.reader = null; S.playerInfo = null;
     await openPlayer(0);
     await new Promise(r => setTimeout(r, 300));
-    document.querySelector('[data-pl-hoster="0"]')?.click();
-    await new Promise(r => setTimeout(r, 300));
     await togglePlayerFullscreen(S.reader);
     await new Promise(r => setTimeout(r, 300));
     const fsBar = document.querySelector('.player-fs-bar');
@@ -689,10 +688,10 @@ let proc = null;
     return { boundsOk, openCalled, pctOk, pctLabelOk, navSameNode: navBefore === navAfter, inPlaceOk, pickerShown, pickerNoPlay, qualityShown, skipShown, fillerOk, fsBarPresent, fsBarWindowedHidden, fsShown, fsInFlow, fsExitShown, noTopProgress };
   })()`);
   check("player: openPlayer passes bounds and renders host", todoFix.openCalled && todoFix.boundsOk, JSON.stringify(todoFix));
-  check("aniyomi picker: hoster picker first, then quality + OP skip", todoFix.pickerShown && todoFix.pickerNoPlay && todoFix.qualityShown && todoFix.skipShown, JSON.stringify(todoFix));
+  check("aniyomi player: servers auto-tried silently (no picker), then quality + OP skip", todoFix.pickerShown && todoFix.pickerNoPlay && todoFix.qualityShown && todoFix.skipShown, JSON.stringify(todoFix));
   check("anime metadata: FILLER badge + preview thumbnail", todoFix.fillerOk === true, JSON.stringify(todoFix));
   check("anime tab: watched % from progressSecs/durationSecs", todoFix.pctOk === true, JSON.stringify(todoFix));
-  check("downloads: video jobs show %, manga shows pages", todoFix.pctLabelOk === true, JSON.stringify(todoFix));
+  check("downloads: every kind shows MB progress (never % / page counts)", todoFix.pctLabelOk === true, JSON.stringify(todoFix));
   check("downloads tick: nav button node survives (clicks land), rows update in place", todoFix.navSameNode === true && todoFix.inPlaceOk === true, JSON.stringify(todoFix));
   check("fullscreen: slim bar (back/pause/seek/vol/skip/episodes/exit, no progress sliver) hidden windowed, shown as sibling-after-stage", todoFix.fsBarPresent === true && todoFix.fsBarWindowedHidden === true && todoFix.fsShown === true && todoFix.fsInFlow === true && todoFix.fsExitShown === true, JSON.stringify(todoFix));
   check("anime player: no top progress bar in windowed mode (bottom seek only)", todoFix.noTopProgress === true, JSON.stringify(todoFix));
@@ -792,6 +791,26 @@ let proc = null;
       && audioSeg.querySelector('button.active[data-mpref=""]') !== null
       && /Audio/.test(audioSeg.closest('.detail-cell')?.textContent || '')
       && /global:/.test(audioSeg.closest('.detail-cell')?.textContent || '');
+    // Todo round 16 — per-series quality toggle + global default quality
+    // (1080p): series cell first, global hint, and the JS picker honours
+    // the 1080p default (closest at-or-below, never the 4K above it).
+    const qualSeg = document.querySelector('#m-qualitypref');
+    const qualCellOk = !!qualSeg
+      && qualSeg.querySelectorAll('button').length === 7
+      && qualSeg.querySelector('button.active[data-mqpref=""]') !== null
+      && /Quality/.test(qualSeg.closest('.detail-cell')?.textContent || '')
+      && /global: 1080p/.test(qualSeg.closest('.detail-cell')?.textContent || '');
+    const pickList = [
+      { url: 'u4k', title: '2160p', resolution: 2160, preferred: false },
+      { url: 'u1080', title: '1080p', resolution: 1080, preferred: false },
+      { url: 'u720', title: '720p', resolution: 720, preferred: false },
+      { url: 'u480', title: '480p', resolution: 480, preferred: true },
+    ];
+    const pickOk = pickVideoBoth(pickList, 'auto', '1080')?.url === 'u1080'
+      && pickVideoBoth(pickList, 'auto', '720')?.url === 'u720'
+      && pickVideoBoth(pickList, 'auto', '360')?.url === 'u480'
+      && pickVideoBoth(pickList, 'auto', 'auto')?.url === 'u480'
+      && pickVideoBoth([{ url: 'a', title: 'Sub - 2160p', resolution: 0 }, { url: 'b', title: 'Sub - 720p', resolution: 0 }, { url: 'c', title: 'Dub - 1080p', resolution: 0 }], 'sub', '1080')?.url === 'b';
     // Todo round 10 — explicit per-series sort persistence: toggling writes
     // "asc"/"desc" strings (Desc is data, not absence), settleChapterSorts
     // restores them, and a boot-time toggle is never clobbered.
@@ -845,7 +864,7 @@ let proc = null;
       && !document.querySelector('#set-eng-audiopref');
     const animeHead = document.querySelector('#set-sec-anime');
     const setHtml = animeHead ? (animeHead.nextElementSibling?.textContent || '') + ' ' + (document.querySelector('#set-sec-server')?.textContent || '') : '';
-    return { needsShown, bannerOk, collapsedOk, noFetchOnOpen, comicsLoaded, comicsShown, animeLoaded, animeShown, legacyOk, ascOk, groupsOk, openMs, chkFirstOk, chkThemed, sortStoredAsc, sortStoredDesc, settleAsc, settleLegacy, settleNoClobber, setHasNeeds: setHtml.includes('needs server'), setHasOld: setHtml.includes('Anime comes from Aniyomi APK extensions installed in Browse'), audioCellOk, rpOk };
+    return { needsShown, bannerOk, collapsedOk, noFetchOnOpen, comicsLoaded, comicsShown, animeLoaded, animeShown, legacyOk, ascOk, groupsOk, openMs, chkFirstOk, chkThemed, sortStoredAsc, sortStoredDesc, settleAsc, settleLegacy, settleNoClobber, setHasNeeds: setHtml.includes('needs server'), setHasOld: setHtml.includes('Anime comes from Aniyomi APK extensions installed in Browse'), audioCellOk, rpOk, qualCellOk, pickOk };
   })()`);
   check("sources tab: installed anime sources shown with needs-server badge + banner", todo2.needsShown === true && todo2.bannerOk === true, JSON.stringify(todo2));
   check("extensions tab: opens collapsed instantly, lazy-loads per group on expand", todo2.collapsedOk === true && todo2.noFetchOnOpen === true && todo2.comicsLoaded === true && todo2.comicsShown === true && todo2.animeLoaded === true && todo2.animeShown === true, JSON.stringify(todo2));
@@ -854,6 +873,7 @@ let proc = null;
   check("series sort: explicit asc/desc persisted per series, legacy true = Asc, boot toggle never clobbered", todo2.sortStoredAsc === true && todo2.sortStoredDesc === true && todo2.settleAsc === true && todo2.settleLegacy === true && todo2.settleNoClobber === true, JSON.stringify(todo2));
   check("settings: anime description reworded (needs-server, download on request)", todo2.setHasNeeds === true && todo2.setHasOld === false, JSON.stringify(todo2));
   check("anime series page: per-series Sub/Dub toggle (Default/Sub/Dub/Auto + global hint)", todo2.audioCellOk === true, JSON.stringify(todo2));
+  check("quality: per-series selector (Default + 4K/1080p/720p/480p/360p/Auto) + global hint; picker honours 1080p default", todo2.qualCellOk === true && todo2.pickOk === true, JSON.stringify(todo2));
   check("settings: merged Reader/Player defaults (Comics + Anime groups), global Sub/Dub under Anime, engine card clean", todo2.rpOk === true, JSON.stringify(todo2));
   console.log(failures === 0 ? "\nSMOKE TEST ALL PASSED" : `\nSMOKE TEST ${failures} FAILURE(S)`);
   process.exitCode = failures === 0 ? 0 : 1;

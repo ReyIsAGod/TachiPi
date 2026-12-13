@@ -81,6 +81,9 @@ pub struct MangaDto {
     /// Per-series anime Sub/Dub override ("sub"|"dub"|"auto"); None = follow
     /// the global default (Settings → Reader/Player). Anime series only.
     pub audio_pref: Option<String>,
+    /// Per-series anime quality override ("2160"|"1080"|"720"|"480"|"360"|
+    /// "auto"); None = follow the global default. Anime series only.
+    pub quality_pref: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -122,6 +125,7 @@ impl From<&Manga> for MangaDto {
             season_number: m.season_number,
             novel_reader: None,
             audio_pref: None,
+            quality_pref: None,
         }
     }
 }
@@ -611,6 +615,8 @@ pub struct EngineDto {
     pub anime_host: bool,
     pub webview_on: bool,
     pub audio_pref: String,
+    /// Global default video quality ("1080" by default; "auto" = source default).
+    pub quality_pref: String,
     pub apks_dir: String,
     pub log_path: String,
 }

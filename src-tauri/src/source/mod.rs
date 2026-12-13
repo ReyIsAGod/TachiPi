@@ -210,36 +210,129 @@ pub fn pick_video(videos: &[VideoEntry]) -> Option<&VideoEntry> {
 /// contains " sub"/" dub") runs BEFORE the preferred/resolution order, so a
 /// user who asked for Subs never silently gets the Dub variant (the old
 /// default downloaded Dubs). Unmatched preference falls back to `pick_video`.
+/// The quality choices offered in Settings / on the series page (height px
+/// as strings, plus "auto" = source default: preferred, then best).
+pub const QUALITY_PREFS: &[&str] = &["2160", "1080", "720", "480", "360", "auto"];
+
+/// Is this a stored quality preference we accept? Lowercased match.
+pub fn valid_quality_pref(v: &str) -> bool {
+    QUALITY_PREFS.contains(&v.trim().to_lowercase().as_str())
+}
+
+/// Parse a height out of a video title ("1080p", "Sub - 720p", "4K", …);
+/// 0 when the title carries no recognizable height.
+fn title_height(title: &str) -> i64 {
+    let t = title.to_lowercase();
+    for h in [2160, 1440, 1080, 720, 480, 360, 240] {
+        if t.contains(&format!("{h}p")) || t.contains(&format!("{h} p")) {
+            return h;
+        }
+    }
+    if t.contains("4k") || t.contains("2160") {
+        2160
+    } else if t.contains("2k") || t.contains("1440") {
+        1440
+    } else if t.contains("full hd") || t.contains("fhd") {
+        1080
+    } else if t.contains(" hd") || t.contains("720") {
+        720
+    } else {
+        0
+    }
+}
+
+/// Effective height of a video: the server-reported `resolution` wins;
+/// titles like "Sub - 1080p" (resolution often 0) are the fallback.
+fn video_height(v: &VideoEntry) -> i64 {
+    if v.resolution > 0 {
+        v.resolution
+    } else {
+        title_height(&v.title)
+    }
+}
+
 pub fn pick_video_pref<'a>(videos: &'a [VideoEntry], pref: &str) -> Option<&'a VideoEntry> {
-    let want = match pref.trim().to_lowercase().as_str() {
+    pick_video_both(videos, pref, "auto")
+}
+
+/// Full picker used for playback + downloads: the Sub/Dub audio preference
+/// filters first (AniWave-style titles), then the quality preference picks
+/// the closest height to the requested one *at or below* it (so a 1080p
+/// default never silently pulls a 4K file when 1080p isn't offered, and a
+/// 720p default never exceeds 720p); when nothing is at-or-below, the
+/// lowest available height wins. "auto" quality keeps the historical
+/// preferred → highest-resolution order. Unknown heights (no resolution
+/// and no height in the title) only win when nothing else matches.
+pub fn pick_video_both<'a>(videos: &'a [VideoEntry], audio_pref: &str, quality_pref: &str) -> Option<&'a VideoEntry> {
+    let want = match audio_pref.trim().to_lowercase().as_str() {
         "sub" => Some("sub"),
         "dub" => Some("dub"),
         _ => None,
     };
+    let audio_match = |v: &VideoEntry| -> bool {
+        let Some(w) = want else { return true };
+        let t = v.title.to_lowercase();
+        t == w
+            || t.starts_with(&format!("{w} "))
+            || t.starts_with(&format!("{w} -"))
+            || t.starts_with(&format!("{w}:"))
+            || (w == "sub" && (t.starts_with("subtitle") || t.starts_with("subbed")))
+            || t.contains(&format!(" {w} "))
+            || t.contains(&format!(" {w} -"))
+            || t.contains(&format!(" {w}:"))
+            || (w == "sub" && (t.contains(" subtitle") || t.contains(" subbed")))
+    };
     let playable: Vec<&VideoEntry> = videos.iter().filter(|v| !v.url.is_empty()).collect();
-    if let Some(w) = want {
-        let hit = playable.iter().find(|v| {
-            let t = v.title.to_lowercase();
-            t == w
-                || t.starts_with(&format!("{w} "))
-                || t.starts_with(&format!("{w} -"))
-                || t.starts_with(&format!("{w}:"))
-                || (w == "sub" && (t.starts_with("subtitle") || t.starts_with("subbed")))
-                || t.contains(&format!(" {w} "))
-                || t.contains(&format!(" {w} -"))
-                || t.contains(&format!(" {w}:"))
-                || (w == "sub" && (t.contains(" subtitle") || t.contains(" subbed")))
-        });
-        if let Some(v) = hit {
-            return Some(*v);
+    // Audio-preferred subset; fall back to everything when none match.
+    let audio_hits: Vec<&VideoEntry> = playable.iter().copied().filter(|v| audio_match(v)).collect();
+    let pool: &[&VideoEntry] = if audio_hits.is_empty() { &playable } else { &audio_hits };
+
+    let quality = quality_pref.trim().to_lowercase();
+    let target: Option<i64> = if quality == "auto" { None } else { quality.parse().ok() };
+    if let Some(t) = target.filter(|t| *t > 0) {
+        // Closest height at-or-below the target; ties → preferred, then
+        // list order (max_by_key keeps the last max, so prefer first hit).
+        let mut best: Option<&VideoEntry> = None;
+        for v in pool {
+            let h = video_height(v);
+            if h <= 0 || h > t {
+                continue;
+            }
+            match best {
+                None => best = Some(v),
+                Some(b) => {
+                    let bh = video_height(b);
+                    if h > bh || (h == bh && v.preferred && !b.preferred) {
+                        best = Some(v);
+                    }
+                }
+            }
         }
+        if let Some(v) = best {
+            return Some(v);
+        }
+        // Everything known is ABOVE the target: take the lowest known
+        // height (closest above) rather than overshooting further.
+        let known: Vec<&VideoEntry> = pool.iter().copied().filter(|v| video_height(v) > 0).collect();
+        if !known.is_empty() {
+            let mut best = known[0];
+            for v in &known[1..] {
+                let (h, bh) = (video_height(v), video_height(best));
+                if h < bh || (h == bh && v.preferred && !best.preferred) {
+                    best = v;
+                }
+            }
+            return Some(best);
+        }
+        // No known heights at all: preferred, then first.
+        return pool.iter().find(|v| v.preferred).copied().or_else(|| pool.first().copied());
     }
-    playable.iter().find(|v| v.preferred).copied().or_else(|| {
-        playable
-            .iter()
+
+    pool.iter().find(|v| v.preferred).copied().or_else(|| {
+        pool.iter()
             .max_by_key(|v| v.resolution)
             .copied()
-            .or_else(|| playable.first().copied())
+            .or_else(|| pool.first().copied())
     })
 }
 
@@ -411,5 +504,45 @@ mod tests {
         // Empty-URL Sub variant never wins over a playable Dub.
         let list4 = vec![vid("", "Sub - 1080p"), vid("d", "Dub - 1080p")];
         assert_eq!(pick_video_pref(&list4, "sub").map(|v| v.url.as_str()), Some("d"));
+    }
+
+    #[test]
+    fn pick_video_both_honours_quality_default() {
+        let vid = |url: &str, title: &str, res: i64, pref: bool| VideoEntry {
+            url: url.into(),
+            title: title.into(),
+            resolution: res,
+            preferred: pref,
+            ..Default::default()
+        };
+        let list = vec![
+            vid("uhd", "2160p", 2160, false),
+            vid("fhd", "1080p", 1080, false),
+            vid("hd", "720p", 720, false),
+            vid("sd", "480p", 480, true),
+        ];
+        // 1080p default (the global default): exact 1080p, not the
+        // preferred 480p and not the 4K above it.
+        assert_eq!(pick_video_both(&list, "auto", "1080").map(|v| v.url.as_str()), Some("fhd"));
+        // 720p: closest at-or-below.
+        assert_eq!(pick_video_both(&list, "auto", "720").map(|v| v.url.as_str()), Some("hd"));
+        // Below everything offered: lowest available (closest above).
+        assert_eq!(pick_video_both(&list, "auto", "360").map(|v| v.url.as_str()), Some("sd"));
+        // "auto" keeps the old order: preferred first.
+        assert_eq!(pick_video_both(&list, "auto", "auto").map(|v| v.url.as_str()), Some("sd"));
+        // Above everything offered: highest available.
+        assert_eq!(pick_video_both(&list, "auto", "2160").map(|v| v.url.as_str()), Some("uhd"));
+        // Heights from titles when resolution is 0 (AniWave shape) +
+        // Sub/Dub filtering happens before quality.
+        let titled = vec![
+            vid("sub4k", "Sub - 2160p", 0, false),
+            vid("subhd", "Sub - 720p", 0, false),
+            vid("dubfhd", "Dub - 1080p", 0, false),
+        ];
+        assert_eq!(pick_video_both(&titled, "sub", "1080").map(|v| v.url.as_str()), Some("subhd"));
+        assert_eq!(pick_video_both(&titled, "dub", "1080").map(|v| v.url.as_str()), Some("dubfhd"));
+        // Nothing playable.
+        assert!(pick_video_both(&[vid("", "1080p", 1080, true)], "auto", "1080").is_none());
+        assert!(valid_quality_pref("1080") && valid_quality_pref("AUTO") && !valid_quality_pref("bogus"));
     }
 }

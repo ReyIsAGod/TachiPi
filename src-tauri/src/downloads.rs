@@ -18,6 +18,30 @@ pub struct Progress {
     pub done: AtomicUsize,
     pub total: AtomicUsize,
     pub cancel: AtomicBool,
+    /// Bytes fetched/written so far (all download kinds); the UI shows
+    /// progress in MB from these, never as a percentage/count.
+    pub bytes_done: std::sync::atomic::AtomicU64,
+    /// Total bytes when known (sum of response Content-Lengths for pages,
+    /// the HTML length for text); 0 = unknown (e.g. streamed video).
+    pub bytes_total: std::sync::atomic::AtomicU64,
+}
+
+impl Progress {
+    pub fn reset_bytes(&self) {
+        self.bytes_done.store(0, AO::SeqCst);
+        self.bytes_total.store(0, AO::SeqCst);
+    }
+}
+
+/// "87.4 MB" / "87.4 / 312.0 MB" — the one format every download surface
+/// (Downloads tab, series-page chapter rows) shows progress in.
+pub fn format_mb_progress(done: u64, total: u64) -> String {
+    let mb = |b: u64| b as f64 / 1_048_576.0;
+    if total > 0 {
+        format!("{:.1} / {:.1} MB", mb(done), mb(total))
+    } else {
+        format!("{:.1} MB", mb(done))
+    }
 }
 
 /// Port of DiskUtil.buildValidFilename.
@@ -242,6 +266,8 @@ fn download_subtitle_sidecars(video: &crate::source::VideoEntry, dir: &Path) -> 
 pub fn download_text_chapter(html: &str, mdir: &Path, dirname: &str, prog: &Progress) -> Result<()> {
     prog.total.store(1, AO::SeqCst);
     prog.done.store(0, AO::SeqCst);
+    prog.reset_bytes();
+    prog.bytes_total.store(html.len() as u64, AO::SeqCst);
     if prog.cancel.load(AO::SeqCst) {
         return Err(anyhow!("cancelled"));
     }
@@ -252,6 +278,7 @@ pub fn download_text_chapter(html: &str, mdir: &Path, dirname: &str, prog: &Prog
     std::fs::create_dir_all(&tmp)?;
     let part = tmp.join(format!("{TEXT_FILE}.part"));
     std::fs::write(&part, html)?;
+    prog.bytes_done.store(html.len() as u64, AO::SeqCst);
     std::fs::rename(&part, tmp.join(TEXT_FILE))?;
     prog.done.store(1, AO::SeqCst);
     let dest = mdir.join(dirname);
@@ -266,6 +293,7 @@ pub fn download_text_chapter(html: &str, mdir: &Path, dirname: &str, prog: &Prog
 pub fn download_episode(ffmpeg: &Path, video: &crate::source::VideoEntry, mdir: &Path, dirname: &str, prog: &Progress) -> Result<()> {
     prog.total.store(100, AO::SeqCst);
     prog.done.store(0, AO::SeqCst);
+    prog.reset_bytes();
     if prog.cancel.load(AO::SeqCst) {
         return Err(anyhow!("cancelled"));
     }
@@ -281,6 +309,7 @@ pub fn download_episode(ffmpeg: &Path, video: &crate::source::VideoEntry, mdir: 
         // track URLs/headers so a retried job still ends up with sidecars.
         let _ = download_subtitle_sidecars(video, &tmp);
         prog.done.store(100, AO::SeqCst);
+        prog.bytes_done.store(out.metadata().map(|m| m.len()).unwrap_or(0), AO::SeqCst);
         let dest = mdir.join(dirname);
         if dest.exists() {
             std::fs::remove_dir_all(&dest)?;
@@ -311,6 +340,10 @@ pub fn download_episode(ffmpeg: &Path, video: &crate::source::VideoEntry, mdir: 
     let mut child = cmd.spawn()?;
     let mut stderr = child.stderr.take().unwrap();
     let reader = std::io::BufReader::new(&mut stderr);
+    // Bytes written so far drive the MB display; ffmpeg reports
+    // `total_size` (bytes muxed) in each progress block. The output file
+    // size is the same number, sampled on each out_time tick.
+    let last_bytes = std::cell::Cell::new(0u64);
     let mut last_pct = 0usize;
     // Total duration (µs) parsed from ffmpeg's input banner
     // ("Duration: 00:24:27.08, start: ...") — drives a REAL percent from
@@ -330,6 +363,14 @@ pub fn download_episode(ffmpeg: &Path, video: &crate::source::VideoEntry, mdir: 
                 if parts.len() == 3 {
                     duration_us = ((parts[0] * 3600.0) + (parts[1] * 60.0) + parts[2]) * 1_000_000.0;
                 }
+            }
+        }
+        if let Some(v) = line.strip_prefix("total_size=") {
+            if let Ok(b) = v.trim().parse::<u64>() {
+                if b > last_bytes.get() {
+                    last_bytes.set(b);
+                }
+                prog.bytes_done.store(last_bytes.get(), AO::SeqCst);
             }
         }
         if let Some(v) = line.strip_prefix("out_time_ms=") {
@@ -352,6 +393,7 @@ pub fn download_episode(ffmpeg: &Path, video: &crate::source::VideoEntry, mdir: 
         return Err(anyhow!("cancelled"));
     }
     prog.done.store(100, AO::SeqCst);
+    prog.bytes_done.store(last_bytes.get(), AO::SeqCst);
     // Subtitle sidecars next to the video (Aniyomi downloads keep subs beside
     // the episode file so offline mpv picks them up by name/lang). Sent with
     // the video's headers + retries — header-less fetches 403 on gated CDNs
@@ -503,13 +545,36 @@ fn image_ext(bytes: &[u8]) -> &'static str {
     }
 }
 
-fn fetch(url: &str) -> Result<Vec<u8>> {
+/// Fetches one page image. When `prog` is given, the response's
+/// Content-Length is added to the job's byte total up front (so the MB
+/// display can show "done / total") and bytes are counted as they stream
+/// in (so a single large page still moves the MB counter).
+fn fetch(url: &str, prog: Option<&Progress>) -> Result<Vec<u8>> {
     let mut last = anyhow!("no attempt");
     for _ in 0..3 {
-        match client().get(url).send().and_then(|r| r.error_for_status()).and_then(|r| r.bytes()) {
-            Ok(b) if !b.is_empty() => return Ok(b.to_vec()),
+        let attempt: Result<Vec<u8>> = (|| {
+            let mut resp = client().get(url).send()?.error_for_status()?;
+            if let (Some(p), Some(len)) = (prog, resp.content_length()) {
+                p.bytes_total.fetch_add(len, AO::SeqCst);
+            }
+            let mut buf = Vec::with_capacity(resp.content_length().unwrap_or(0).min(16 * 1024 * 1024) as usize);
+            let mut chunk = [0u8; 64 * 1024];
+            loop {
+                let n = resp.read(&mut chunk)?;
+                if n == 0 {
+                    break;
+                }
+                if let Some(p) = prog {
+                    p.bytes_done.fetch_add(n as u64, AO::SeqCst);
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            Ok(buf)
+        })();
+        match attempt {
+            Ok(b) if !b.is_empty() => return Ok(b),
             Ok(_) => last = anyhow!("empty image"),
-            Err(e) => last = e.into(),
+            Err(e) => last = e,
         }
         std::thread::sleep(std::time::Duration::from_millis(600));
     }
@@ -530,6 +595,7 @@ pub fn download_chapter(src: &dyn Source, mkey: &str, ckey: &str, mdir: &Path, d
     }
     prog.total.store(pages.len(), AO::SeqCst);
     prog.done.store(0, AO::SeqCst);
+    prog.reset_bytes();
     if let Some(root) = mdir.parent().and_then(|p| p.parent()) {
         ensure_root(root)?;
     }
@@ -549,10 +615,23 @@ pub fn download_chapter(src: &dyn Source, mkey: &str, ckey: &str, mdir: &Path, d
                     break;
                 }
                 if page_exists(&tmp, i + 1) {
+                    // Resumed page: count its on-disk bytes so the MB
+                    // counter reflects what this job already has.
+                    if let Ok(dir_entries) = std::fs::read_dir(&tmp) {
+                        for e in dir_entries.flatten() {
+                            let n = e.file_name().to_string_lossy().to_string();
+                            if n.starts_with(&format!("{:03}.", i + 1)) && !n.ends_with(".part") {
+                                if let Ok(m) = e.metadata() {
+                                    prog.bytes_done.fetch_add(m.len(), AO::SeqCst);
+                                    prog.bytes_total.fetch_add(m.len(), AO::SeqCst);
+                                }
+                            }
+                        }
+                    }
                     prog.done.fetch_add(1, AO::SeqCst);
                     continue;
                 }
-                let res = fetch(&pages[i]).and_then(|b| {
+                let res = fetch(&pages[i], Some(prog)).and_then(|b| {
                     let name = format!("{:03}.{}", i + 1, image_ext(&b));
                     let part = tmp.join(format!("{name}.part"));
                     std::fs::write(&part, &b)?;

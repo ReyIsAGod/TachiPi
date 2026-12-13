@@ -107,6 +107,28 @@ impl AppState {
             image_base: Mutex::new(String::new()),
         });
         state.spawn_image_server();
+        // Very first launch ever (no setting recorded, no library yet, server
+        // not installed): install Suwayomi by default. The existing banner
+        // shows the download progress (the server status already carries
+        // "Downloading… X / Y MB") and thanks the user for their patience.
+        // `first_launch_done` is stamped before kicking off so a failed or
+        // interrupted download never re-fires this on every launch — the
+        // banner's retry button covers recovery. Users who run their own
+        // server (manage_server off) are left alone.
+        let first_launch = {
+            let db = state.dbtx.lock().unwrap();
+            db.setting("first_launch_done").as_deref() != Some("1")
+                && db.all_manga().is_empty()
+                && !state.srv.installed()
+        };
+        if first_launch {
+            state.dbtx.lock().unwrap().set_setting("first_launch_done", "1");
+            if manage {
+                if let Err(e) = state.srv.install() {
+                    eprintln!("first-launch Suwayomi install failed to start: {e}");
+                }
+            }
+        }
         // one-shot installer setup request (same contract as the egui build)
         if manage && !state.srv.installed() {
             if let Some(key) = state.srv.installer_setup_request() {
@@ -394,27 +416,33 @@ impl AppState {
     }
 }
 
+/// One job as the frontend sees it (Downloads tab + series-page rows):
+/// page/percent counters for the bar, byte counters for the MB label.
+fn job_json(state: &AppState, j: &DlJob) -> serde_json::Value {
+    let (done, total) = (j.prog.done.load(AO::SeqCst), j.prog.total.load(AO::SeqCst));
+    let (bytes_done, bytes_total) = (j.prog.bytes_done.load(AO::SeqCst), j.prog.bytes_total.load(AO::SeqCst));
+    serde_json::json!({
+        "id": j.id,
+        "chapterId": j.chapter_id,
+        "mangaTitle": j.manga_title,
+        "chapterName": j.chapter_name,
+        "state": j.state,
+        "error": j.error,
+        "done": done,
+        "total": total,
+        "frac": if total == 0 { 0.0 } else { done as f64 / total as f64 },
+        "bytesDone": bytes_done,
+        "bytesTotal": bytes_total,
+        "bytesFrac": if bytes_total == 0 { 0.0 } else { bytes_done as f64 / bytes_total as f64 },
+        "kind": if j.src.is_video() { "video" } else if j.src.is_text() { "text" } else { "pages" },
+        "paused": state.dl_paused.load(AO::SeqCst),
+    })
+}
+
 /// Queue snapshot for `get_downloads` (mirrors the `downloads-changed` payload).
 pub fn snapshot_jobs(state: &AppState) -> Vec<serde_json::Value> {
     let q = state.dl_queue.lock().unwrap();
-    q.iter()
-        .map(|j| {
-            let (done, total) = (j.prog.done.load(AO::SeqCst), j.prog.total.load(AO::SeqCst));
-            serde_json::json!({
-                "id": j.id,
-                "chapterId": j.chapter_id,
-                "mangaTitle": j.manga_title,
-                "chapterName": j.chapter_name,
-                "state": j.state,
-                "error": j.error,
-                "done": done,
-                "total": total,
-                "frac": if total == 0 { 0.0 } else { done as f64 / total as f64 },
-                "kind": if j.src.is_video() { "video" } else if j.src.is_text() { "text" } else { "pages" },
-                "paused": state.dl_paused.load(AO::SeqCst),
-            })
-        })
-        .collect()
+    q.iter().map(|j| job_json(state, j)).collect()
 }
 
 /// Owning extension package for a source id (offline fallback): LN plugin id
@@ -509,26 +537,7 @@ fn ln_site_for_plugin(ln: &LnServerManager, plugin_id: &str) -> String {
 
 pub fn emit_jobs(app: &AppHandle, state: &AppState) {
     use tauri::Emitter;
-    let q = state.dl_queue.lock().unwrap();
-    let jobs: Vec<serde_json::Value> = q
-        .iter()
-        .map(|j| {
-            let (done, total) = (j.prog.done.load(AO::SeqCst), j.prog.total.load(AO::SeqCst));
-            serde_json::json!({
-                "id": j.id,
-                "chapterId": j.chapter_id,
-                "mangaTitle": j.manga_title,
-                "chapterName": j.chapter_name,
-                "state": j.state,
-                "error": j.error,
-                "done": done,
-                "total": total,
-                "frac": if total == 0 { 0.0 } else { done as f64 / total as f64 },
-                "kind": if j.src.is_video() { "video" } else if j.src.is_text() { "text" } else { "pages" },
-                "paused": state.dl_paused.load(AO::SeqCst),
-            })
-        })
-        .collect();
+    let jobs = snapshot_jobs(state);
     let _ = app.emit("downloads-changed", jobs);
 }
 
@@ -575,16 +584,33 @@ pub fn pump_downloads(state: Arc<AppState>) {
             // Aniyomi flow: hosters → videos, pick preferred/best fresh at
             // queue time (stream URLs expire — never resolved at browse time).
             let ffmpeg = st.player.ffmpeg_binary();
-            let pref = anime_audio_pref_for_chapter(&st.db(), chapter_id);
+            let (audio_pref, quality_pref) = {
+                let db = st.db();
+                (
+                    anime_audio_pref_for_chapter(&db, chapter_id),
+                    anime_quality_pref_for_chapter(&db, chapter_id),
+                )
+            };
             let resolved = (|| -> anyhow::Result<crate::source::VideoEntry> {
                 let hosters = src.hosters(&mk, &ck)?;
+                let mut last_err: Option<anyhow::Error> = None;
+                // Try every server in order until one yields a playable
+                // video; only fail when all of them have been tried.
                 for h in &hosters {
-                    let vids = src.videos(h)?;
-                    if let Some(v) = crate::source::pick_video_pref(&vids, &pref) {
-                        return Ok(v.clone());
+                    match src.videos(h) {
+                        Ok(vids) => {
+                            if let Some(v) = crate::source::pick_video_both(&vids, &audio_pref, &quality_pref) {
+                                return Ok(v.clone());
+                            }
+                            last_err = Some(anyhow::anyhow!("server \"{}\" returned no playable video", h.name));
+                        }
+                        Err(e) => last_err = Some(e),
                     }
                 }
-                anyhow::bail!("no playable video for this episode")
+                match last_err {
+                    Some(e) => Err(e),
+                    None => anyhow::bail!("no playable video for this episode"),
+                }
             })();
             match (ffmpeg, resolved) {
                 (Some(ff), Ok(video)) => downloads::download_episode(&ff, &video, &dir, &name, &prog),
@@ -614,6 +640,35 @@ pub fn anime_audio_pref(db: &Db) -> String {
 /// (anime series page) wins over the global default.
 pub fn anime_audio_pref_for(db: &Db, manga_id: i64) -> String {
     db.manga_audio_pref(manga_id).unwrap_or_else(|| anime_audio_pref(db))
+}
+
+/// Global default video quality ("1080" unless the user picked another in
+/// Settings → Reader/Player; "auto" = source default). Heights are strings
+/// ("2160" | "1080" | "720" | "480" | "360" | "auto").
+pub fn anime_quality_pref(db: &Db) -> String {
+    match db.setting("anime_quality_pref").as_deref() {
+        Some(v) if crate::source::valid_quality_pref(v) => v.trim().to_lowercase(),
+        _ => "1080".to_string(),
+    }
+}
+
+/// Effective quality for one series: its per-series override (anime series
+/// page) wins over the global default.
+pub fn anime_quality_pref_for(db: &Db, manga_id: i64) -> String {
+    db.manga_quality_pref(manga_id).unwrap_or_else(|| anime_quality_pref(db))
+}
+
+/// Effective quality for a chapter's series (download jobs carry the
+/// chapter id, not the series id).
+pub fn anime_quality_pref_for_chapter(db: &Db, chapter_id: i64) -> String {
+    let manga_id = db
+        .0
+        .query_row("SELECT manga_id FROM chapter WHERE id=?", [chapter_id], |r| r.get::<_, i64>(0))
+        .ok();
+    match manga_id {
+        Some(id) => anime_quality_pref_for(db, id),
+        None => anime_quality_pref(db),
+    }
 }
 
 /// Effective preference for a chapter's series (download jobs carry the

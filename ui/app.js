@@ -1364,8 +1364,14 @@ function serverBannerHtml() {
   if (!s || !s.manageServer || s.state === "running") return "";
   if (s.state === "notInstalled")
     return `<div class="banner"><div class="banner-ic">${icon("extension")}</div><div class="grow"><strong>Set up extensions.</strong><div class="subtitle">Tachiyomi extensions run through Suwayomi-Server. The app can download it once (~330 MB) and run it silently in the background.</div></div><button class="btn primary" id="banner-setup">${icon("download")} Download & set up</button></div>`;
-  if (s.state === "installing")
-    return `<div class="banner"><span class="spinner"></span><div class="grow">${esc(s.message || "Setting up…")}<div class="progress banner-progress"><div style="width:${Math.round((s.frac || 0) * 100)}%"></div></div></div></div>`;
+  if (s.state === "installing") {
+    // First launch installs Suwayomi by default (backend kicks it off):
+    // say so and thank the user for their patience while it downloads.
+    const thanks = S._firstLaunchInstall
+      ? `<div class="subtitle">Installing Suwayomi-Server for the first time — thank you for your patience!</div>`
+      : "";
+    return `<div class="banner"><span class="spinner"></span><div class="grow">${esc(s.message || "Setting up…")}${thanks}<div class="progress banner-progress"><div style="width:${Math.round((s.frac || 0) * 100)}%"></div></div></div></div>`;
+  }
   if (s.state === "starting")
     return `<div class="banner"><span class="spinner"></span><div class="grow">Starting the extension server… first start can take a minute.</div></div>`;
   if (s.state === "stopped")
@@ -2075,14 +2081,18 @@ function renderGlobalHits(back, hits) {
 }
 
 /* ---- downloads view ---- */
-/* Video (anime) jobs count percent (ffmpeg progress 0–100); manga counts pages. */
+/* Every download (anime/manga/light novel) shows progress in MB — never
+   percentages or page counts. "87.4 / 312.0 MB" when the total size is
+   known (page Content-Lengths, novel HTML); just "87.4 MB" for streamed
+   video whose total isn't known up front. */
+function fmtMB(bytes) {
+  return `${((Number(bytes) || 0) / 1048576).toFixed(1)} MB`;
+}
 function dlJobLabel(j) {
-  if (j.kind === "video") return `${Math.round((j.frac || 0) * 100)}%`;
-  if (!j.kind && j.total === 100 && j.frac !== undefined) return `${Math.round((j.frac || 0) * 100)}%`;
-  // total is only known once the page list is fetched; before that the job
-  // is still "preparing" (0/0 would read as a broken counter).
-  if (!j.total) return j.kind === "text" ? "Preparing…" : "Fetching pages…";
-  return `${j.done}/${j.total} pages`;
+  const bd = Number(j.bytesDone) || 0;
+  const bt = Number(j.bytesTotal) || 0;
+  if (bd > 0 || bt > 0) return bt > 0 ? `${fmtMB(bd).replace(/ MB$/, "")} / ${fmtMB(bt)}` : fmtMB(bd);
+  return j.kind === "text" ? "Preparing…" : "Fetching pages…";
 }
 /* Refresh only the running-count badge on the Downloads nav item, in place —
    the button node itself must survive download ticks so clicks always land
@@ -2110,7 +2120,7 @@ function updateDownloadsInPlace() {
     if (!job) return false;
     if (job.state === "running") {
       const bar = rowEl.querySelector("[data-dl-bar]");
-      if (bar) bar.style.width = `${Math.round((job.frac || 0) * 100)}%`;
+      if (bar) bar.style.width = `${Math.round((((job.bytesTotal > 0 ? job.bytesFrac : job.frac) || 0)) * 100)}%`;
       const txt = rowEl.querySelector("[data-dl-text]");
       if (txt) txt.textContent = dlJobLabel(job);
     }
@@ -2129,7 +2139,7 @@ function downloadsBodyHtml() {
             ${j.state === "failed"
               ? `<div class="row-sub" style="color:var(--bad)">Failed: ${esc(j.error || "")}</div>`
               : j.state === "running"
-                ? `<div class="progress" style="margin-top:7px;max-width:320px"><div data-dl-bar style="width:${Math.round((j.frac || 0) * 100)}%"></div></div>
+                ? `<div class="progress" style="margin-top:7px;max-width:320px"><div data-dl-bar style="width:${Math.round(((j.bytesTotal > 0 ? j.bytesFrac : j.frac) || 0) * 100)}%"></div></div>
                    <div class="row-sub" data-dl-text>${dlJobLabel(j)}</div>`
                 : `<div class="row-sub">${d.paused ? "Paused" : "Waiting…"}</div>`}
           </div>
@@ -2170,6 +2180,68 @@ async function refreshDownloads() {
   renderNav();
 }
 
+
+/* Quality preference ("2160"|"1080"|"720"|"480"|"360"|"auto") → display
+   label ("4K" / "1080p" / … / "Auto"). */
+function qualityLabelOf(v) {
+  const s = String(v || "").toLowerCase();
+  if (s === "2160") return "4K";
+  if (s === "auto") return "Auto";
+  return /^[0-9]+$/.test(s) ? `${s}p` : "1080p";
+}
+/* Effective video-height of one stream: the reported resolution wins,
+   otherwise a height parsed out of its title ("Sub - 1080p"). */
+function videoHeightOf(v) {
+  const r = Number(v && v.resolution) || 0;
+  if (r > 0) return r;
+  const t = String((v && v.title) || "").toLowerCase();
+  for (const h of [2160, 1440, 1080, 720, 480, 360, 240]) {
+    if (t.includes(`${h}p`) || t.includes(`${h} p`)) return h;
+  }
+  if (t.includes("4k") || t.includes("2160")) return 2160;
+  if (t.includes("2k") || t.includes("1440")) return 1440;
+  if (t.includes("full hd") || t.includes("fhd")) return 1080;
+  if (t.includes(" hd") || t.includes("720")) return 720;
+  return 0;
+}
+/* Mirror of the backend picker (source/mod.rs pick_video_both): the
+   Sub/Dub preference filters first, then the quality preference picks the
+   closest height at-or-below the target (lowest above it when nothing is
+   at-or-below). "auto" quality keeps preferred → highest resolution. */
+function pickVideoBoth(videos, audioPref, qualityPref) {
+  const playable = (videos || []).filter((v) => v && v.url);
+  const want = audioPref === "sub" || audioPref === "dub" ? audioPref : null;
+  const audioHit = (v) => {
+    if (!want) return true;
+    const t = (v.title || "").toLowerCase();
+    return t === want || t.startsWith(want + " ") || t.startsWith(want + " -") || t.startsWith(want + ":")
+      || t.includes(" " + want + " ") || t.includes(" " + want + " -") || t.includes(" " + want + ":")
+      || (want === "sub" && (t.startsWith("subtitle") || t.startsWith("subbed") || t.includes(" subtitle") || t.includes(" subbed")));
+  };
+  const hits = playable.filter(audioHit);
+  const pool = hits.length ? hits : playable;
+  const target = qualityPref && qualityPref !== "auto" ? Number(qualityPref) : 0;
+  if (target > 0) {
+    let best = null;
+    for (const v of pool) {
+      const h = videoHeightOf(v);
+      if (!h || h > target) continue;
+      if (!best || h > videoHeightOf(best) || (h === videoHeightOf(best) && v.preferred && !best.preferred)) best = v;
+    }
+    if (best) return best;
+    const known = pool.filter((v) => videoHeightOf(v) > 0);
+    if (known.length) {
+      let low = known[0];
+      for (const v of known.slice(1)) {
+        const h = videoHeightOf(v);
+        if (h < videoHeightOf(low) || (h === videoHeightOf(low) && v.preferred && !low.preferred)) low = v;
+      }
+      return low;
+    }
+    return pool.find((v) => v.preferred) || pool[0] || null;
+  }
+  return pool.find((v) => v.preferred) || [...pool].sort((a, b) => (b.resolution || 0) - (a.resolution || 0))[0] || null;
+}
 
 /* ---- manga page ---- */
 let lastOpenAt = 0, lastOpenId = null;
@@ -2385,6 +2457,7 @@ function renderManga() {
             ${selectBtnHtml("m-cat", [["0", "Default comics"], ...S.categories.map((c) => [String(c.id), c.name])], String(m.categoryId), { title: "Shelf", ariaLabel: "Shelf" })} <button class="btn small ghost" id="m-cat-manage">Manage…</button></div>
           <div class="detail-cell"><label class="chk chk-first"><input type="checkbox" id="m-autodl" ${m.autoDownload ? "checked" : ""}><span class="k">Auto-download</span> ${isAnime ? "New episodes (uncheck to exclude this series)" : "New chapters (uncheck to exclude this series)"}</label></div>
           ${isAnime ? `<div class="detail-cell"><span class="k">Audio</span><span class="seg" id="m-audiopref">${[["", "Default"], ["sub", "Sub"], ["dub", "Dub"], ["auto", "Auto"]].map(([v, l2]) => `<button class="btn small${(m.audioPref || "") === v ? " active" : ""}" data-mpref="${v}">${l2}</button>`).join("")}</span><span class="faint small">${m.audioPref ? "" : `(global: ${({ sub: "Sub", dub: "Dub", auto: "Auto" })[S.engine?.audioPref || S.settings?.animeAudioPref || "sub"] || "Sub"})`}</span></div>` : ""}
+          ${isAnime ? `<div class="detail-cell"><span class="k">Quality</span><span class="seg" id="m-qualitypref">${[["", "Default"], ["2160", "4K"], ["1080", "1080p"], ["720", "720p"], ["480", "480p"], ["360", "360p"], ["auto", "Auto"]].map(([v, l2]) => `<button class="btn small${(m.qualityPref || "") === v ? " active" : ""}" data-mqpref="${v}">${l2}</button>`).join("")}</span><span class="faint small">${m.qualityPref ? "" : `(global: ${qualityLabelOf(S.engine?.qualityPref || S.settings?.animeQualityPref || "1080")})`}</span></div>` : ""}
           <div class="detail-cell">
             <button class="btn small" id="m-migrate">Migrate…</button></div>
         </div>
@@ -2555,6 +2628,15 @@ function bindMangaActions(unreadIdx) {
     renderManga();
     toast(v === "sub" ? "This series plays/downloads Subs" : v === "dub" ? "This series plays/downloads Dubs" : v === "auto" ? "This series: Auto (source default)" : "This series follows the global Sub/Dub default");
   });
+  // Per-series quality override (anime only): "" follows the global default.
+  $("#m-qualitypref", root)?.addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-mqpref]"); if (!b) return;
+    const v = b.dataset.mqpref;
+    await invoke("set_manga_quality_pref", { id: m.id, pref: v }).catch(() => {});
+    m.qualityPref = v || null;
+    renderManga();
+    toast(v === "" ? "This series follows the global quality default" : `This series plays/downloads ${qualityLabelOf(v)}`);
+  });
   $("#m-migrate", root).onclick = () => openMigrateModal();
   $("#m-bm-only", root).onclick = (e) => {
     S.bookmarkedOnly = !S.bookmarkedOnly;
@@ -2605,7 +2687,7 @@ function patchChapterDlStates(jobs) {
     const label = job.state === "failed"
       ? `<span class="tag" style="color:var(--bad);border:1px solid var(--bad)">Failed</span>`
       : job.state === "running"
-        ? `<span class="faint small">${job.kind === "video" ? `${Math.min(100, Math.round((job.frac || 0) * 100))}%` : job.total > 0 ? `${job.done}/${job.total}` : "Preparing…"}</span>`
+        ? `<span class="faint small">${dlJobLabel(job)}</span>`
         : `<span class="faint small">Queued</span>`;
     if (cell.innerHTML !== label) cell.innerHTML = label;
   });
@@ -2792,25 +2874,35 @@ async function openPlayer(chapterIdx, pin = {}) {
   const req = ++S.reader.reqId;
   renderReader();
   try {
-    // Aniyomi flow: hosters first (picker only when >1 useful choice), then
-    // the chosen hoster's videos (preferred, then highest resolution).
+    // Aniyomi flow: try the servers in order, silently — first one on
+    // screen wins; if it fails (no playable video / player_open error),
+    // try the next, until all servers are tried. Only when every server
+    // fails do we tell the user the sources aren't working.
     let streams = S.reader.hosters ? { hosters: S.reader.hosters } : await invoke("get_episode_streams", { mangaId: m.id, chapterId: ch.id });
     if (!S.reader || S.reader.reqId !== req) return;
     const hosters = (streams && streams.hosters) || [];
     S.reader.hosters = hosters;
-    if (!hosters.length) throw new Error("No playable streams for this episode");
-    // Quality labels per hoster (eager videos only; lazy ones resolve on pick).
-    let hoster = hosters.find((h) => h.name === S.reader.curHoster) || hosters[0];
-    if (hosters.length > 1 && !pin.hosterName && !S.reader.curHoster) {
-      S.reader.loading = false;
-      S.reader.pickHoster = true;
-      renderReader();
-      return;
+    if (!hosters.length) throw new Error("No playable streams for this episode — the sources aren't working right now");
+    // A pinned hoster (or the one already playing) goes first; the rest
+    // keep their on-screen order.
+    const ordered = [...hosters];
+    const pinnedIdx = ordered.findIndex((h) => h.name === (pin.hosterName || S.reader.curHoster));
+    if (pinnedIdx > 0) ordered.unshift(ordered.splice(pinnedIdx, 1)[0]);
+    let lastErr = null;
+    for (const hoster of ordered) {
+      if (!S.reader || S.reader.reqId !== req) return;
+      try {
+        await playHosterVideo(hoster, req, pin.startSecs);
+        return;
+      } catch (e) {
+        if (!S.reader || S.reader.reqId !== req) return;
+        lastErr = e;
+      }
     }
-    await playHosterVideo(hoster, req, pin.startSecs);
+    throw lastErr instanceof Error ? lastErr : new Error(String(lastErr || "No playable streams for this episode — the sources aren't working right now"));
   } catch (e) {
     if (!S.reader || S.reader.reqId !== req) return;
-    S.reader.error = String(e);
+    S.reader.error = String(e && e.message ? e.message : e);
     S.reader.loading = false;
     renderReader();
   }
@@ -2827,24 +2919,15 @@ async function playHosterVideo(hoster, req, startSecs) {
   if (!S.reader || S.reader.reqId !== req) return;
   const playable = (videos || []).filter((v) => v && v.url);
   if (!playable.length) throw new Error(`Server “${hoster.name}” returned no playable video`);
-  // Mirror the backend Sub/Dub resolution: this series' override (series
-  // page) wins over the global default (Settings → Reader/Player).
+  // Mirror the backend resolution: this series' Sub/Dub + quality overrides
+  // (series page) win over the global defaults (Settings → Reader/Player).
   // AniWave-style hosters distinguish Sub/Dub only by videoTitle, and the old
   // preferred/resolution order silently picked whichever came first. A video
   // the user explicitly pinned (curVideoUrl, quality menu) still wins.
-  const pref = (S.manga && S.manga.audioPref) || (S.engine && S.engine.audioPref) || (S.settings && S.settings.animeAudioPref) || "sub";
-  const prefHit = (pref === "sub" || pref === "dub")
-    ? playable.find((v) => {
-        const t = (v.title || "").toLowerCase();
-        return t === pref || t.startsWith(pref + " ") || t.startsWith(pref + " -") || t.startsWith(pref + ":")
-          || t.includes(" " + pref + " ") || t.includes(" " + pref + " -") || t.includes(" " + pref + ":")
-          || (pref === "sub" && (t.startsWith("subtitle") || t.startsWith("subbed") || t.includes(" subtitle") || t.includes(" subbed")));
-      })
-    : null;
+  const audioPref = (S.manga && S.manga.audioPref) || (S.engine && S.engine.audioPref) || (S.settings && S.settings.animeAudioPref) || "sub";
+  const qualityPref = (S.manga && S.manga.qualityPref) || (S.engine && S.engine.qualityPref) || (S.settings && S.settings.animeQualityPref) || "1080";
   let video = playable.find((v) => v.url === rd.curVideoUrl)
-    || prefHit
-    || playable.find((v) => v.preferred)
-    || [...playable].sort((a, b) => (b.resolution || 0) - (a.resolution || 0))[0];
+    || pickVideoBoth(playable, audioPref, qualityPref);
   rd.curHoster = hoster.name;
   rd.curVideoUrl = video.url;
   rd.timestamps = video.timestamps || [];
@@ -3450,17 +3533,8 @@ function renderPlayerReader(root, rd) {
   const pct = dur > 0 ? Math.min(100, Math.round((pos / dur) * 100)) : 0;
   const installed = S.player?.installed;
   const installing = S.player?.state === "installing";
-  // Aniyomi hoster→quality picker + OP/ED skip markers for the current video.
-  const hosterPickerHtml = (() => {
-    if (!rd.pickHoster || !rd.hosters || rd.hosters.length < 2) return "";
-    const items = rd.hosters.map((h, i) => {
-      const vids = h.videos || [];
-      const best = vids.find((v) => v.preferred) || [...vids].sort((a, b) => (b.resolution || 0) - (a.resolution || 0))[0];
-      const label = best ? (best.title || (`${best.resolution || ""}p`.replace(/^p$/, "auto"))) : "resolve on pick";
-      return `<button class="btn small" data-pl-hoster="${i}">${esc(h.name)} · ${esc(label)}</button>`;
-    }).join("");
-    return `<div class="player-picker"><span class="faint small">Choose a server:</span> ${items}</div>`;
-  })();
+  // OP/ED skip markers for the current video. (No hoster picker anymore:
+  // openPlayer silently tries the servers in order — see openPlayer.)
   const qualityPickerHtml = (() => {
     const hoster = (rd.hosters || []).find((h) => h.name === rd.curHoster);
     if (!hoster || !hoster.videos || hoster.videos.length < 2) return "";
@@ -3502,8 +3576,6 @@ function renderPlayerReader(root, rd) {
             ${installed ? `<button class="btn" id="rd-retry">${icon("refresh")} Retry</button>` : `<button class="btn primary" id="rd-player-install">${icon("download")} Install player</button>`}</div>`
         : rd.loading
           ? `<div class="reader-loading"><span class="spinner lg"></span><span>Starting player…</span></div>`
-          : rd.pickHoster
-            ? `<div class="reader-loading"><span style="margin-bottom:10px">Choose a server to play this episode:</span>${hosterPickerHtml}</div>`
           : `<div class="player-host" id="player-host"></div>
              ${qualityPickerHtml}
              ${skipHtml}
@@ -3558,13 +3630,6 @@ function renderPlayerReader(root, rd) {
   // (the in-place patch path never rebuilds the DOM, so this is belt-and-braces).
   if (rd._plSeekHold != null && seekEl && document.activeElement !== seekEl) seekEl.value = rd._plSeekHold;
   if (rd._plVolHold != null && volEl && document.activeElement !== volEl) volEl.value = rd._plVolHold;
-  root.querySelectorAll("[data-pl-hoster]").forEach((b) => b.addEventListener("click", async () => {
-    const hoster = (rd.hosters || [])[+b.dataset.plHoster];
-    if (!hoster) return;
-    rd.loading = true; renderReader();
-    try { await playHosterVideo(hoster, rd.reqId); }
-    catch (e) { rd.error = String(e); rd.loading = false; renderReader(); }
-  }));
   root.querySelectorAll("[data-pl-quality]").forEach((b) => b.addEventListener("click", async () => {
     const hoster = (rd.hosters || []).find((h) => h.name === rd.curHoster);
     if (!hoster) return;
@@ -4030,6 +4095,9 @@ function settingsTailHtml(s) {
       <div class="field"><label>Episode audio</label>
         <span class="seg" id="set-audiopref">${[["sub", "Sub"], ["dub", "Dub"], ["auto", "Auto"]].map(([v, l2]) => `<button class="btn small${(s.animeAudioPref || S.engine?.audioPref || "sub") === v ? " active" : ""}" data-playerpref="${v}">${l2}</button>`).join("")}</span>
         <span class="faint small" style="margin-left:8px">Which variant plays/downloads by default when a source offers both (e.g. AniWave Sub/Dub). Sub downloads include subtitle files.</span></div>
+      <div class="field"><label>Default quality</label>
+        <span class="seg" id="set-qualitypref">${[["2160", "4K"], ["1080", "1080p"], ["720", "720p"], ["480", "480p"], ["360", "360p"], ["auto", "Auto"]].map(([v, l2]) => `<button class="btn small${(s.animeQualityPref || S.engine?.qualityPref || "1080") === v ? " active" : ""}" data-qualitypref="${v}">${l2}</button>`).join("")}</span>
+        <span class="faint small" style="margin-left:8px">Global default for streaming and downloads. Picks the closest quality at or below the chosen one when it's unavailable; Auto uses the source's own default. A series page can override this.</span></div>
     </div>
     <div class="set-section" data-set-section="keybinds" id="set-sec-keybinds"><h2>${icon("menuBook")} Keybinds</h2>
       <p class="hint">Click a binding, then press the new key (with Ctrl/Alt/⌘ as needed). Conflicting and reserved keys (e.g. Ctrl+W) are rejected. Escape cancels capture; Clear unbinds (reader chapter keys fall back to automatic advance).</p>
@@ -4768,6 +4836,17 @@ function bindSettingsTail(root, set) {
     $$("#set-audiopref button", root).forEach((x) => x.classList.toggle("active", x === b));
     toast(v === "sub" ? "Episodes default to Subs" : v === "dub" ? "Episodes default to Dubs" : "Episode audio: Auto (source default)");
   });
+  // Global default anime quality (Settings → Reader/Player → Anime).
+  // Per-series overrides on the series page take precedence over this.
+  $("#set-qualitypref", root)?.addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-qualitypref]"); if (!b) return;
+    const v = b.dataset.qualitypref;
+    await invoke("set_setting", { key: "anime_quality_pref", value: v }).catch(() => {});
+    if (S.engine) S.engine.qualityPref = v;
+    if (S.settings) S.settings.animeQualityPref = v;
+    $$("#set-qualitypref button", root).forEach((x) => x.classList.toggle("active", x === b));
+    toast(v === "auto" ? "Episode quality: Auto (source default)" : `Episodes default to ${v === "2160" ? "4K" : v + "p"}`);
+  });
   for (const [svc] of TRACKER_SVCS) {
     const inp = $(`#tok-${svc}`, root);
     if (inp) inp.addEventListener("change", () => set(`tracker_token_${svc}`, inp.value));
@@ -4965,6 +5044,10 @@ async function bootRefresh() {
     S.navOrder = meta.navOrder || [];
     S.navHidden = new Set(meta.navHidden || []);
     S.server = meta.server || null;
+    // First launch: the backend auto-installs Suwayomi and the banner is
+    // already in "installing" state — remember to thank the user for their
+    // patience in it (and toast once when it lands).
+    S._firstLaunchInstall = !!(meta.firstLaunchDone === false && meta.server && meta.server.state === "installing");
     S.lnServer = meta.lnServer || null;
     S.engine = meta.engine || null;
   // app_meta can't probe the anime GraphQL (sync); fetch the real engine
@@ -5183,6 +5266,12 @@ async function boot() {
   await listen("server-changed", (v) => {
     const prev = S.server;
     S.server = v;
+    // First-launch default install finished: thank the user for waiting.
+    if (S._firstLaunchInstall && prev?.state === "installing" && v?.state !== "installing") {
+      S._firstLaunchInstall = false;
+      if (v?.state === "running" || v?.state === "stopped" || v?.state === "starting")
+        toast("Suwayomi-Server is set up — thank you for your patience!");
+    }
     renderServerPill();
     updateServerBannerInPlace(prev, v);
     const sig = JSON.stringify([v?.state, v?.message, Math.round((v?.frac || 0) * 100)]);

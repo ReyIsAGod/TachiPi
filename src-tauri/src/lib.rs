@@ -86,6 +86,7 @@ pub fn run() {
             commands::set_manga_category,
             commands::set_manga_auto_download,
             commands::set_manga_audio_pref,
+            commands::set_manga_quality_pref,
             commands::set_hidden,
             commands::mark_all_read,
             commands::get_chapters,

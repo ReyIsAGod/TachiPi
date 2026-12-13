@@ -283,13 +283,34 @@ impl Source for Aniyomi {
         self.list("SEARCH", page, Some(q))
     }
     fn details(&self, key: &str) -> Result<MangaEntry> {
+        let id = Self::id(key)?;
         let d = super::suwayomi::gql(
             &self.base,
             &format!("mutation($id: Int!) {{ fetchAnimeAndEpisodes(input: {{ id: $id, fetchAnime: true, fetchEpisodes: false }}) {{ anime {{ {ANIME_FIELDS} }} }} }}"),
-            json!({ "id": Self::id(key)? }),
+            json!({ "id": id }),
         )
-        .map_err(Self::err_no_host)?;
-        Ok(parse_anime(&self.base, &d["fetchAnimeAndEpisodes"]["anime"]))
+        .map_err(Self::err_no_host);
+        match d {
+            Ok(d) => Ok(parse_anime(&self.base, &d["fetchAnimeAndEpisodes"]["anime"])),
+            Err(e) => {
+                // Some extensions crash while materializing the *episode*
+                // list even when only the anime itself was asked for
+                // ("lateinit property url has not been initialized" from
+                // /fetchAnimeAndEpisodes — the fork builds both payloads).
+                // Retry with episodes explicitly off in case the host
+                // honors that; if it still fails, surface the friendly
+                // message (gql already mapped it when recognizable).
+                let d2 = super::suwayomi::gql(
+                    &self.base,
+                    &format!("mutation($id: Int!) {{ fetchAnimeAndEpisodes(input: {{ id: $id, fetchAnime: true, fetchEpisodes: false }}) {{ anime {{ {ANIME_FIELDS} }} }} }}"),
+                    json!({ "id": id }),
+                );
+                match d2 {
+                    Ok(d2) => Ok(parse_anime(&self.base, &d2["fetchAnimeAndEpisodes"]["anime"])),
+                    Err(_) => Err(e),
+                }
+            }
+        }
     }
     fn resolve_by_title(&self, title: &str) -> Result<Option<MangaEntry>> {
         let (items, _) = self.list("SEARCH", 1, Some(title))?;
@@ -327,6 +348,11 @@ impl Source for Aniyomi {
                     },
                 )
             })
+            // Drop episodes the extension returned without an id/name:
+            // they are the server-side cousins of the "lateinit property
+            // url" crash (placeholder rows with no playable target) and
+            // would only render as broken, unopenable rows.
+            .filter(|(_, c)| !c.key.trim().is_empty() && !c.name.trim().is_empty())
             .collect();
         // Canonical order = newest-first. `sourceOrder` is NOT reliable for
         // anime: some extensions report it ascending by air date, others

@@ -19,6 +19,7 @@ impl Db {
              CREATE TABLE manga_reader(manga_id INTEGER PRIMARY KEY REFERENCES manga(id) ON DELETE CASCADE, mode TEXT NOT NULL, rtl INTEGER NOT NULL, dual INTEGER NOT NULL);
              CREATE TABLE novel_reader(manga_id INTEGER PRIMARY KEY REFERENCES manga(id) ON DELETE CASCADE, font_size INTEGER DEFAULT 0, line_height REAL DEFAULT 0, width INTEGER DEFAULT 0);
              CREATE TABLE manga_audio_pref(manga_id INTEGER PRIMARY KEY REFERENCES manga(id) ON DELETE CASCADE, pref TEXT NOT NULL);
+             CREATE TABLE manga_quality_pref(manga_id INTEGER PRIMARY KEY REFERENCES manga(id) ON DELETE CASCADE, pref TEXT NOT NULL);
              CREATE TABLE sources(id TEXT PRIMARY KEY, name TEXT NOT NULL, lang TEXT NOT NULL);
              CREATE TABLE tracker_link(manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, service TEXT NOT NULL, remote_id TEXT NOT NULL, remote_title TEXT DEFAULT '', PRIMARY KEY(manga_id, service));
              CREATE TABLE IF NOT EXISTS user_stores(url TEXT PRIMARY KEY, added_at INTEGER DEFAULT 0);
@@ -382,6 +383,9 @@ impl Db {
                manga_id INTEGER PRIMARY KEY REFERENCES manga(id) ON DELETE CASCADE,
                font_size INTEGER DEFAULT 0, line_height REAL DEFAULT 0, width INTEGER DEFAULT 0);
              CREATE TABLE IF NOT EXISTS manga_audio_pref(
+               manga_id INTEGER PRIMARY KEY REFERENCES manga(id) ON DELETE CASCADE,
+               pref TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS manga_quality_pref(
                manga_id INTEGER PRIMARY KEY REFERENCES manga(id) ON DELETE CASCADE,
                pref TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS anime_repositories(
@@ -1775,6 +1779,32 @@ impl Db {
         let _ = self.0.execute("DELETE FROM manga_audio_pref WHERE manga_id=?", [manga_id]);
     }
 
+    // ---------- per-series anime quality override ----------
+
+    /// Per-series video-quality override ("2160" | "1080" | "720" | "480" |
+    /// "360" | "auto"), or None when the series follows the global default.
+    /// Tolerant of schemas without the table (minimal test DBs).
+    pub fn manga_quality_pref(&self, manga_id: i64) -> Option<String> {
+        self.0
+            .query_row("SELECT pref FROM manga_quality_pref WHERE manga_id=?", [manga_id], |r| r.get::<_, String>(0))
+            .optional()
+            .ok()
+            .flatten()
+            .filter(|v| crate::source::valid_quality_pref(v))
+    }
+
+    pub fn set_manga_quality_pref(&self, manga_id: i64, pref: &str) {
+        let _ = self.0.execute(
+            "INSERT INTO manga_quality_pref(manga_id,pref) VALUES(?,?)
+             ON CONFLICT(manga_id) DO UPDATE SET pref=excluded.pref",
+            params![manga_id, pref],
+        );
+    }
+
+    pub fn clear_manga_quality_pref(&self, manga_id: i64) {
+        let _ = self.0.execute("DELETE FROM manga_quality_pref WHERE manga_id=?", [manga_id]);
+    }
+
     // ---------- sync timestamps (sidecar; see syncdoc.rs) ----------
 
     fn sync_set_ts(&self, entity: &str, field: &str, ts: i64) {
@@ -2074,6 +2104,31 @@ mod tests {
         // Garbage stored values never leak through the tolerant read.
         db.0.execute("INSERT INTO manga_audio_pref(manga_id,pref) VALUES(?,?) ON CONFLICT(manga_id) DO UPDATE SET pref=excluded.pref", params![a, "bogus"]).unwrap();
         assert!(db.manga_audio_pref(a).is_none());
+    }
+
+    #[test]
+    fn manga_quality_pref_override_roundtrip_and_resolution() {
+        let db = test_db();
+        let (a, b, _) = seed_two_library_series(&db);
+        db.0.execute_batch("CREATE TABLE IF NOT EXISTS manga_quality_pref(manga_id INTEGER PRIMARY KEY REFERENCES manga(id) ON DELETE CASCADE, pref TEXT NOT NULL);").unwrap();
+        // Global default is 1080p when nothing is stored.
+        assert_eq!(crate::state::anime_quality_pref(&db), "1080");
+        assert_eq!(crate::state::anime_quality_pref_for(&db, a), "1080");
+        // Global change applies to series without an override.
+        db.set_setting("anime_quality_pref", "720");
+        assert_eq!(crate::state::anime_quality_pref_for(&db, a), "720");
+        // Per-series override wins over the global default.
+        db.set_manga_quality_pref(a, "2160");
+        assert_eq!(db.manga_quality_pref(a).as_deref(), Some("2160"));
+        assert_eq!(crate::state::anime_quality_pref_for(&db, a), "2160");
+        assert_eq!(crate::state::anime_quality_pref_for(&db, b), "720");
+        // Clearing returns to following the global default.
+        db.clear_manga_quality_pref(a);
+        assert!(db.manga_quality_pref(a).is_none());
+        assert_eq!(crate::state::anime_quality_pref_for(&db, a), "720");
+        // Garbage stored values never leak through.
+        db.set_setting("anime_quality_pref", "bogus");
+        assert_eq!(crate::state::anime_quality_pref(&db), "1080");
     }
 
     fn seed_two_library_series(db: &Db) -> (i64, i64, i64) {
