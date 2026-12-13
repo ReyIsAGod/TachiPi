@@ -57,20 +57,20 @@ pub struct AppState {
 pub fn default_downloads_dir() -> PathBuf {
     let mut candidates: Vec<PathBuf> = vec![];
     if let Some(d) = dirs::document_dir() {
-        candidates.push(d.join("TachiyomiJ2K").join("downloads"));
+        candidates.push(d.join("TachiPi").join("downloads"));
     }
     if let Ok(od) = std::env::var("OneDrive") {
-        candidates.push(PathBuf::from(od).join("Documents").join("TachiyomiJ2K").join("downloads"));
+        candidates.push(PathBuf::from(od).join("Documents").join("TachiPi").join("downloads"));
     }
     if let Some(h) = dirs::home_dir() {
-        candidates.push(h.join("OneDrive").join("Documents").join("TachiyomiJ2K").join("downloads"));
+        candidates.push(h.join("OneDrive").join("Documents").join("TachiPi").join("downloads"));
     }
     for c in &candidates {
         if downloads::scan_downloaded_series(c).iter().any(|s| s.chapters > 0) {
             return c.clone();
         }
     }
-    candidates.into_iter().next().unwrap_or_else(|| PathBuf::from(".").join("TachiyomiJ2K").join("downloads"))
+    candidates.into_iter().next().unwrap_or_else(|| PathBuf::from(".").join("TachiPi").join("downloads"))
 }
 
 impl AppState {
