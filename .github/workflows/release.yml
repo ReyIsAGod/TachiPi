@@ -5,7 +5,7 @@ name: Release
 #      bumps Cargo.toml + Cargo.lock, commits, tags vX.Y.Z — the tag build below
 #      then compiles and publishes the GitHub Release.
 #   2. Push a version tag (e.g. v0.3.0) whose number matches Cargo.toml: builds
-#      the Windows binary and publishes it on one release.
+#      on native Windows/Linux/macOS runners and publishes one release.
 #
 # Multi-platform release: Windows x64, Linux x64, macOS arm64 and x64.
 # Every leg builds and smokes the Tauri binary on its native runner before
@@ -114,25 +114,29 @@ jobs:
         include:
           - label: Windows x64
             runner: windows-latest
-            target: ""
+            target: x86_64-pc-windows-msvc
+            test_target: x86_64-pc-windows-msvc
             archive_name: windows-x64.zip
             binary_name: tachipi.exe
             shell: pwsh
           - label: Linux x64
             runner: ubuntu-latest
-            target: ""
+            target: x86_64-unknown-linux-gnu
+            test_target: x86_64-unknown-linux-gnu
             archive_name: linux-x64.tar.gz
             binary_name: tachipi
             shell: bash
           - label: macOS arm64
             runner: macos-latest
             target: aarch64-apple-darwin
+            test_target: aarch64-apple-darwin
             archive_name: macos-arm64.tar.gz
             binary_name: tachipi
             shell: bash
           - label: macOS x64
-            runner: macos-13
+            runner: macos-latest
             target: x86_64-apple-darwin
+            test_target: aarch64-apple-darwin
             archive_name: macos-x64.tar.gz
             binary_name: tachipi
             shell: bash
@@ -147,24 +151,29 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: Resolve and verify release version
-        shell: ${{ matrix.shell }}
+      - name: Resolve and verify release version (Windows)
+        if: matrix.shell == 'pwsh'
+        shell: pwsh
         run: |
-          if [ "${{ matrix.shell }}" = "pwsh" ]; then
-            $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ needs.tag.outputs.tag }}" } else { "${{ github.ref_name }}" }
-            $ver = $tag.TrimStart('v')
-            $cargo = (Select-String -Path src-tauri/Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
-            if ($cargo -ne $ver) { throw "Cargo.toml version $cargo does not match tag $tag - bump Cargo.toml first (or use workflow_dispatch)" }
-            "VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-            Write-Host "Version $ver OK"
-          else
-            if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then tag="${{ needs.tag.outputs.tag }}"; else tag="${{ github.ref_name }}"; fi
-            ver="${tag#v}"
-            cargo_ver="$(sed -n 's/^version = \"\([^\"]*\)\"/\1/p' src-tauri/Cargo.toml | head -n 1)"
-            if [ "$cargo_ver" != "$ver" ]; then echo "Cargo.toml version $cargo_ver does not match tag $tag" >&2; exit 1; fi
-            echo "VERSION=$ver" >> "$GITHUB_ENV"
-            echo "Version $ver OK"
-          fi
+          $ErrorActionPreference = 'Stop'
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ needs.tag.outputs.tag }}" } else { "${{ github.ref_name }}" }
+          $ver = $tag.TrimStart('v')
+          $cargo = (Select-String -Path src-tauri/Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
+          if ($cargo -ne $ver) { throw "Cargo.toml version $cargo does not match tag $tag - bump Cargo.toml first (or use workflow_dispatch)" }
+          "VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Version $ver OK"
+
+      - name: Resolve and verify release version (Unix)
+        if: matrix.shell != 'pwsh'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then tag="${{ needs.tag.outputs.tag }}"; else tag="${{ github.ref_name }}"; fi
+          ver="${tag#v}"
+          cargo_ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' src-tauri/Cargo.toml | head -n 1)"
+          if [ "$cargo_ver" != "$ver" ]; then echo "Cargo.toml version $cargo_ver does not match tag $tag" >&2; exit 1; fi
+          echo "VERSION=$ver" >> "$GITHUB_ENV"
+          echo "Version $ver OK" 
 
       - name: Set up Node (Tauri CLI)
         uses: actions/setup-node@v4
@@ -182,30 +191,37 @@ jobs:
 
       - name: Test release code on native runner
         shell: ${{ matrix.shell }}
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --target ${{ matrix.test_target }}
 
       - name: Build release binary
         working-directory: src-tauri
         shell: ${{ matrix.shell }}
-        run: cargo build --release --locked ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Verify built binary exists
-        shell: ${{ matrix.shell }}
+      - name: Verify built binary exists (Windows)
+        if: matrix.shell == 'pwsh'
+        shell: pwsh
         env:
           BINARY_NAME: ${{ matrix.binary_name }}
           TARGET_TRIPLE: ${{ matrix.target }}
         run: |
-          if [ "${{ matrix.shell }}" = "pwsh" ]; then
-            $bin = "src-tauri/target/release/$env:BINARY_NAME"
-            if (-not (Test-Path $bin)) { throw "Built binary not found: $bin" }
-            Write-Host "Built binary verified: $bin"
-          else
-            bin="src-tauri/target/release/${{ matrix.binary_name }}"
-            if [ -n "${{ matrix.target }}" ]; then bin="src-tauri/target/${{ matrix.target }}/release/${{ matrix.binary_name }}"; fi
-            test -x "$bin"
-            file "$bin" || true
-            echo "Built binary verified: $bin"
-          fi
+          $ErrorActionPreference = 'Stop'
+          $bin = "src-tauri/target/$env:TARGET_TRIPLE/release/$env:BINARY_NAME"
+          if (-not (Test-Path $bin)) { throw "Built binary not found: $bin" }
+          Write-Host "Built binary verified: $bin"
+
+      - name: Verify built binary exists (Unix)
+        if: matrix.shell != 'pwsh'
+        shell: bash
+        env:
+          BINARY_NAME: ${{ matrix.binary_name }}
+          TARGET_TRIPLE: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          bin="src-tauri/target/$TARGET_TRIPLE/release/$BINARY_NAME"
+          test -x "$bin"
+          file "$bin" || true
+          echo "Built binary verified: $bin"
 
       - name: Install Inno Setup (Windows installer)
         if: matrix.shell == 'pwsh'
@@ -225,10 +241,11 @@ jobs:
           $archiveBase = $env:ARCHIVE_NAME -replace '\.zip$', ''
           $stage = "dist/stage"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          # (Windows builds are native: no --target, binary at src-tauri/target/release/)
-          # The Tauri binary is named after the Cargo package ("tachipi").
-          $srcBin = "src-tauri/target/release/$env:BINARY_NAME"
-          if (-not (Test-Path $srcBin)) { throw "Build binary not found at $srcBin - cargo build output: $(Get-ChildItem src-tauri/target/release -Filter '*.exe' -ErrorAction SilentlyContinue | ForEach-Object Name | Out-String)" }
+          # The Tauri binary is named after the Cargo package ("tachipi") and
+          # lands under target/<triple>/release/ because the build now passes
+          # an explicit --target.
+          $srcBin = "src-tauri/target/x86_64-pc-windows-msvc/release/$env:BINARY_NAME"
+          if (-not (Test-Path $srcBin)) { throw "Build binary not found at $srcBin - cargo build output: $(Get-ChildItem src-tauri/target/x86_64-pc-windows-msvc/release -Filter '*.exe' -ErrorAction SilentlyContinue | ForEach-Object Name | Out-String)" }
           Copy-Item $srcBin "$stage/TachiPi.exe"
           Copy-Item README.md $stage/
           $portableStage = "dist/TachiPi-$version-$archiveBase"
@@ -256,7 +273,7 @@ jobs:
           portable="dist/TachiPi-$version-linux-x64"
           rm -rf "$stage" "$portable"
           mkdir -p "$stage/usr/bin" "$stage/usr/share/applications" "$stage/usr/share/icons/hicolor/512x512/apps" "$stage/usr/share/doc/tachipi" "$portable"
-          cp "src-tauri/target/release/$BINARY_NAME" "$stage/usr/bin/tachipi"
+          cp "src-tauri/target/x86_64-unknown-linux-gnu/release/$BINARY_NAME" "$stage/usr/bin/tachipi"
           cp packaging/linux/tachipi.desktop "$stage/usr/share/applications/tachipi.desktop"
           cp src-tauri/icons/icon-512.png "$stage/usr/share/icons/hicolor/512x512/apps/tachipi.png"
           cp README.md "$stage/usr/share/doc/tachipi/README.md"
@@ -269,7 +286,7 @@ jobs:
           debroot="dist/debroot"
           rm -rf "$debroot"
           mkdir -p "$debroot/DEBIAN" "$debroot/usr/bin" "$debroot/usr/share/applications" "$debroot/usr/share/icons/hicolor/512x512/apps" "$debroot/usr/share/doc/tachipi" "$debroot/usr/share/debconf"
-          cp "src-tauri/target/release/$BINARY_NAME" "$debroot/usr/bin/tachipi"
+          cp "src-tauri/target/x86_64-unknown-linux-gnu/release/$BINARY_NAME" "$debroot/usr/bin/tachipi"
           cp packaging/linux/tachipi.desktop "$debroot/usr/share/applications/tachipi.desktop"
           cp src-tauri/icons/icon-512.png "$debroot/usr/share/icons/hicolor/512x512/apps/tachipi.png"
           cp README.md "$debroot/usr/share/doc/tachipi/README.md"
