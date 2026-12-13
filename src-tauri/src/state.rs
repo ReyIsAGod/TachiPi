@@ -613,7 +613,44 @@ pub fn pump_downloads(state: Arc<AppState>) {
                 }
             })();
             match (ffmpeg, resolved) {
-                (Some(ff), Ok(video)) => downloads::download_episode(&ff, &video, &dir, &name, &prog),
+                (Some(ff), Ok(video)) => {
+                    let first = downloads::download_episode(&ff, &video, &dir, &name, &prog);
+                    match first {
+                        Ok(()) => Ok(()),
+                        Err(e1) => {
+                            if prog.cancel.load(AO::SeqCst) {
+                                Err(e1)
+                            } else {
+                                // The resolved URL/headers may have died during the
+                                // (minutes-long) first attempt — signed proxy tokens
+                                // expire, and the extension's local proxy session can
+                                // rotate. Re-resolve FRESH and retry the whole
+                                // download once with the new URL before failing.
+                                match src.hosters(&mk, &ck) {
+                                    Ok(hosters) => {
+                                        let mut second: Option<crate::source::VideoEntry> = None;
+                                        for h in &hosters {
+                                            if let Ok(vids) = src.videos(h) {
+                                                if let Some(v) = crate::source::pick_video_both(&vids, &audio_pref, &quality_pref) {
+                                                    second = Some(v.clone());
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        match second {
+                                            Some(v2) => match downloads::download_episode(&ff, &v2, &dir, &name, &prog) {
+                                                Ok(()) => Ok(()),
+                                                Err(e2) => Err(anyhow::anyhow!("download failed twice (first: {e1}; after re-resolving the stream: {e2})")),
+                                            },
+                                            None => Err(e1),
+                                        }
+                                    }
+                                    Err(_) => Err(e1),
+                                }
+                            }
+                        }
+                    }
+                }
                 (None, _) => Err(anyhow::anyhow!("ffmpeg is not installed — install the anime player from Settings → Anime")),
                 (_, Err(e)) => Err(e),
             }

@@ -354,10 +354,38 @@ fn episode_total_estimate(duration_us: f64, banner: &str) -> u64 {
 /// audio — the salvage path when stream copy dies on corrupt audio packets
 /// (bad segments through extension proxies, e.g. AniWave's ad-image segments
 /// make the HLS demuxer hand ffmpeg garbage AAC frames half the time).
+/// `FullReencode` decodes everything — last resort when corrupt packets hit
+/// the copied video stream too (decoder drops bad frames instead of the
+/// muxer aborting on them).
 #[derive(Clone, Copy, PartialEq)]
 enum EpisodeCodecMode {
     Copy,
     AudioReencode,
+    FullReencode,
+}
+
+impl EpisodeCodecMode {
+    fn label(self) -> &'static str {
+        match self {
+            EpisodeCodecMode::Copy => "copy",
+            EpisodeCodecMode::AudioReencode => "audio-reencode",
+            EpisodeCodecMode::FullReencode => "full-reencode",
+        }
+    }
+}
+
+/// Append one line to the same player.log the player writes (best-effort).
+/// Download attempts land here so a failure is diagnosable after the fact
+/// instead of only surfacing the last attempt's error in the UI.
+fn episode_log(msg: &str) {
+    use std::io::Write as _;
+    if let Some(root) = dirs::data_dir() {
+        let dir = root.join("TachiPi");
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("player.log")) {
+            let _ = writeln!(f, "[tachipi-download] {msg}");
+        }
+    }
 }
 
 /// One ffmpeg download attempt into `out`, reporting through `prog`.
@@ -407,6 +435,9 @@ fn run_episode_ffmpeg(ffmpeg: &Path, video: &crate::source::VideoEntry, out: &Pa
         }
         EpisodeCodecMode::AudioReencode => {
             cmd.arg("-c:v").arg("copy").arg("-c:a").arg("aac").arg("-b:a").arg("160k").arg("-c:s").arg("copy");
+        }
+        EpisodeCodecMode::FullReencode => {
+            cmd.arg("-c:v").arg("libx264").arg("-preset").arg("veryfast").arg("-crf").arg("18").arg("-c:a").arg("aac").arg("-b:a").arg("160k").arg("-c:s").arg("copy");
         }
     }
     cmd.arg("-progress").arg("pipe:2").arg(out);
@@ -517,11 +548,17 @@ fn run_episode_ffmpeg(ffmpeg: &Path, video: &crate::source::VideoEntry, out: &Pa
     }
     let status = child.wait()?;
     if !status.success() {
-        if err_tail.is_empty() {
-            return Err(anyhow!("ffmpeg failed to download the episode (exit {status})"));
-        }
-        return Err(anyhow!("ffmpeg failed to download the episode (exit {status}): {}", err_tail.join(" | ")));
+        let tail = if err_tail.is_empty() { String::new() } else { format!(": {}", err_tail.join(" | ")) };
+        episode_log(&format!(
+            "attempt mode={} exit={status} bytes={} url={} err={}",
+            mode.label(),
+            last_bytes.get(),
+            video.url.chars().take(120).collect::<String>(),
+            if err_tail.is_empty() { "(no stderr tail)".to_string() } else { err_tail.join(" | ") }
+        ));
+        return Err(anyhow!("ffmpeg failed to download the episode (exit {status}){tail}"));
     }
+    episode_log(&format!("attempt mode={} OK bytes={} url={}", mode.label(), last_bytes.get(), video.url.chars().take(120).collect::<String>()));
     if prog.cancel.load(AO::SeqCst) {
         return Err(anyhow!("cancelled"));
     }
@@ -551,28 +588,31 @@ pub fn download_episode(ffmpeg: &Path, video: &crate::source::VideoEntry, mdir: 
     // from scratch; -y overwrites. (Subtitle sidecars from the failed pass
     // stay in the folder and are refreshed below on success.)
     let _ = std::fs::remove_file(&out);
-    let first = run_episode_ffmpeg(ffmpeg, video, &out, prog, EpisodeCodecMode::Copy);
-    let r = match first {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            if prog.cancel.load(AO::SeqCst) {
-                Err(e)
-            } else {
-                // Stream copy died (corrupt audio packets from bad proxy
-                // segments are the usual cause: "Error applying bitstream
-                // filters … Invalid data"). Retry once decoding audio —
-                // the decoder drops garbage frames instead of aborting.
-                prog.done.store(0, AO::SeqCst);
-                prog.reset_bytes();
-                let _ = std::fs::remove_file(&out);
-                match run_episode_ffmpeg(ffmpeg, video, &out, prog, EpisodeCodecMode::AudioReencode) {
-                    Ok(()) => Ok(()),
-                    Err(_) => Err(e),
-                }
-            }
+    // Attempt ladder: stream copy (fast, lossless) → audio re-encode
+    // (survives corrupt AAC packets from bad proxy segments) → full
+    // re-encode (survives corrupt video packets too). Each attempt's error
+    // is kept and reported — discarding a retry's error (the old behaviour)
+    // hid exactly the evidence needed to tell "bad segment" from "dead URL".
+    let mut errors: Vec<String> = Vec::new();
+    let mut ok = false;
+    for mode in [EpisodeCodecMode::Copy, EpisodeCodecMode::AudioReencode, EpisodeCodecMode::FullReencode] {
+        if prog.cancel.load(AO::SeqCst) {
+            return Err(anyhow!("cancelled"));
         }
-    };
-    r?;
+        prog.done.store(0, AO::SeqCst);
+        prog.reset_bytes();
+        let _ = std::fs::remove_file(&out);
+        match run_episode_ffmpeg(ffmpeg, video, &out, prog, mode) {
+            Ok(()) => {
+                ok = true;
+                break;
+            }
+            Err(e) => errors.push(format!("[{}] {e}", mode.label())),
+        }
+    }
+    if !ok {
+        return Err(anyhow!("episode download failed on all attempts: {}", errors.join(" ;; ")));
+    }
     // Subtitle sidecars next to the video (Aniyomi downloads keep subs beside
     // the episode file so offline mpv picks them up by name/lang). Sent with
     // the video's headers + retries — header-less fetches 403 on gated CDNs
