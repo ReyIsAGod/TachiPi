@@ -379,18 +379,25 @@ pub fn download_episode(ffmpeg: &Path, video: &crate::source::VideoEntry, mdir: 
         return Ok(());
     }
     let mut cmd = std::process::Command::new(ffmpeg);
-    cmd.arg("-y").arg("-i").arg(&video.url);
+    cmd.arg("-y");
+    // Input options MUST precede `-i`: `-headers` (and stream-read args) placed
+    // after `-i` are silently ignored by ffmpeg, so header-gated CDNs 403'd
+    // every download while playback (mpv) worked. Headers go first, then the
+    // filtered extension stream args, then the input.
     for (k, v) in &video.headers {
         cmd.arg("-headers").arg(format!("{k}: {v}\r\n"));
     }
-    // Extension-supplied ffmpeg args (Aniyomi `ffmpegStreamArgs`), filtered:
-    // never let them override the input/output path or inject filters.
+    // Extension-supplied ffmpeg args (Aniyomi `ffmpegStreamArgs`/`ffmpegVideoArgs`), filtered:
+    // never let them override the input/output path or inject filters. These are
+    // INPUT-side too — `-c:s srt` etc. belong before `-i` here; output-only flags
+    // a source passed are still harmless no-ops before the input in ffmpeg.
     for (k, v) in crate::source::filter_ffmpeg_args(&video.ffmpeg_args) {
         cmd.arg(&k);
         if !v.is_empty() {
             cmd.arg(&v);
         }
     }
+    cmd.arg("-i").arg(&video.url);
     cmd.arg("-c").arg("copy").arg("-progress").arg("pipe:2").arg(&out);
     cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
     #[cfg(windows)]
@@ -418,12 +425,34 @@ pub fn download_episode(ffmpeg: &Path, video: &crate::source::VideoEntry, mdir: 
     // below bytes already written, so "120 / 300 MB" stays monotonic.
     let mut banner = String::new();
     let mut est_total: u64 = 0;
+    // Tail of ffmpeg's stderr (last error-ish lines) so a failed download
+    // reports WHY (403, invalid data, …) instead of a generic message.
+    let mut err_tail: Vec<String> = Vec::new();
     for line in reader.lines() {
         if prog.cancel.load(AO::SeqCst) {
             let _ = child.kill();
             return Err(anyhow!("cancelled"));
         }
         let Ok(line) = line else { break };
+        {
+            let t = line.trim();
+            let low = t.to_lowercase();
+            if !t.is_empty()
+                && (low.contains("http error")
+                    || low.contains("403")
+                    || low.contains("401")
+                    || low.contains("404")
+                    || low.contains("invalid data")
+                    || low.contains("could not")
+                    || low.contains("failed")
+                    || low.contains("error"))
+            {
+                err_tail.push(t.to_string());
+                if err_tail.len() > 6 {
+                    err_tail.remove(0);
+                }
+            }
+        }
         if duration_us <= 0.0 && banner.len() < 64 * 1024 {
             if !line.is_empty() {
                 banner.push_str(&line);
@@ -477,7 +506,10 @@ pub fn download_episode(ffmpeg: &Path, video: &crate::source::VideoEntry, mdir: 
     }
     let status = child.wait()?;
     if !status.success() {
-        return Err(anyhow!("ffmpeg failed to download the episode"));
+        if err_tail.is_empty() {
+            return Err(anyhow!("ffmpeg failed to download the episode (exit {status})"));
+        }
+        return Err(anyhow!("ffmpeg failed to download the episode (exit {status}): {}", err_tail.join(" | ")));
     }
     if prog.cancel.load(AO::SeqCst) {
         return Err(anyhow!("cancelled"));
