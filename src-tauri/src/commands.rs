@@ -235,42 +235,70 @@ pub fn novel_defaults(db: &Db) -> NovelReaderDto {
     }
 }
 
-pub fn chapter_dtos(state: &AppState, manga_id: i64, downloaded: &HashSet<i64>) -> Vec<ChapterDto> {
-    let db = state.db();
-    let chs = db.chapters(manga_id);
-    // Page counts for downloaded manga chapters (shown next to the
-    // chapter number): image entries on disk / in the .cbz. Text/video
-    // downloads yield 0 here and stay hidden (episodes show duration).
-    let mdir = db.manga(manga_id).and_then(|m| state.manga_dl_dir(&m));
-    let queue = state.dl_queue.lock().unwrap();
+pub fn chapter_dtos(state: &AppState, manga_id: i64) -> Vec<ChapterDto> {
+    // Order matters for speed (and deadlock-freedom): take the DB rows and
+    // a queue snapshot under BRIEF locks, drop both guards, and only then
+    // touch the filesystem. The previous version held the Db mutex AND the
+    // dl_queue mutex for the whole mapping while re-listing the series
+    // folder and every downloaded chapter folder/.cbz once per chapter —
+    // every other app command (library, read markers, save_chapters from
+    // the background refresh) queued behind it for seconds on a series
+    // with many downloads.
+    let (chs, manga) = {
+        let db = state.db();
+        (db.chapters(manga_id), db.manga(manga_id))
+    };
+    // job state, done, total, bytes_done, bytes_total, is_video_or_text
+    #[allow(clippy::type_complexity)]
+    let queue_by_chapter: HashMap<i64, (String, usize, usize, u64, u64, bool)> = {
+        let q = state.dl_queue.lock().unwrap();
+        q.iter()
+            .map(|j| {
+                (
+                    j.chapter_id,
+                    (
+                        j.state.clone(),
+                        j.prog.done.load(AO::SeqCst),
+                        j.prog.total.load(AO::SeqCst),
+                        j.prog.bytes_done.load(AO::SeqCst),
+                        j.prog.bytes_total.load(AO::SeqCst),
+                        j.src.is_video() || j.src.is_text(),
+                    ),
+                )
+            })
+            .collect()
+    };
+    // One listing of the series folder resolves every downloaded chapter
+    // (no locks held: manga_dl_dir may re-lock the Db on its fallback).
+    // Page counts (shown next to the chapter number; text/video yield 0)
+    // come from the stat-validated cache — see AppState::page_count_cached.
+    let downloaded_paths: HashMap<i64, PathBuf> = manga
+        .and_then(|m| state.manga_dl_dir(&m))
+        .map(|dir| {
+            let list: Vec<(i64, String, String)> = chs.iter().map(|c| (c.id, c.scanlator.clone(), c.name.clone())).collect();
+            downloads::downloaded_map(&dir, &list)
+        })
+        .unwrap_or_default();
     chs.iter()
         .map(|c| {
             let mut d = ChapterDto::from(c);
-            d.downloaded = downloaded.contains(&c.id);
-            if d.downloaded {
-                if let Some(mdir) = &mdir {
-                    if let Some(p) = downloads::find_chapter(mdir, &c.scanlator, &c.name) {
-                        d.page_count = downloads::local_pages(&p).map(|v| v.len() as i64).unwrap_or(0);
-                    }
-                }
+            if let Some(p) = downloaded_paths.get(&c.id) {
+                d.downloaded = true;
+                d.page_count = state.page_count_cached(p) as i64;
             }
-            if let Some(j) = queue.iter().find(|j| j.chapter_id == c.id) {
-                match j.state.as_str() {
+            if let Some((jstate, done, total, bd, bt, media)) = queue_by_chapter.get(&c.id) {
+                match jstate.as_str() {
                     "failed" => d.queued = Some("failed".into()),
                     "paused" => d.queued = Some("paused".into()),
                     "running" => {
                         // Anime + novels show MB; manga shows page counts.
-                        let done = j.prog.done.load(AO::SeqCst);
-                        let total = j.prog.total.load(AO::SeqCst);
-                        let bd = j.prog.bytes_done.load(AO::SeqCst);
-                        let bt = j.prog.bytes_total.load(AO::SeqCst);
-                        d.progress = Some(if j.src.is_video() || j.src.is_text() {
-                            if bd > 0 || bt > 0 {
-                                downloads::format_mb_progress(bd, bt)
+                        d.progress = Some(if *media {
+                            if *bd > 0 || *bt > 0 {
+                                downloads::format_mb_progress(*bd, *bt)
                             } else {
                                 "Preparing…".into()
                             }
-                        } else if total > 0 {
+                        } else if *total > 0 {
                             format!("{done}/{total}")
                         } else {
                             "Fetching pages…".into()
@@ -312,8 +340,12 @@ pub async fn get_manga(state: State<'_, Arc<S>>, id: i64) -> CmdResult<MangaPage
         let defaults = reader_defaults(&db);
         let ndefaults = novel_defaults(&db);
         drop(db);
-        let downloaded = st.downloaded_ids(id);
-        let chapters = chapter_dtos(&st, id, &downloaded);
+        let chapters = chapter_dtos(&st, id);
+        // Anime: backfill missing runtimes for downloaded episodes in the
+        // background (deduped per series; emits `episodes-updated`).
+        if m.source.starts_with("anime:") {
+            state::spawn_duration_backfill(st.clone(), id);
+        }
         Ok(MangaPageDto { manga: dto, chapters, defaults, novel_defaults: ndefaults })
     })
     .await
@@ -391,18 +423,34 @@ pub async fn refresh_manga(state: State<'_, Arc<S>>, id: i64, with_cover: bool) 
         let src = st.source(&m.source).ok_or_else(|| anyhow::anyhow!("source not available"))?;
         // Heal a dead/crashing key by title on both paths (the cover
         // download inside refresh_meta_title is best-effort).
-        let _ = with_cover;
         let (e, _) = logic::refresh_meta_title(&*src, &m.key, &m.title, m.cover.clone())?;
         apply_details(&st, id, &e)?;
         // Refresh chapters too (details refresh in the old app fetched
         // both) — best-effort: a crashing episode fetch (e.g. extension
         // "lateinit url" bug) must not fail the whole refresh or leave
         // the series page stuck; keep whatever episodes are already saved.
-        match src.chapters(&e.key) {
-            Ok(chs) => {
-                let _ = st.db().save_chapters(id, &chs);
+        // NOTE: frontend callers must NOT also call `fetch_chapters` for
+        // the same refresh — that doubled the network round-trip and the
+        // save_chapters merge on every series open (the healed-key path
+        // above also needs THIS fetch: a parallel fetch_chapters would
+        // still be using the dead key).
+        //
+        // Throttle: the server's fetchEpisodes mutation ALWAYS re-scrapes
+        // the full episode list from the extension (no server-side TTL),
+        // so a background refresh (with_cover=false, i.e. every series
+        // open) within 10 minutes of the last fetch would re-parse a
+        // 1,100-episode list for nothing. The manual Refresh button
+        // passes with_cover=true and always forces the fetch.
+        const CHAPTERS_MIN_REFETCH_SECS: i64 = 600;
+        let fetched_at = st.db().chapters_fetched_at(id);
+        let fresh = !with_cover && fetched_at > 0 && db::now() - fetched_at < CHAPTERS_MIN_REFETCH_SECS;
+        if !fresh {
+            match src.chapters(&e.key) {
+                Ok(chs) => {
+                    let _ = st.db().save_chapters(id, &chs);
+                }
+                Err(_) => {}
             }
-            Err(_) => {}
         }
         Ok(())
     })
@@ -504,10 +552,7 @@ pub async fn mark_all_read(state: State<'_, Arc<S>>, id: i64, read: bool) -> Cmd
 #[tauri::command]
 pub async fn get_chapters(state: State<'_, Arc<S>>, manga_id: i64) -> CmdResult<Vec<ChapterDto>> {
     let st = state.inner().clone();
-    run_blocking(move || {
-        let downloaded = st.downloaded_ids(manga_id);
-        Ok(chapter_dtos(&st, manga_id, &downloaded))
-    })
+    run_blocking(move || Ok(chapter_dtos(&st, manga_id)))
     .await
 }
 
@@ -519,8 +564,7 @@ pub async fn fetch_chapters(state: State<'_, Arc<S>>, manga_id: i64) -> CmdResul
         let src = st.source(&m.source).ok_or_else(|| anyhow::anyhow!("source not available"))?;
         let chs = src.chapters(&m.key)?;
         st.db().save_chapters(manga_id, &chs)?;
-        let downloaded = st.downloaded_ids(manga_id);
-        Ok(chapter_dtos(&st, manga_id, &downloaded))
+        Ok(chapter_dtos(&st, manga_id))
     })
     .await
 }

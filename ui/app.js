@@ -1799,7 +1799,17 @@ async function renderBrowse() {
     // await comics+LN+anime fetches just to open the tab.
     renderBrowse();
   });
-  $("#browse-reload", root).onclick = async () => { await loadSources(true); if (S.browseTab === "extensions") await loadExts(); renderBrowse(); };
+  $("#browse-reload", root).onclick = async () => {
+    if (S.browseTab === "extensions") {
+      const all = Promise.all([loadExts(), loadStores(), loadLnRepos(), loadLnPlugins(), loadAnimeRepos(), loadAnimeExts()]);
+      renderBrowse();
+      await all;
+      S.extLoaded = { comics: true, novels: true, anime: true };
+      renderBrowse();
+      return;
+    }
+    await loadSources(true); renderBrowse();
+  };
   const gq = $("#browse-global-q", root);
   if (gq) {
     // No clear button: typing a term + Enter/Search shows results, and
@@ -2166,7 +2176,13 @@ function reposHtml() {
 }
 function bindExtensions(root) {
   $("#ext-filter", root).oninput = debounce((e) => { S.extFilter = e.target.value; renderBrowse(); }, 180);
-  $("#ext-refresh", root)?.addEventListener("click", async () => { await Promise.all([loadExts(), loadStores(), loadLnRepos(), loadLnPlugins(), loadAnimeRepos(), loadAnimeExts()]); S.extLoaded = { comics: true, novels: true, anime: true }; renderBrowse(); });
+  $("#ext-refresh", root)?.addEventListener("click", async () => {
+    const all = Promise.all([loadExts(), loadStores(), loadLnRepos(), loadLnPlugins(), loadAnimeRepos(), loadAnimeExts()]);
+    renderBrowse(); // loaders' *Loading flags are set synchronously -> spinners show now
+    await all;
+    S.extLoaded = { comics: true, novels: true, anime: true };
+    renderBrowse();
+  });
   bindLnButtons(root);
   // root (#view-browse) persists across renders, so attaching the delegated
   // click handler here on every bindStacks N handlers — each click then
@@ -2179,11 +2195,17 @@ function bindExtensions(root) {
       const lang = tog.dataset.extToggle;
       const wasCollapsed = S.extCollapsed.has(lang);
       if (wasCollapsed) S.extCollapsed.delete(lang); else S.extCollapsed.add(lang);
-      renderBrowse();
       // First expand lazily loads just this kind's data (tab itself opened
-      // instantly with all groups collapsed — Todo.md slow-tab fix).
+      // instantly with all groups collapsed — Todo.md slow-tab fix). Start
+      // the fetch BEFORE rendering: the loaders set their *Loading flag
+      // synchronously, so this render shows the group's loading state
+      // (spinner) instead of a blank expanded group while it fetches.
       if (wasCollapsed && !(S.extLoaded && S.extLoaded[lang])) {
-        await loadExtGroup(lang);
+        const loaded = loadExtGroup(lang);
+        renderBrowse();
+        await loaded;
+        renderBrowse();
+      } else {
         renderBrowse();
       }
       return;
@@ -2525,18 +2547,19 @@ async function openManga(id) {
   renderManga();
   // background refresh (details + chapters), like the egui app
   // (background completion re-renders only the manga view, never the reader)
+  // refresh_manga fetches details AND chapters (with any healed key) in
+  // one backend pass; calling fetch_chapters alongside it (as before)
+  // doubled that network fetch + chapter merge on every open.
   Promise.allSettled([
     invoke("refresh_manga", { id, withCover: false }).catch(() => {}),
-    invoke("fetch_chapters", { mangaId: id }).catch(() => []),
-  ]).then(async ([det, chs]) => {
+  ]).then(async () => {
     // Never clobber state while the reader is open (e.g. jumped straight in
     // from a Library cover's continue-reading button).
     if (!S.manga || S.manga.id !== id || S.reader) return;
     try {
       const page = await invoke("get_manga", { id });
       S.manga = page.manga;
-      if (chs.status === "fulfilled" && Array.isArray(chs.value)) S.chapters = chs.value;
-      else S.chapters = page.chapters;
+      S.chapters = page.chapters;
       renderManga();
     } catch {}
   });
@@ -2719,7 +2742,9 @@ function bindMangaActions(unreadIdx) {
     S.mangaLoading = true; renderManga();
     try { await invoke("refresh_manga", { id: m.id, withCover: true }); }
     catch (e) { toast(String(e), { err: true }); }
-    try { S.chapters = (await invoke("fetch_chapters", { mangaId: m.id })) || S.chapters; } catch {}
+    // No fetch_chapters here: refresh_manga already fetched + saved the
+    // chapters; get_manga below returns them. (Was a second network
+    // fetch + chapter merge on every manual refresh.)
     const page = await invoke("get_manga", { id: m.id }).catch(() => null);
     if (page) { S.manga = page.manga; S.chapters = page.chapters; }
     S.mangaLoading = false; renderManga();
@@ -5904,6 +5929,12 @@ async function boot() {
         }
       }
     }
+  });
+  // Background runtime backfill for downloaded episodes finished: reload
+  // the open series page's chapter list so runtimes appear without a
+  // manual refresh (never while the reader/player is open).
+  await listen("episodes-updated", (p) => {
+    if (S.manga && !S.reader && p && S.manga.id === p.mangaId) refreshChapters();
   });
   await listen("import-progress", (p) => {
     S.importing = true;

@@ -172,32 +172,55 @@ fn listing(mdir: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Existing chapter dir or .cbz (case-insensitive, like Tachiyomi's findFile(.., true)).
-pub fn find_chapter(mdir: &Path, scanlator: &str, name: &str) -> Option<PathBuf> {
-    let files = listing(mdir);
+/// Lower-cased file name -> full path for every entry in `mdir`, from ONE
+/// directory read. The series page used to re-list the whole series folder
+/// (and re-lowercase every name) once per downloaded chapter via
+/// `find_chapter` — O(chapters x folder entries) per `get_manga` call,
+/// which is what made opening a heavily-downloaded series take seconds.
+pub fn listing_map(mdir: &Path) -> std::collections::HashMap<String, PathBuf> {
+    let mut map = std::collections::HashMap::new();
+    if let Ok(rd) = std::fs::read_dir(mdir) {
+        for e in rd.flatten() {
+            map.insert(e.file_name().to_string_lossy().to_lowercase(), e.path());
+        }
+    }
+    map
+}
+
+/// Existing chapter dir or .cbz (case-insensitive, like Tachiyomi's
+/// findFile(.., true)) resolved against a pre-built `listing_map` — no
+/// filesystem access.
+pub fn find_chapter_in(map: &std::collections::HashMap<String, PathBuf>, scanlator: &str, name: &str) -> Option<PathBuf> {
     for n in valid_chapter_names(scanlator, name) {
-        for cand in [n.clone(), format!("{n}.cbz")] {
-            if let Some(f) = files.iter().find(|f| f.to_lowercase() == cand.to_lowercase()) {
-                return Some(mdir.join(f));
-            }
+        let lower = n.to_lowercase();
+        if let Some(p) = map.get(&lower) {
+            return Some(p.clone());
+        }
+        if let Some(p) = map.get(&format!("{lower}.cbz")) {
+            return Some(p.clone());
         }
     }
     None
 }
 
-/// Which of the given (id, scanlator, name) chapters exist on disk. One directory read for all.
-pub fn downloaded_set(mdir: &Path, chapters: &[(i64, String, String)]) -> HashSet<i64> {
-    let files: HashSet<String> = listing(mdir).into_iter().map(|f| f.to_lowercase()).collect();
+/// Existing chapter dir or .cbz (case-insensitive, like Tachiyomi's findFile(.., true)).
+pub fn find_chapter(mdir: &Path, scanlator: &str, name: &str) -> Option<PathBuf> {
+    find_chapter_in(&listing_map(mdir), scanlator, name)
+}
+
+/// Which of the given (id, scanlator, name) chapters exist on disk, mapped
+/// to their paths. One directory read for all.
+pub fn downloaded_map(mdir: &Path, chapters: &[(i64, String, String)]) -> std::collections::HashMap<i64, PathBuf> {
+    let map = listing_map(mdir);
     chapters
         .iter()
-        .filter(|(_, s, n)| {
-            valid_chapter_names(s, n).iter().any(|x| {
-                let x = x.to_lowercase();
-                files.contains(&x) || files.contains(&format!("{x}.cbz"))
-            })
-        })
-        .map(|c| c.0)
+        .filter_map(|(id, s, n)| find_chapter_in(&map, s, n).map(|p| (*id, p)))
         .collect()
+}
+
+/// Which of the given (id, scanlator, name) chapters exist on disk. One directory read for all.
+pub fn downloaded_set(mdir: &Path, chapters: &[(i64, String, String)]) -> HashSet<i64> {
+    downloaded_map(mdir, chapters).into_keys().collect()
 }
 
 // ---------- text (light novel) + video (anime) chapter files ----------
@@ -418,6 +441,37 @@ fn episode_total_estimate(duration_us: f64, banner: &str) -> u64 {
         return 0;
     }
     ((duration_us / 1_000_000.0) * bps / 8.0) as u64
+}
+
+/// "00:24:27.08" → seconds, from an ffmpeg banner `Duration:` field. None
+/// for the `Duration: N/A` form and anything unparseable.
+fn parse_banner_duration_secs(banner: &str) -> Option<f64> {
+    let rest = banner.split("Duration:").nth(1)?;
+    // First token is the timestamp, followed by ", start: ..." in the banner.
+    let time = rest.trim().split_whitespace().next()?.trim_end_matches(',');
+    let mut parts = time.split(':');
+    let h: f64 = parts.next()?.parse().ok()?;
+    let m: f64 = parts.next()?.parse().ok()?;
+    let s: f64 = parts.next()?.parse().ok()?;
+    let secs = h * 3600.0 + m * 60.0 + s;
+    (secs > 0.0).then_some(secs)
+}
+
+/// Runtime of a local episode file, read from the container header via the
+/// ffmpeg input banner (`ffmpeg -i <file>` prints it and exits without
+/// decoding). Used to backfill runtimes for downloaded episodes that never
+/// got one stamped (synced from Android / downloaded by older builds) —
+/// streamed episodes have no duration anywhere in the source API
+/// (SEpisode/EpisodeType carry no duration field), so their runtime only
+/// exists once mpv has opened them.
+pub fn probe_duration(ffmpeg: &Path, file: &Path) -> Option<f64> {
+    let out = std::process::Command::new(ffmpeg)
+        .args(["-nostdin", "-i"])
+        .arg(file)
+        .output()
+        .ok()?;
+    let banner = String::from_utf8_lossy(&out.stderr);
+    parse_banner_duration_secs(&banner)
 }
 
 /// Which codec strategy one ffmpeg attempt uses. `Copy` is the fast path
@@ -730,16 +784,25 @@ pub struct OnDiskSeries {
     pub chapters: usize,
 }
 
-fn has_images(path: &Path) -> bool {
-    listing(path).iter().any(|n| is_image(n) && !n.ends_with(".part"))
-}
-
-fn has_text(path: &Path) -> bool {
-    path.join(TEXT_FILE).exists() && path.join(TEXT_FILE).metadata().map(|m| m.len() > 0).unwrap_or(false)
-}
-
-fn has_video(path: &Path) -> bool {
-    listing(path).iter().any(|n| is_video_file(n))
+/// One directory pass instead of three (`has_images` + `has_text` +
+/// `has_video` each listed the chapter folder — `scan_downloaded_series`
+/// runs this for every chapter of every series on disk).
+fn has_downloaded_content(path: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(path) else { return false };
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if is_image(name) && !name.ends_with(".part") {
+            return true;
+        }
+        if is_video_file(name) {
+            return true;
+        }
+        if name == TEXT_FILE && e.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+            return true;
+        }
+    }
+    false
 }
 
 /// A completed chapter on disk: an image folder with at least one page, a .cbz
@@ -751,7 +814,7 @@ fn is_downloaded_chapter(path: &Path) -> bool {
         return false;
     }
     if path.is_dir() {
-        has_images(path) || has_text(path) || has_video(path)
+        has_downloaded_content(path)
     } else {
         name.to_lowercase().ends_with(".cbz")
     }
@@ -794,8 +857,36 @@ pub fn delete_chapter(mdir: &Path, scanlator: &str, name: &str) -> Result<()> {
 }
 
 fn is_image(name: &str) -> bool {
-    let l = name.to_lowercase();
-    ["jpg", "jpeg", "png", "webp", "gif", "bmp", "avif"].iter().any(|e| l.ends_with(&format!(".{e}")))
+    // Extension check without lowercasing/allocating the whole name (this
+    // runs per entry in folder listings and zip central directories).
+    match name.rsplit_once('.') {
+        Some((_, ext)) => ["jpg", "jpeg", "png", "webp", "gif", "bmp", "avif"].iter().any(|e| ext.eq_ignore_ascii_case(e)),
+        None => false,
+    }
+}
+
+/// Number of page images in a downloaded chapter (folder or .cbz) WITHOUT
+/// building/sorting the page list — `local_pages` allocates a
+/// `file:`/`cbz:` string per page and natural-sorts only to be read for its
+/// length by the series page.
+pub fn page_count(path: &Path) -> usize {
+    if path.is_dir() {
+        let Ok(rd) = std::fs::read_dir(path) else { return 0 };
+        let mut n = 0;
+        for e in rd.flatten() {
+            let name = e.file_name();
+            if let Some(name) = name.to_str() {
+                if is_image(name) && !name.ends_with(".part") {
+                    n += 1;
+                }
+            }
+        }
+        n
+    } else {
+        let Ok(f) = std::fs::File::open(path) else { return 0 };
+        let Ok(ar) = zip::ZipArchive::new(f) else { return 0 };
+        ar.file_names().filter(|n| is_image(n)).count()
+    }
 }
 
 fn natural_cmp(a: &str, b: &str) -> Ordering {
@@ -1033,6 +1124,9 @@ mod tests {
         assert!((274_000_000..276_000_000).contains(&total), "total={total}");
         assert_eq!(parse_bitrate_bps("8 Mb/s"), 8_000_000.0);
         assert_eq!(parse_bitrate_bps("no bitrate here"), 0.0);
+        assert!((parse_banner_duration_secs(banner).unwrap() - 1467.08).abs() < 1e-9);
+        assert_eq!(parse_banner_duration_secs("Duration: N/A, start: 0.0"), None);
+        assert_eq!(parse_banner_duration_secs("no banner here"), None);
         assert_eq!(episode_total_estimate(0.0, banner), 0);
         assert_eq!(episode_total_estimate(dur_us, "Duration: 00:24:27.08"), 0);
     }
@@ -1094,6 +1188,46 @@ mod tests {
         assert!(!read_local(&pages[2]).unwrap().is_empty());
         delete_chapter(&mdir, "", "Ch.2").unwrap();
         assert!(!cbz.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn page_count_and_downloaded_map_match_old_paths() {
+        // The series-page fast path: one listing resolves every chapter,
+        // and page_count counts without building/sorting the page list.
+        let root = std::env::temp_dir().join(format!("tachipi-pagecount-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mdir = root.join("Series");
+        std::fs::create_dir_all(&mdir).unwrap();
+        let d = mdir.join(chapter_dir_name("Grp", "Ch.1", false));
+        std::fs::create_dir_all(&d).unwrap();
+        for p in 1..=3 {
+            std::fs::write(d.join(format!("{p:03}.JPG")), b"x").unwrap();
+        }
+        std::fs::write(d.join("notes.txt"), b"x").unwrap();
+        std::fs::write(d.join("004.jpg.part"), b"x").unwrap();
+        // A .cbz chapter next to the folder one.
+        {
+            use std::io::Write as _;
+            let f = std::fs::File::create(mdir.join("Ch.2.cbz")).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            for n in ["001.jpg", "002.png", "readme.txt"] {
+                zw.start_file(n, zip::write::SimpleFileOptions::default()).unwrap();
+                zw.write_all(b"x").unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let chapters = vec![(1i64, "Grp".to_string(), "Ch.1".to_string()), (2, "".to_string(), "Ch.2".to_string()), (3, "".to_string(), "Ch.3".to_string())];
+        let map = downloaded_map(&mdir, &chapters);
+        assert_eq!(map.len(), 2, "folder + cbz chapters resolve, missing one does not: {map:?}");
+        assert_eq!(page_count(&map[&1]), 3);
+        assert_eq!(page_count(&map[&1]), local_pages(&map[&1]).unwrap().len());
+        assert_eq!(page_count(&map[&2]), 2);
+        assert_eq!(page_count(&map[&2]), local_pages(&map[&2]).unwrap().len());
+        // Empty/novel-like folder yields 0.
+        let empty = mdir.join("Empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert_eq!(page_count(&empty), 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 

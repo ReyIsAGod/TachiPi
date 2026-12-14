@@ -217,29 +217,38 @@ fn chap_number_key(c: &Chapter) -> i64 {
 }
 
 fn norm_cmp_key(s: &str) -> String {
-    s.trim().to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
+    // Single pass (was trim+to_lowercase+split_whitespace-collect+join:
+    // several allocations per call, and identity matching calls this per
+    // comparison in O(n^2) loops — see save_chapters/heal_duplicate_chapters).
+    let mut out = String::with_capacity(s.len());
+    for w in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.extend(w.chars().flat_map(|c| c.to_lowercase()));
+    }
+    out
 }
 
 /// True when two chapter rows describe the same chapter: same scanlator
 /// (or one side blank) and either the same normalised name, or the same
 /// positive number with one name prefixing the other (short vs full-titled
 /// listings of the same chapter). Different scanlators stay distinct.
-fn chapter_identity_match(
-    a_name: &str, a_scan: &str, a_num: f64,
-    b_name: &str, b_scan: &str, b_num: f64,
+/// Same-chapter test over PRE-normalised (name, scanlator) keys: hot loops
+/// normalise each chapter ONCE (O(n) allocations) instead of 4x per
+/// comparison in their O(n^2) pairwise scans.
+fn chapter_identity_match_norm(
+    an: &str, ascan: &str, a_num: f64,
+    bn: &str, bscan: &str, b_num: f64,
 ) -> bool {
-    let an = norm_cmp_key(a_name);
-    let bn = norm_cmp_key(b_name);
-    let ascan = norm_cmp_key(a_scan);
-    let bscan = norm_cmp_key(b_scan);
     let scan_eq = ascan == bscan;
     let scan_compat = scan_eq || ascan.is_empty() || bscan.is_empty();
     if an == bn && scan_compat {
         return true;
     }
     if a_num > 0.0 && b_num > 0.0 && (a_num - b_num).abs() < f64::EPSILON && scan_eq {
-        let (short, long) = if an.len() <= bn.len() { (&an, &bn) } else { (&bn, &an) };
-        if !short.is_empty() && long.starts_with(short.as_str()) {
+        let (short, long) = if an.len() <= bn.len() { (an, bn) } else { (bn, an) };
+        if !short.is_empty() && long.starts_with(short) {
             return true;
         }
     }
@@ -990,6 +999,10 @@ impl Db {
         for (i, r) in rows.iter().enumerate() {
             by_manga.entry(r.1).or_default().push(i);
         }
+        // Normalised identity keys once per row (the pairwise loop below
+        // used to re-normalise 4 strings per comparison — startup heal
+        // over a large library was O(n^2) allocations).
+        let norms: Vec<(String, String)> = rows.iter().map(|r| (norm_cmp_key(&r.3), norm_cmp_key(&r.4))).collect();
         let score = |r: &(i64, i64, String, String, String, i64, i64, i64, i64, f64, i64)| -> (i64, i64, i64) {
             (r.6 + r.8 + if r.10 > 0 { 1 } else { 0 }, r.5, -r.0)
         };
@@ -1009,7 +1022,8 @@ impl Db {
             for a in 0..idxs.len() {
                 for b in (a + 1)..idxs.len() {
                     let (ra, rb) = (&rows[idxs[a]], &rows[idxs[b]]);
-                    if chapter_identity_match(&ra.3, &ra.4, ra.9, &rb.3, &rb.4, rb.9) {
+                    let (na, nb) = (&norms[idxs[a]], &norms[idxs[b]]);
+                    if chapter_identity_match_norm(&na.0, &na.1, ra.9, &nb.0, &nb.1, rb.9) {
                         let (x, y) = (find(&mut parent, idxs[a]), find(&mut parent, idxs[b]));
                         if x != y {
                             parent.insert(x, y);
@@ -1076,30 +1090,44 @@ impl Db {
         // chapter keys (e.g. Suwayomi refresh) and a plain upsert by
         // (manga_id,key) strands duplicates (Todo.md: Kagurabachi).
         let mut chs_dedup: Vec<ChapterEntry> = Vec::new();
+        // Normalised (name, scanlator) per deduped entry, computed once —
+        // this loop is O(n^2) comparisons and used to allocate 4
+        // normalised strings per comparison.
+        let mut dedup_norms: Vec<(String, String)> = Vec::new();
         for c in chs.iter() {
-            let dup = chs_dedup.iter().any(|d: &ChapterEntry| {
+            let cn = (norm_cmp_key(&c.name), norm_cmp_key(&c.scanlator));
+            let dup = chs_dedup.iter().zip(&dedup_norms).any(|(d, dn)| {
                 d.key == c.key
-                    || chapter_identity_match(&d.name, &d.scanlator, d.number, &c.name, &c.scanlator, c.number)
+                    || chapter_identity_match_norm(&dn.0, &dn.1, d.number, &cn.0, &cn.1, c.number)
             });
             if !dup {
                 chs_dedup.push(c.clone());
+                dedup_norms.push(cn);
             }
         }
         {
             use std::collections::HashSet as HS2;
             let incoming_keys: HS2<String> = chs_dedup.iter().map(|c| c.key.clone()).collect();
-            let mut existing: Vec<(i64, String, String, String, f64)> = {
+            // Existing rows with their normalised identity keys computed
+            // once (the two scans below are O(n) per incoming chapter and
+            // used to re-normalise 4 strings per comparison).
+            let mut existing: Vec<(i64, String, String, String, f64, (String, String))> = {
                 let mut st = tx.prepare("SELECT id,key,name,scanlator,number FROM chapter WHERE manga_id=?").expect("chapter select");
                 let rows = st.query_map([manga_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, f64>(4)?))).expect("chapter rows");
-                rows.filter_map(|r| r.ok()).collect()
+                rows.filter_map(|r| r.ok())
+                    .map(|(id, key, name, scan, num)| {
+                        let n = (norm_cmp_key(&name), norm_cmp_key(&scan));
+                        (id, key, name, scan, num, n)
+                    })
+                    .collect()
             };
             let mut claimed: HS2<i64> = HS2::new();
-            for c in &chs_dedup {
+            for (c, cn) in chs_dedup.iter().zip(&dedup_norms) {
                 let surv_idx = existing.iter().position(|r| r.1 == c.key).or_else(|| {
                     existing.iter().position(|r| {
                         !claimed.contains(&r.0)
                             && !incoming_keys.contains(&r.1)
-                            && chapter_identity_match(&r.2, &r.3, r.4, &c.name, &c.scanlator, c.number)
+                            && chapter_identity_match_norm(&r.5.0, &r.5.1, r.4, &cn.0, &cn.1, c.number)
                     })
                 });
                 let Some(si) = surv_idx else { continue };
@@ -1114,7 +1142,7 @@ impl Db {
                     .filter(|r| {
                         r.0 != surv_id
                             && !claimed.contains(&r.0)
-                            && chapter_identity_match(&r.2, &r.3, r.4, &c.name, &c.scanlator, c.number)
+                            && chapter_identity_match_norm(&r.5.0, &r.5.1, r.4, &cn.0, &cn.1, c.number)
                     })
                     .map(|r| r.0)
                     .collect();
@@ -1250,12 +1278,28 @@ impl Db {
             }
         }
         tx.commit()?;
+        // When this series' chapter/episode list was last fetched from the
+        // source (see refresh_manga's throttle: the server re-scrapes the
+        // full list on every fetchEpisodes call, which for a 1,100-episode
+        // series is seconds of extension parsing on every open).
+        let _ = self.0.execute(
+            "INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+            params![format!("chapters_fetched_at_{manga_id}"), t.to_string()],
+        );
         if stamp_seen {
             // Old rows (0) were backfilled by the migration above: stamp them so only
             // chapters first seen from now on can ever look "new".
             let _ = self.0.execute("UPDATE chapter SET first_seen=? WHERE first_seen=0", [t]);
         }
         Ok(())
+    }
+
+    /// Unix seconds when this series' chapters were last fetched from its
+    /// source (stamped by `save_chapters`); 0 = never / unknown.
+    pub fn chapters_fetched_at(&self, manga_id: i64) -> i64 {
+        self.setting(&format!("chapters_fetched_at_{manga_id}"))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
     }
 
     /// Chapter rows first seen after `since` (unix seconds), oldest last-seen first.

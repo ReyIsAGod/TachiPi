@@ -56,6 +56,19 @@ pub struct AppState {
     /// custom-scheme (`tachipi://`) <img> requests to the Rust handler, so
     /// covers/pages are served over plain loopback HTTP instead.
     pub image_base: Mutex<String>,
+    /// Downloaded-chapter page counts by path -> ((len, mtime), count).
+    /// Series-page DTOs ask for every downloaded chapter's count on every
+    /// `get_manga`/`get_chapters` call (several per open, plus one per
+    /// finished download); re-listing every chapter folder (or re-opening
+    /// every .cbz) each time is what made those calls take seconds on a
+    /// heavily-downloaded series. A stat validates the entry: a folder's
+    /// mtime changes when entries are added/removed/renamed (the only
+    /// events that change its image count), a .cbz's len+mtime change on
+    /// any rewrite. In-memory only, so a stale count never outlives a run.
+    pub page_count_cache: Mutex<std::collections::HashMap<PathBuf, ((u64, Option<std::time::SystemTime>), usize)>>,
+    /// Manga ids with a downloaded-episode duration backfill currently
+    /// running (see spawn_duration_backfill).
+    pub duration_backfill_inflight: Mutex<HashSet<i64>>,
 }
 
 pub fn default_downloads_dir() -> PathBuf {
@@ -117,6 +130,8 @@ impl AppState {
             hidden_unlocked: AtomicBool::new(false),
             app,
             image_base: Mutex::new(String::new()),
+            page_count_cache: Mutex::new(std::collections::HashMap::new()),
+            duration_backfill_inflight: Mutex::new(HashSet::new()),
         });
         state.spawn_image_server();
         // Very first launch ever (no setting recorded, no library yet, server
@@ -430,6 +445,84 @@ impl AppState {
         let list: Vec<(i64, String, String)> = chs.iter().map(|c| (c.id, c.scanlator.clone(), c.name.clone())).collect();
         downloads::downloaded_set(&dir, &list)
     }
+
+    /// Page count for a downloaded chapter path, served from
+    /// `page_count_cache` when the path's (len, mtime) is unchanged. The
+    /// cache lock is never held across the filesystem scan itself.
+    pub fn page_count_cached(&self, path: &std::path::Path) -> usize {
+        let Ok(md) = std::fs::metadata(path) else {
+            self.page_count_cache.lock().unwrap().remove(path);
+            return 0;
+        };
+        let key = (md.len(), md.modified().ok());
+        if let Some((cached_key, n)) = self.page_count_cache.lock().unwrap().get(path) {
+            if *cached_key == key {
+                return *n;
+            }
+        }
+        let n = downloads::page_count(path);
+        self.page_count_cache.lock().unwrap().insert(path.to_path_buf(), (key, n));
+        n
+    }
+}
+
+/// Backfill runtimes for DOWNLOADED episodes that have none stamped yet
+/// (downloaded by older builds, or synced from Android): probe each local
+/// video file's container header with ffmpeg and stamp `duration_secs`.
+/// Runs on its own thread (deduped per manga) so opening the series page
+/// never waits on it; emits `episodes-updated` when it stamped anything so
+/// the open series page re-renders with the runtimes. Streamed-only
+/// episodes are untouched — the source API carries no duration for them,
+/// so theirs is stamped by mpv the first time each is opened.
+pub fn spawn_duration_backfill(state: Arc<AppState>, manga_id: i64) {
+    {
+        let mut inflight = state.duration_backfill_inflight.lock().unwrap();
+        if !inflight.insert(manga_id) {
+            return;
+        }
+    }
+    std::thread::spawn(move || {
+        let done = |st: &AppState| {
+            st.duration_backfill_inflight.lock().unwrap().remove(&manga_id);
+        };
+        let Some(ffmpeg) = state.player.ffmpeg_binary() else { done(&state); return };
+        let (manga, chs) = {
+            let db = state.db();
+            (db.manga(manga_id), db.chapters(manga_id))
+        };
+        let Some(m) = manga else { done(&state); return };
+        let Some(dir) = state.manga_dl_dir(&m) else { done(&state); return };
+        let missing: Vec<&db::Chapter> = chs.iter().filter(|c| c.duration_secs <= 0).collect();
+        if missing.is_empty() {
+            done(&state);
+            return;
+        }
+        let list: Vec<(i64, String, String)> = missing.iter().map(|c| (c.id, c.scanlator.clone(), c.name.clone())).collect();
+        let paths = downloads::downloaded_map(&dir, &list);
+        let mut stamped = 0usize;
+        for c in &missing {
+            let Some(p) = paths.get(&c.id) else { continue };
+            let file = if p.is_dir() {
+                crate::downloads::local_video(p)
+            } else if p.extension().and_then(|e| e.to_str()).is_some_and(|e| crate::downloads::VIDEO_EXTS.iter().any(|x| e.eq_ignore_ascii_case(x))) {
+                Some(p.clone())
+            } else {
+                None
+            };
+            let Some(file) = file else { continue };
+            if let Some(secs) = crate::downloads::probe_duration(&ffmpeg, &file) {
+                if secs > 0.0 {
+                    state.db().set_episode_progress(c.id, 0, secs.round() as i64, false);
+                    stamped += 1;
+                }
+            }
+        }
+        done(&state);
+        if stamped > 0 {
+            use tauri::Emitter;
+            let _ = state.app.emit("episodes-updated", serde_json::json!({ "mangaId": manga_id }));
+        }
+    });
 }
 
 /// One job as the frontend sees it (Downloads tab + series-page rows):
