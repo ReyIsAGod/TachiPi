@@ -104,7 +104,6 @@ pub fn run() {
             commands::bulk_download,
             commands::get_reader_pages,
             commands::get_novel_chapter,
-            commands::get_episode_stream,
             commands::get_episode_streams,
             commands::get_hoster_videos,
             commands::set_episode_progress,

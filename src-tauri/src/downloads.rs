@@ -295,9 +295,9 @@ fn subtitle_ext(url: &str) -> String {
 /// Referer of the subtitle's own origin when the video carries none.
 /// Retries a few times on transient failures.
 fn fetch_subtitle_bytes(url: &str, headers: &[(String, String)]) -> Result<Vec<u8>> {
-    let mut cmd = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(10)).build()
-        .map_err(|e| anyhow!(e))?
-        .get(url);
+    static C: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    let client = C.get_or_init(|| reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(10)).build().expect("http client"));
+    let mut cmd = client.get(url);
     let mut sent_any = false;
     for (k, v) in headers {
         if !k.trim().is_empty() {
@@ -935,10 +935,33 @@ pub fn read_local(url: &str) -> Result<Vec<u8>> {
     }
     let rest = url.strip_prefix("cbz:").ok_or_else(|| anyhow!("not a local page"))?;
     let (zip_path, entry) = rest.split_once(SEP).ok_or_else(|| anyhow!("bad cbz page"))?;
-    let mut ar = zip::ZipArchive::new(std::fs::File::open(zip_path)?)?;
-    let mut f = ar.by_name(entry)?;
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf)?;
+    // Cache decompressed pages keyed by (zip path, entry), validated by the
+    // zip's (len, mtime): paging through a .cbz chapter re-opened and
+    // re-parsed the whole archive (and re-decompressed) for every page.
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CBZ_CACHE: OnceLock<Mutex<std::collections::HashMap<(String, String), ((u64, Option<std::time::SystemTime>), Arc<Vec<u8>>)>>> = OnceLock::new();
+    let cache = CBZ_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let stamp = std::fs::metadata(zip_path).map(|md| (md.len(), md.modified().ok())).unwrap_or((0, None));
+    let key = (zip_path.to_string(), entry.to_string());
+    if let Some((s, bytes)) = cache.lock().unwrap().get(&key) {
+        if *s == stamp {
+            return Ok((**bytes).clone());
+        }
+    }
+    let buf = {
+        let mut ar = zip::ZipArchive::new(std::fs::File::open(zip_path)?)?;
+        let mut f = ar.by_name(entry)?;
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf)?;
+        buf
+    };
+    {
+        let mut cache = cache.lock().unwrap();
+        if cache.len() > 256 {
+            cache.clear();
+        }
+        cache.insert(key, (stamp, Arc::new(buf.clone())));
+    }
     Ok(buf)
 }
 
@@ -957,7 +980,7 @@ fn image_ext(bytes: &[u8]) -> &'static str {
 /// in (so a single large page still moves the MB counter).
 fn fetch(url: &str, prog: Option<&Progress>) -> Result<Vec<u8>> {
     let mut last = anyhow!("no attempt");
-    for _ in 0..3 {
+    for try_idx in 0..3 {
         let attempt: Result<Vec<u8>> = (|| {
             let mut resp = client().get(url).send()?.error_for_status()?;
             if let (Some(p), Some(len)) = (prog, resp.content_length()) {
@@ -982,14 +1005,36 @@ fn fetch(url: &str, prog: Option<&Progress>) -> Result<Vec<u8>> {
             Ok(_) => last = anyhow!("empty image"),
             Err(e) => last = e,
         }
-        std::thread::sleep(std::time::Duration::from_millis(600));
+        if try_idx < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+        }
     }
     Err(last)
 }
 
-fn page_exists(dir: &Path, n: usize) -> bool {
-    let prefix = format!("{n:03}.");
-    listing(dir).iter().any(|f| f.starts_with(&prefix) && !f.ends_with(".part"))
+/// Snapshot of already-downloaded pages in a resume folder:
+/// page number -> byte length, from ONE directory read (the workers used
+/// to re-list the folder per page, twice per resumed page).
+fn resumed_pages(dir: &Path) -> std::collections::HashMap<usize, u64> {
+    let mut map = std::collections::HashMap::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.ends_with(".part") {
+                continue;
+            }
+            if let Some((num, _)) = name.split_once('.') {
+                if let Ok(n) = num.parse::<usize>() {
+                    if name.starts_with(&format!("{n:03}.")) {
+                        if let Ok(m) = e.metadata() {
+                            map.insert(n, m.len());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    map
 }
 
 /// Downloads one chapter into `<mdir>/<dirname>_tmp`, then renames it (or zips it to .cbz).
@@ -1007,6 +1052,7 @@ pub fn download_chapter(src: &dyn Source, mkey: &str, ckey: &str, mdir: &Path, d
     }
     let tmp = mdir.join(format!("{dirname}{TMP_SUFFIX}"));
     std::fs::create_dir_all(&tmp)?;
+    let resumed = resumed_pages(&tmp);
 
     let next = AtomicUsize::new(0);
     let err: Mutex<Option<String>> = Mutex::new(None);
@@ -1020,20 +1066,11 @@ pub fn download_chapter(src: &dyn Source, mkey: &str, ckey: &str, mdir: &Path, d
                 if i >= pages.len() {
                     break;
                 }
-                if page_exists(&tmp, i + 1) {
+                if let Some(len) = resumed.get(&(i + 1)) {
                     // Resumed page: count its on-disk bytes so the MB
                     // counter reflects what this job already has.
-                    if let Ok(dir_entries) = std::fs::read_dir(&tmp) {
-                        for e in dir_entries.flatten() {
-                            let n = e.file_name().to_string_lossy().to_string();
-                            if n.starts_with(&format!("{:03}.", i + 1)) && !n.ends_with(".part") {
-                                if let Ok(m) = e.metadata() {
-                                    prog.bytes_done.fetch_add(m.len(), AO::SeqCst);
-                                    prog.bytes_total.fetch_add(m.len(), AO::SeqCst);
-                                }
-                            }
-                        }
-                    }
+                    prog.bytes_done.fetch_add(*len, AO::SeqCst);
+                    prog.bytes_total.fetch_add(*len, AO::SeqCst);
                     prog.done.fetch_add(1, AO::SeqCst);
                     continue;
                 }

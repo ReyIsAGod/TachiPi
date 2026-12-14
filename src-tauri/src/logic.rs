@@ -124,14 +124,22 @@ pub fn refresh_meta_title(src: &dyn Source, key: &str, title: &str, current_cove
         }
     };
     if e.cover.is_none() {
-        e.cover = current_cover;
+        e.cover = current_cover.clone();
     }
     let mut cover_updated = false;
     if let Some(url) = e.cover.clone() {
-        if let Ok(resp) = crate::source::client().get(&url).send().and_then(|r| r.error_for_status()).and_then(|r| r.bytes()) {
-            if !resp.is_empty() {
-                covers::write(&url, &resp);
-                cover_updated = true;
+        // Skip the re-download when the resolved cover URL is the one we
+        // already stored AND its bytes are in the cache — refresh_meta_title
+        // runs on every series open, and Suwayomi thumbnail generation is
+        // a JVM round-trip even for an unchanged cover. A changed URL
+        // (e.g. healed key) or a cache miss still fetches.
+        let already_cached = current_cover.as_deref() == Some(url.as_str()) && covers::read(&url).is_some();
+        if !already_cached {
+            if let Ok(resp) = crate::source::client().get(&url).send().and_then(|r| r.error_for_status()).and_then(|r| r.bytes()) {
+                if !resp.is_empty() {
+                    covers::write(&url, &resp);
+                    cover_updated = true;
+                }
             }
         }
     }

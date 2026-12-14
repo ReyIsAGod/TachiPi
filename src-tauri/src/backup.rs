@@ -321,17 +321,26 @@ pub fn restore_backup(path: &Path) -> Result<String> {
     let mut counts = restore_tables(&db, t)?;
     let id_map: HashMap<i64, i64> = {
         // rebuild from the restored state via the same matching restore_tables used
+        // (two lookup maps built once — was a full all_manga() scan per row)
+        let live = db.all_manga();
+        let by_key: HashMap<(String, String), i64> = live.iter().map(|x| ((x.source.clone(), x.key.clone()), x.id)).collect();
+        let by_canon: HashMap<(String, String), i64> = live.iter().map(|x| (canonical_key(&x.source, &x.title), x.id)).collect();
         let mut m = HashMap::new();
         if let Some(rows) = t["manga"].as_array() {
             for r in rows {
-                if let Some(found) = db.all_manga().into_iter().find(|x| x.source == s(r, "source") && (x.key == s(r, "key") || canonical_key(&x.source, &x.title) == canonical_key(&s(r, "source"), &s(r, "title")))) {
-                    m.insert(i(r, "id"), found.id);
+                let found = by_key.get(&(s(r, "source"), s(r, "key"))).copied()
+                    .or_else(|| by_canon.get(&canonical_key(&s(r, "source"), &s(r, "title"))).copied());
+                if let Some(id) = found {
+                    m.insert(i(r, "id"), id);
                 }
             }
         }
         m
     };
     restore_rest(&db, t, &id_map);
+    // A restore can reintroduce duplicate rows: re-run the startup heals
+    // on next launch.
+    db.set_setting("heals_done_v1", "0");
     let cdir = crate::covers::dir();
     for idx in 0..ar.len() {
         let mut f = ar.by_index(idx)?;

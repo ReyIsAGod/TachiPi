@@ -34,6 +34,13 @@ pub struct LnServerManager {
     child: Arc<Mutex<Option<Child>>>,
     stop_requested: Arc<AtomicBool>,
     root: PathBuf,
+    // Status-keyed + 10s-TTL caches for node-binary resolution and the
+    // bearer token (both re-read/re-walked on every DTO build before).
+    node_cache: Arc<Mutex<Option<(Status, Instant, Option<PathBuf>)>>>,
+    token_cache: Arc<Mutex<Option<(Status, Instant, String)>>>,
+    // plugin_id -> site, TTL-cached (was a fresh DB connection + full
+    // ln_plugins scan per LN source construction).
+    plugin_site_cache: Arc<Mutex<Option<(Instant, std::collections::HashMap<String, String>)>>>,
 }
 
 fn set(status: &Arc<Mutex<Status>>, s: Status) {
@@ -59,7 +66,8 @@ fn node_asset_for(os: &str, arch: &str) -> Result<(&'static str, &'static str)> 
 }
 
 pub fn is_up(base: &str) -> bool {
-    let Ok(c) = reqwest::blocking::Client::builder().timeout(Duration::from_secs(2)).build() else { return false };
+    static C: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    let c = C.get_or_init(|| reqwest::blocking::Client::builder().timeout(Duration::from_secs(2)).build().expect("http client"));
     c.get(format!("{base}/health")).send().and_then(|r| r.text()).map(|t| t.contains("\"ok\":true")).unwrap_or(false)
 }
 
@@ -79,6 +87,9 @@ impl LnServerManager {
             child: Arc::new(Mutex::new(None)),
             stop_requested: Arc::new(AtomicBool::new(false)),
             root,
+            node_cache: Arc::new(Mutex::new(None)),
+            token_cache: Arc::new(Mutex::new(None)),
+            plugin_site_cache: Arc::new(Mutex::new(None)),
         };
         if m.installed() {
             *m.status.lock().unwrap() = Status::Stopped;
@@ -102,6 +113,19 @@ impl LnServerManager {
         self.root.join("ln-host.log")
     }
     pub fn node_binary(&self) -> Option<PathBuf> {
+        let st = self.status();
+        if let Some((s, at, v)) = &*self.node_cache.lock().unwrap() {
+            if *s == st && at.elapsed() < Duration::from_secs(10) {
+                return v.clone();
+            }
+        }
+        let v = self.node_binary_fresh();
+        if v.is_some() {
+            *self.node_cache.lock().unwrap() = Some((st, Instant::now(), v.clone()));
+        }
+        v
+    }
+    fn node_binary_fresh(&self) -> Option<PathBuf> {
         let name = if cfg!(windows) { "node.exe" } else { "node" };
         let direct = self.install_dir().join(name);
         if direct.exists() {
@@ -129,11 +153,40 @@ impl LnServerManager {
     pub fn installed(&self) -> bool {
         self.node_binary().is_some() && self.install_dir().join("host").join("server.js").exists()
     }
+    /// Installed plugin's site base (persisted at install time), TTL-cached.
+    pub fn plugin_site(&self, plugin_id: &str) -> String {
+        let fresh = self.plugin_site_cache.lock().unwrap().as_ref().is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(30));
+        if !fresh {
+            let mut map = std::collections::HashMap::new();
+            if let Ok(db) = crate::db::Db::open_existing() {
+                map = db.ln_plugins().into_iter().map(|(id, _, site, _, _, _, _, _)| (id, site)).collect();
+            }
+            *self.plugin_site_cache.lock().unwrap() = Some((Instant::now(), map));
+        }
+        self.plugin_site_cache
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|(_, m)| m.get(plugin_id).cloned())
+            .unwrap_or_default()
+    }
+
     pub fn token_file(&self) -> PathBuf {
         self.install_dir().join(".token")
     }
     /// Per-install bearer token (created on first install, kept across restarts).
     pub fn token(&self) -> String {
+        let st = self.status();
+        if let Some((s, at, v)) = &*self.token_cache.lock().unwrap() {
+            if *s == st && at.elapsed() < Duration::from_secs(10) {
+                return v.clone();
+            }
+        }
+        let v = self.token_fresh();
+        *self.token_cache.lock().unwrap() = Some((st, Instant::now(), v.clone()));
+        v
+    }
+    fn token_fresh(&self) -> String {
         let f = self.token_file();
         if let Ok(t) = fs::read_to_string(&f) {
             let t = t.trim().to_string();

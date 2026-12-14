@@ -3,7 +3,8 @@
 
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
-const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const ESC_MAP = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ESC_MAP[c]);
 /* No native autofill/history dropdowns anywhere in the app: WebView2
    remembers every typed value per input name and pops its suggestions
    back up when the field is clicked ("previous searches showing up" in
@@ -25,7 +26,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if (n.tagName === "INPUT" || n.tagName === "TEXTAREA") {
         n.setAttribute("autocomplete", "off"); n.setAttribute("autocorrect", "off");
         n.setAttribute("autocapitalize", "off"); n.setAttribute("spellcheck", "false");
-      } else suppressInputHistory(n);
+      } else if (!(n.closest && n.closest("#lib-body, #m-chapters, #dl-body"))) suppressInputHistory(n);
     }
   }).observe(document.documentElement, { childList: true, subtree: true });
 });
@@ -265,10 +266,22 @@ async function listen(event, fn) {
   if (!inTauri()) return () => {};
   return window.__TAURI__.event.listen(event, (e) => fn(e.payload));
 }
+const _imgUrlCache = new Map();
+// Webtoon page aspect ratios (page URL -> "w / h"), learned on first load
+// so re-rendered chapters reserve each image's height up front instead
+// of the column jumping around as lazy images arrive.
+const _pageAspect = new Map();
 const imgUrl = (url) => {
   if (!url) return "";
   const base = S.meta?.imageBase;
-  return base ? `${base}/img/${encodeURIComponent(url)}` : `tachipi://img/${encodeURIComponent(url)}`;
+  const key = `${base || ""}\u0001${url}`;
+  let out = _imgUrlCache.get(key);
+  if (!out) {
+    out = base ? `${base}/img/${encodeURIComponent(url)}` : `tachipi://img/${encodeURIComponent(url)}`;
+    if (_imgUrlCache.size > 4096) _imgUrlCache.clear();
+    _imgUrlCache.set(key, out);
+  }
+  return out;
 };
 const coverImg = (url, title) =>
   url
@@ -292,17 +305,16 @@ const S = {
   sortAsc: true,
   onlyUnread: false,
   updating: false,
-  refreshingMeta: false,
   importing: false,
   importProgress: null,
   history: [],
   recents: [],
-  stats: null,
   sources: [],
   sourcesLoading: false,
   sourceFilter: "",
   pinnedSources: new Set(),
   onlyPinnedSearch: false,
+  sourcesHideInLibrary: false,
   browseSearchQuery: "",
   browseSearchHits: null,
   browseSearching: false,
@@ -361,7 +373,6 @@ const S = {
   _sortRestored: false,
   reader: null,
   undoRemove: null,
-  filterOpen: false,
   customColors: { primary: "#141414", secondary: "#a3a3a3", tertiary: "#d4af37", iconVariant: "light" },
   defaultThemeMode: "dark",
   settingsQuery: "",
@@ -448,9 +459,7 @@ const ICON_PATHS = {
   arrowDown: '<path d="m20 12-1.41-1.41L13 16.17V4h-2v12.17l-5.58-5.59L4 12l8 8 8-8z"/>',
   arrowDropDown: '<path d="m7 10 5 5 5-5z"/>',
   delete: '<path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/>',
-  check: '<path d="M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/>',
   moreHoriz: '<path d="M6 10c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm12 0c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm-6 0c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z"/>',
-  dragVertical: '<path d="M7 15.5c0 .28.22.5.5.5s.5-.22.5-.5-.22-.5-.5-.5-.5.22-.5.5zm0-9C7 6.78 7.22 7 7.5 7S8 6.78 8 6.5 7.78 6 7.5 6 7 6.22 7 6.5zm0 4.5c0 .28.22.5.5.5s.5-.22.5-.5S7.78 10 7.5 10 7 10.22 7 10.5zM7 19c-.28 0-.5.22-.5.5s.22.5.5.5.5-.22.5-.5S7.78 19 7.5 19zm9-12.5c0-.28-.22-.5-.5-.5s-.5.22-.5.5.22.5.5.5.5-.22.5-.5zm0 4.5c0-.28-.22-.5-.5-.5s-.5.22-.5.5.22.5.5.5.5-.22.5-.5zm0 4.5c0-.28-.22-.5-.5-.5s-.5.22-.5.5.22.5.5.5.5-.22.5-.5zm0 4.5c0-.28-.22-.5-.5-.5s-.5.22-.5.5.22.5.5.5.5-.22.5-.5z"/>',
   // ≡ two horizontal lines: the universal "drag me" handle hint.
   dragHandle: '<path d="M3 8h18v2H3V8zm0 6h18v2H3v-2z"/>',
   // Material "location_on" (Apache-2.0): symmetric map pin. The previous
@@ -458,14 +467,12 @@ const ICON_PATHS = {
   // toggle now uses this clean teardrop. Filled = pinned.
   pin: '<path d="M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7zm0 9.5c-1.38 0-2.5-1.12-2.5-2.5S10.62 6.5 12 6.5s2.5 1.12 2.5 2.5-1.12 2.5-2.5 2.5z"/>',
   play: '<path d="M8 5v14l11-7z"/>',
-  radioButtonChecked: '<path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8zm0-13c-2.76 0-5 2.24-5 5s2.24 5 5 5 5-2.24 5-5-2.24-5-5-5z"/>',
   pause: '<path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/>',
   skipNext: '<path d="m6 18 8.5-6L6 6v12zM16 6v12h2V6h-2z"/>',
   skipPrevious: '<path d="M6 6h2v12H6zm3.5 6 8.5 6V6z"/>',
   fullscreen: '<path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/>',
   fullscreenExit: '<path d="M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z"/>',
   download: '<path d="M5 20h14v-2H5v2zM19 9h-4V3H9v6H5l7 7 7-7z"/>',
-  downloadDone: '<path d="M20.13 5.41 18.72 4l-9.19 9.19-4.25-4.24-1.41 1.41 5.66 5.66zM5 18h14v2H5z"/>',
 };
 const ICON_OUTLINES = {
   // Outlined location_on: same teardrop with the centre knocked out → "not pinned".
@@ -476,7 +483,6 @@ const ICON_OUTLINES = {
   visibilityOff: '<path d="M12 6a9.77 9.77 0 0 1 8.82 5.5 9.647 9.647 0 0 1-2.41 3.12l1.41 1.41c1.39-1.23 2.49-2.77 3.18-4.53C21.27 7.11 17 4 12 4c-1.27 0-2.49.2-3.64.57l1.65 1.65C10.66 6.09 11.32 6 12 6zm-1.07 1.14L13 9.21c.57.25 1.03.71 1.28 1.28l2.07 2.07c.08-.34.14-.7.14-1.07C16.5 9.01 14.48 7 12 7c-.37 0-.72.05-1.07.14zM2.01 3.87l2.68 2.68A11.738 11.738 0 0 0 1 11.5C2.73 15.89 7 19 12 19c1.52 0 2.98-.29 4.32-.82l3.42 3.42 1.41-1.41L3.42 2.45 2.01 3.87zm7.5 7.5 2.61 2.61c-.04.01-.08.02-.12.02a2.5 2.5 0 0 1-2.5-2.5c0-.05.01-.08.01-.13zm-3.4-3.4 1.75 1.75a4.6 4.6 0 0 0-.36 1.78 4.507 4.507 0 0 0 6.27 4.14l.98.98c-.88.24-1.8.38-2.75.38a9.77 9.77 0 0 1-8.82-5.5c.7-1.43 1.72-2.61 2.93-3.53z"/>',
   checkCircle: '<path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8zm4.59-12.42L10 14.17l-2.59-2.58L6 13l4 4 8-8z"/>',
   radioUnchecked: '<path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8z"/>',
-  downloadDone: '<path d="M5 18h14v2H5v-2zm4.6-2.7L5 10.7l2-1.9 2.6 2.6L17 4l2 2-9.4 9.3z"/>',
 };
 const ICON_PATHS2 = {
   refresh: '<path d="M17.65 6.35A7.958 7.958 0 0 0 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0 1 12 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/>',
@@ -486,30 +492,25 @@ const ICON_PATHS2 = {
   keyboard: '<path d="M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zm0 2v10h16V7H4zm2 2h2v2H6V9zm4 0h2v2h-2V9zm4 0h2v2h-2V9zm4 0h2v2h-2V9zM6 15h12v2H6v-2z"/>',
   book: '<path d="M18 2H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zM6 4h5v8l-2.5-1.5L6 12V4z"/>',
   errorOutline: '<path d="M11 15h2v2h-2zm0-8h2v6h-2zm.99-5C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zM12 20c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8z"/>',
-  warning: '<path d="M1 21h22L12 2 1 21zm12-3h-2v-2h2v2zm0-4h-2v-4h2v4z"/>',
   info: '<path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-6h2v6zm0-8h-2V7h2v2z"/>',
   checkCircle: '<path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z"/>',
-  cancel: '<path d="M12 2C6.47 2 2 6.47 2 12s4.47 10 10 10 10-4.47 10-10S17.53 2 12 2zm5 13.59L15.59 17 12 13.41 8.41 17 7 15.59 10.59 12 7 8.41 8.41 7 12 10.59 15.59 7 17 8.41 13.41 12 17 15.59z"/>',
   newReleases: '<path d="m23 12-2.44-2.78.34-3.68-3.61-.82-1.89-3.18L12 3 8.6 1.54 6.71 4.72l-3.61.81.34 3.68L1 12l2.44 2.78-.34 3.69 3.61.82 1.89 3.18L12 21l3.4 1.46 1.89-3.18 3.61-.82-.34-3.68L23 12zm-10 5h-2v-2h2v2zm0-4h-2V7h2v6z"/>',
   palette: '<path d="M12 2C6.49 2 2 6.49 2 12s4.49 10 10 10a2.5 2.5 0 0 0 2.5-2.5c0-.61-.23-1.2-.64-1.67a.528.528 0 0 1-.13-.33c0-.28.22-.5.5-.5H16c3.31 0 6-2.69 6-6 0-4.96-4.49-9-10-9zm5.5 11c-.83 0-1.5-.67-1.5-1.5s.67-1.5 1.5-1.5 1.5.67 1.5 1.5-.67 1.5-1.5 1.5zm-3-4c-.83 0-1.5-.67-1.5-1.5S13.67 6 14.5 6s1.5.67 1.5 1.5S15.33 9 14.5 9zM5 11.5c0-.83.67-1.5 1.5-1.5s1.5.67 1.5 1.5S7.33 13 6.5 13 5 12.33 5 11.5zm6-4c0 .83-.67 1.5-1.5 1.5S8 8.33 8 7.5 8.67 6 9.5 6s1.5.67 1.5 1.5z"/>',
   brightness6: '<path d="M20 15.31 23.31 12 20 8.69V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69zM12 18V6c3.31 0 6 2.69 6 6s-2.69 6-6 6z"/>',
   photoLibrary: '<path d="M22 16V4c0-1.1-.9-2-2-2H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2zm-11-4 2.03 2.71L16 11l4 5H8l3-4zM2 6v14c0 1.1.9 2 2 2h14v-2H4V6H2z"/>',
-  storage: '<path d="M2 20h20v-4H2v4zm2-3h2v2H4v-2zM2 4v4h20V4H2zm4 3H4V5h2v2zm-4 7h20v-4H2v4zm2-3h2v2H4v-2z"/>',
-  folder: '<path d="M10 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z"/>',
   folderOpen: '<path d="M20 6h-8l-2-2H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2zm0 12H4V8h16v10z"/>',
-  folderSpecial: '<path d="M20 6h-8l-2-2H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2zm-2.06 11L15 15.28 12.06 17l.78-3.33-2.59-2.24 3.41-.29L15 8l1.34 3.14 3.41.29-2.59 2.24.78 3.33z"/>',
   update: '<path d="M21 10.12h-6.78l2.74-2.82c-2.73-2.7-7.15-2.8-9.88-.1-2.73 2.71-2.73 7.08 0 9.79s7.15 2.71 9.88 0C18.32 15.65 19 14.08 19 12.1h2c0 1.98-.88 4.55-2.64 6.29-3.51 3.48-9.21 3.48-12.72 0-3.5-3.47-3.53-9.11-.02-12.58s9.14-3.47 12.65 0L21 3v7.12zM12.5 8v4.25l3.5 2.08-.72 1.21L11 13V8h1.5z"/>',
-  highQuality: '<path d="M19 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h14c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm-8 11H9.5v-2h-2v2H6V9h1.5v2.5h2V9H11v6zm7-1c0 .55-.45 1-1 1h-.75v1.5h-1.5V15H14c-.55 0-1-.45-1-1v-4c0-.55.45-1 1-1h3c.55 0 1 .45 1 1v4zm-3.5-.5h2v-3h-2v3z"/>',
   celebration: '<path d="m2 22 14-5-9-9zm12.53-9.47 5.59-5.59a1.25 1.25 0 0 1 1.77 0l.59.59 1.06-1.06-.59-.59a2.758 2.758 0 0 0-3.89 0l-5.59 5.59 1.06 1.06zm-4.47-5.65-.59.59 1.06 1.06.59-.59a2.758 2.758 0 0 0 0-3.89l-.59-.59-1.06 1.07.59.59c.48.48.48 1.28 0 1.76zm7 5-1.59 1.59 1.06 1.06 1.59-1.59a1.25 1.25 0 0 1 1.77 0l1.61 1.61 1.06-1.06-1.61-1.61a2.758 2.758 0 0 0-3.89 0zm-2-6-3.59 3.59 1.06 1.06 3.59-3.59a2.758 2.758 0 0 0 0-3.89l-1.59-1.59-1.06 1.06 1.59 1.59c.48.49.48 1.29 0 1.77z"/>',
-  link: '<path d="M3.9 12c0-1.71 1.39-3.1 3.1-3.1h4V7H7c-2.76 0-5 2.24-5 5s2.24 5 5 5h4v-1.9H7c-1.71 0-3.1-1.39-3.1-3.1zM8 13h8v-2H8v2zm9-6h-4v1.9h4c1.71 0 3.1 1.39 3.1 3.1s-1.39 3.1-3.1 3.1h-4V17h4c2.76 0 5-2.24 5-5s-2.24-5-5-5z"/>',
 };
 /* Single lookup: filled by default; {outline:true} selects the outlined twin
    where one exists. Names matching a sidebar tab reuse the sidebar glyphs. */
+const NAV_ALIAS = { libraryBooks: "library", clock: "recents", compass: "browse", chart: "stats" };
 function icon(name, opts = {}) {
-  const NAV_ALIAS = { libraryBooks: "library", clock: "recents", compass: "browse", chart: "stats" };
   const navKey = NAV_ICON_PATHS[name] ? name : NAV_ALIAS[name];
   if (navKey && NAV_ICON_PATHS[navKey]) return navIcon(navKey, !opts.outline, opts.cls || "ic");
-  const paths = ICON_OUTLINES[name] && opts.outline ? ICON_OUTLINES[name] : (ICON_PATHS[name] || ICON_PATHS2[name]);
+  // Fall back to the outlined twin when no filled glyph exists (e.g.
+  // radioUnchecked) instead of rendering nothing.
+  const paths = ICON_OUTLINES[name] && opts.outline ? ICON_OUTLINES[name] : (ICON_PATHS[name] || ICON_PATHS2[name] || ICON_OUTLINES[name]);
   if (!paths) return "";
   return `<svg class="${opts.cls || "ic"}" viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" aria-hidden="true">${paths}</svg>`;
 }
@@ -558,7 +559,6 @@ function toast(msg, opts = {}) {
 /* ---- theme ---- */
 const DEFAULT_CUSTOM_COLORS = { primary: "#141414", secondary: "#a3a3a3", tertiary: "#d4af37", iconVariant: "light" };
 const CUSTOM_TOKEN_KEYS = ["--bg", "--bg-2", "--panel", "--panel-2", "--border", "--text", "--accent", "--muted", "--faint", "--accent-2", "--gold-1", "--gold-2", "--gold-3", "--gold-deep", "--gold", "--gold-text", "--gold-soft", "--gold-nav-border", "--gold-nav-bar", "--gold-border", "--on-tertiary"];
-const DEFAULT_GOLD_STOPS = ["#f9e79f", "#f1d27a", "#d4af37", "#b8860b", "#f3d67b"];
 function customColors() {
   const c = S.customColors || {};
   return {
@@ -732,6 +732,14 @@ window.matchMedia("(prefers-color-scheme: light)").addEventListener?.("change", 
   const cur = S.settings?.theme || S.meta?.theme;
   if (!cur || cur === "system") applyTheme("system");
 });
+let _persistColorsTimer = null;
+function persistCustomColorsSoon() {
+  // Immediate visual preview, debounced IPC write (drag commits fire per
+  // pointermove; the trailing call persists the final colour).
+  if ((S.settings?.theme || "default") === "custom") { applyCustomScheme(); updateCustomSchemePreview(); }
+  if (_persistColorsTimer) clearTimeout(_persistColorsTimer);
+  _persistColorsTimer = setTimeout(() => { _persistColorsTimer = null; persistCustomColors(); }, 250);
+}
 async function persistCustomColors() {
   const c = customColors();
   S.customColors = c;
@@ -828,12 +836,17 @@ function openColorPop(anchor, role, label, commit) {
   };
   const dragger = (el, onMove) => (e) => {
     e.preventDefault(); e.stopPropagation();
+    let raf = 0;
     const move = (ev) => {
-      const r = el.getBoundingClientRect();
-      onMove(Math.max(0, Math.min(1, (ev.clientX - r.left) / (r.width || 1))), Math.max(0, Math.min(1, (ev.clientY - r.top) / (r.height || 1))));
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        const r = el.getBoundingClientRect();
+        onMove(Math.max(0, Math.min(1, (ev.clientX - r.left) / (r.width || 1))), Math.max(0, Math.min(1, (ev.clientY - r.top) / (r.height || 1))));
+      });
     };
     move(e);
-    const up = () => { document.removeEventListener("pointermove", move); document.removeEventListener("pointerup", up); };
+    const up = () => { document.removeEventListener("pointermove", move); document.removeEventListener("pointerup", up); if (raf) { cancelAnimationFrame(raf); raf = 0; } };
     document.addEventListener("pointermove", move);
     document.addEventListener("pointerup", up);
   };
@@ -1212,9 +1225,64 @@ function cardHtml(m, opts = {}) {
   </div>`;
 }
 function bindCards(root, items, onOpen, opts = {}) {
+  const byId = new Map();
+  for (const x of items) {
+    const k = x.id ?? x.mangaId;
+    if (!byId.has(k)) byId.set(k, x);
+  }
+  // Non-drag mode: ONE delegated handler set on the persistent root
+  // instead of ~10 listeners per card (recreated on every grid render).
+  // Semantics transplanted 1:1 from the per-card handlers below:
+  // dismiss/continue presses never arm or trigger card open, mouseup
+  // opens only when the press didn't move (<8px), click opens otherwise.
+  // Draggable (manual-sort) mode keeps the per-element bindings further
+  // down verbatim — HTML5 drag events don't delegate as faithfully.
+  if (!opts.draggable) {
+    let downAt = null;
+    root.onmousedown = (e) => {
+      if (e.target.closest("[data-dismiss]") || e.target.closest("[data-continue]")) { e.stopPropagation(); e.preventDefault(); return; }
+      downAt = { x: e.clientX, y: e.clientY };
+    };
+    root.onmouseup = (e) => {
+      if (e.target.closest("[data-dismiss]") || e.target.closest("[data-continue]")) { downAt = null; return; }
+      const el = e.target.closest(".card");
+      if (!el) { downAt = null; return; }
+      if (!downAt || el.classList.contains("dragging")) return;
+      const moved = Math.hypot(e.clientX - downAt.x, e.clientY - downAt.y);
+      downAt = null;
+      if (moved < 8) {
+        const item = byId.get(+el.dataset.id);
+        if (item) onOpen(item, el);
+      }
+    };
+    root.onclick = (e) => {
+      const dismissBtn = e.target.closest("[data-dismiss]");
+      if (dismissBtn) {
+        (async () => {
+          try { await invoke("recents_dismiss", { mangaId: +dismissBtn.dataset.dismiss, when: +dismissBtn.dataset.dismissWhen }); } catch {}
+          dismissBtn.closest(".card")?.remove();
+        })();
+        return;
+      }
+      const contBtn = e.target.closest("[data-continue]");
+      if (contBtn) {
+        const el = contBtn.closest(".card");
+        if (!el || el.classList.contains("dragging")) return;
+        const item = byId.get(+el.dataset.id);
+        if (!item) return;
+        const mid = item.id ?? item.mangaId;
+        if (opts.onContinue) opts.onContinue(item, el);
+        else continueReadingManga(mid);
+        return;
+      }
+      const el = e.target.closest(".card");
+      if (el && !el.classList.contains("dragging")) onOpen(byId.get(+el.dataset.id), el);
+    };
+    return;
+  }
   root.querySelectorAll(".card").forEach((el) => {
     const id = +el.dataset.id;
-    const item = items.find((x) => (x.id ?? x.mangaId) === id);
+    const item = byId.get(id);
     // Dismiss (Recents only): removes just this entry (backend-keyed by
     // its timestamp), never opens the card. Like Continue below, its
     // press must not arm the card's open/drag handlers.
@@ -1302,7 +1370,7 @@ const LIB_INVALIDATING_CMDS = new Set([
   "set_chapter_bookmark", "set_chapter_progress", "set_episode_progress",
   "set_favorite", "set_hidden", "set_library_order", "set_manga_audio_pref",
   "set_manga_auto_download", "set_manga_category", "set_manga_quality_pref",
-  "set_manga_reader", "set_novel_reader", "set_setting", "update_library",
+  "set_manga_reader", "set_novel_reader", "update_library",
 ]);
 async function refreshLibraryData(force = false) {
   // Cached after the first fetch: tab switches, back-navigation and
@@ -1663,10 +1731,11 @@ async function openCategoriesModal() {
 async function renderRecents() {
   const root = $("#view-recents");
   root.innerHTML = `<div class="view-head"><h1>Recents</h1><div class="spacer"></div><span class="spin-row"><span class="spinner"></span> </span></div>`;
-  S.recents = (await invoke("get_recents")) || [];
   // History merged in: recently-read series join the same cover-grid UI
   // as a fourth section (the old History tab's list rows are gone).
-  S.history = (await invoke("get_history")) || [];
+  [S.recents, S.history] = await Promise.all([invoke("get_recents"), invoke("get_history")]);
+  S.recents = S.recents || [];
+  S.history = S.history || [];
   const readItems = S.history.map((h) => ({ ...h, label: h.chapter, when: h.readAt }));
   const sections = [["new", `${icon("newReleases")} New chapters`], ["continue", `${icon("play")} Continue reading`], ["added", `${icon("libraryBooks")} Recently added`]];
   const readSection = readItems.length
@@ -1687,7 +1756,6 @@ async function renderStats() {
   const root = $("#view-stats");
   root.innerHTML = `<div class="view-head"><h1>Stats</h1><div class="spacer"></div><span class="spin-row"><span class="spinner"></span> </span></div>`;
   const s = (await invoke("get_stats")) || {};
-  S.stats = s;
   const pct = s.chaptersTotal > 0 ? Math.round((s.chaptersRead / s.chaptersTotal) * 100) : 0;
   const card = (num, lbl, gold = false) => `<div class="stat-card ${gold ? "gold" : ""}"><div class="num">${num}</div><div class="lbl">${lbl}</div></div>`;
   const C = 2 * Math.PI * 52;
@@ -1760,16 +1828,16 @@ async function renderBrowse() {
   }
   if (!S.sources.length && !S.sourcesLoading) await loadSources();
   if (S.curSource) return renderListing();
-  const langs = [...new Set(S.sources.map((s) => canonicalLang(s.lang)).filter((l) => l && l !== "all"))].sort();
+  const langs = S.browseTab === "sources" ? [...new Set(S.sources.map((s) => canonicalLang(s.lang)).filter((l) => l && l !== "all"))].sort() : [];
   const f = S.sourceFilter.trim().toLowerCase();
-  const list = S.sources.filter((s) =>
+  const list = S.browseTab === "sources" ? S.sources.filter((s) =>
     (S.srcLang === "*" || canonicalLang(s.lang) === canonicalLang(S.srcLang) || s.lang === "all" || s.lang === "local") &&
     (!f || s.name.toLowerCase().includes(f)))
     .sort((a, b) => {
       const pa = S.pinnedSources.has(a.id) ? 0 : 1;
       const pb = S.pinnedSources.has(b.id) ? 0 : 1;
       return pa - pb || a.name.localeCompare(b.name);
-    });
+    }) : [];
   root.innerHTML = `
     <div class="view-head browse-head-sticky"><h1>Browse</h1>
       <div class="seg" id="browse-seg">
@@ -1850,12 +1918,12 @@ async function renderBrowse() {
 function browseSearchHtml() {
   // No clear/back button any more: emptying the search box is what takes
   // the user back to the source list (see renderBrowse's input handler).
-  const hits = S.browseSearchHits || [];
+  const hits = (S.browseSearchHits || []).filter((h) => !S.sourcesHideInLibrary || !(h.entry && h.entry.inLibrary));
   if (!hits.length) {
-    return `<div class="empty"><div class="big">${icon("search", { cls: "ic ic-hero" })}</div><h3>No results</h3><p>${S.onlyPinnedSearch ? "No pinned source matched — pin more sources or turn off “only pinned” in Settings." : "Try a different term."} Clear the search box above to go back to sources.</p></div>`;
+    return `<div class="empty"><div class="big">${icon("search", { cls: "ic ic-hero" })}</div><h3>No results</h3><p>${S.sourcesHideInLibrary && (S.browseSearchHits || []).length ? "All matches are already in your library — turn off “Hide series already in library” in Settings to see them." : S.onlyPinnedSearch ? "No pinned source matched — pin more sources or turn off “only pinned” in Settings." : "Try a different term."} Clear the search box above to go back to sources.</p></div>`;
   }
   let last = "";
-  return `<div class="toolbar"><span class="subtitle">${hits.length} result(s)${S.onlyPinnedSearch ? " · pinned sources only" : ""} — clear the search box to go back to sources</span></div>
+  return `<div class="toolbar"><span class="subtitle">${hits.length} result(s)${S.onlyPinnedSearch ? " · pinned sources only" : ""}${S.sourcesHideInLibrary ? " · library series hidden" : ""} — clear the search box to go back to sources</span></div>
   <div class="list">${hits.map((h, i) => `
     ${h.sourceName !== last ? ((last = h.sourceName), `<div class="section-title" style="margin-top:14px">${esc(h.sourceName)}</div>`) : ""}
     <div class="row">
@@ -1912,7 +1980,12 @@ function sourcesHtml(list, langs, allSources) {
     ${groupsHtml || (S.sourcesLoading ? loadingBlockHtml() : `<p class="faint" style="padding:14px">No sources match.</p>`)}`;
 }
 function bindSources(root) {
-  $("#src-filter", root).oninput = debounce((e) => { S.sourceFilter = e.target.value; renderBrowse(); }, 180);
+  $("#src-filter", root).oninput = debounce(async (e) => {
+    S.sourceFilter = e.target.value;
+    await renderBrowse();
+    const el = $("#src-filter", root);
+    if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+  }, 180);
   bindSelectBtn($("#src-lang", root), async (v) => {
     S.srcLang = v;
     await invoke("set_setting", { key: "src_lang", value: S.srcLang });
@@ -2031,14 +2104,18 @@ function renderListing() {
 }
 function renderListingBody() {
   const host = $("#listing-body"); if (!host) return;
+  const results = S.sourcesHideInLibrary ? S.browseResults.filter((e) => !e.inLibrary) : S.browseResults;
   if (S.browseErr && !S.browseResults.length)
     host.innerHTML = `<div class="banner err"><div class="grow">Error: ${esc(S.browseErr)}</div><button class="btn small" id="listing-retry">Retry</button></div>`;
   else if (!S.browseResults.length && S.browseLoading)
     host.innerHTML = loadingBlockHtml("Loading from source…");
+  else if (!results.length && S.browseResults.length)
+    host.innerHTML = `<div class="empty"><div class="big">${navIcon("browse", false, "ic ic-hero")}</div><h3>No results</h3><p>All series on this page are already in your library — turn off “Hide series already in library” in Settings to see them.</p></div>
+      ${S.browseHasNext ? `<div style="text-align:center;margin-top:22px"><button class="btn" id="listing-more" ${S.browseLoading ? "disabled" : ""}>${S.browseLoading ? "Loading…" : "Load more"}</button></div>` : ""}`;
   else if (!S.browseResults.length)
     host.innerHTML = `<div class="empty"><div class="big">${navIcon("browse", false, "ic ic-hero")}</div><h3>No results</h3><p>Try a different search or mode.</p></div>`;
   else
-    host.innerHTML = `<div class="grid">${S.browseResults.map((e) => `
+    host.innerHTML = `<div class="grid">${results.map((e) => `
       <div class="card" data-key="${esc(e.key)}" data-title="${esc(e.title)}" title="${esc(e.title)}">
         <div class="cover-wrap">${coverImg(e.cover, e.title)}
           ${e.inLibrary ? `<span class="badge lib">${icon("checkCircle")} In library</span>` : ""}
@@ -2164,8 +2241,20 @@ function extensionsHtml() {
     <div id="ext-list">${groupsHtml}${!anyLoaded && !anyLoading ? `<p class="faint" style="padding:14px">Expand a group above to load its extensions, or press Refresh to load all.</p>` : ""}</div>
     <p class="hint" style="margin-top:14px">Once installed, an extension's sources appear under Browse → Sources. Extension repositories and server setup (extension server, light-novel host, anime engine and player installers) live in Settings → Extension servers.</p>`;
 }
+// Same repository can be registered under equivalent URL spellings
+// (trailing slash, index.min.json vs repo.json, case) — show it once.
+const repoKey = (url) => (url || "").trim().toLowerCase().replace(/\/+$/, "").replace(/\/index\.min\.json$/, "/repo.json");
+const dedupeRepos = (list) => {
+  const seen = new Set();
+  return (list || []).filter((r) => {
+    const k = repoKey(r.url);
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+};
 function reposHtml() {
-  const rows = S.stores.map((st) => `
+  const rows = dedupeRepos(S.stores).map((st) => `
     <div class="row"><div class="row-main"><strong>${esc(st.name)}</strong><div class="row-sub code">${esc(st.url)}</div></div>
     <button class="btn small danger" data-store-del="${esc(st.url)}">Remove</button></div>`).join("");
   return `<div class="list">${rows || `<p class="faint" style="padding:10px">No repositories yet — add one below.</p>`}</div>
@@ -2175,7 +2264,12 @@ function reposHtml() {
     <p class="faint small" style="margin-top:6px">Repositories are where extensions come from. Removing one also removes its extensions from the list.</p>`;
 }
 function bindExtensions(root) {
-  $("#ext-filter", root).oninput = debounce((e) => { S.extFilter = e.target.value; renderBrowse(); }, 180);
+  $("#ext-filter", root).oninput = debounce(async (e) => {
+    S.extFilter = e.target.value;
+    await renderBrowse();
+    const el = $("#ext-filter", root);
+    if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+  }, 180);
   $("#ext-refresh", root)?.addEventListener("click", async () => {
     const all = Promise.all([loadExts(), loadStores(), loadLnRepos(), loadLnPlugins(), loadAnimeRepos(), loadAnimeExts()]);
     renderBrowse(); // loaders' *Loading flags are set synchronously -> spinners show now
@@ -2372,8 +2466,8 @@ function downloadsBodyHtml() {
                   : `<div class="row-sub">${d.paused ? "Paused" : "Waiting…"}</div>`}
           </div>
           ${j.state === "failed" ? `<button class="btn small" data-dl-retry="${j.id}">Retry</button>` : ""}
-          ${j.state === "running" || j.state === "queued" ? `<button class="btn small" data-dl-pause="${j.id}" title="Pause this download">${icon("pause")} Pause</button>` : ""}
-          ${j.state === "paused" ? `<button class="btn small" data-dl-resume="${j.id}" title="Resume this download">${icon("play")} Resume</button>` : ""}
+          ${!(j.paused ?? (j.state === "paused")) && (j.state === "running" || j.state === "queued") ? `<button class="btn small" data-dl-pause="${j.id}" title="Pause this download">${icon("pause")} Pause</button>` : ""}
+          ${(j.paused ?? (j.state === "paused")) && j.state !== "failed" ? `<button class="btn small" data-dl-resume="${j.id}" title="Resume this download">${icon("play")} Resume</button>` : ""}
           <button class="btn small danger" data-dl-cancel="${j.id}">Cancel</button>
         </div>`).join("")}</div>`;
 }
@@ -2535,7 +2629,6 @@ async function openManga(id) {
     const page = await invoke("get_manga", { id });
     S.manga = page.manga; S.chapters = page.chapters; S.defaults = page.defaults; S.novelDefaults = page.novelDefaults;
     applySeriesSort(id);
-    if (S._chapterSortsLoaded) renderManga();
   } catch (e) {
     toast(String(e), { err: true });
     root.innerHTML = `<div class="empty"><div class="big">${icon("errorOutline", { outline: true, cls: "ic ic-hero" })}</div><h3>Couldn't load this series</h3><p>${esc(e)}</p><button class="btn" id="m-err-back">${icon("arrowBack")} Back</button></div>`;
@@ -2558,9 +2651,14 @@ async function openManga(id) {
     if (!S.manga || S.manga.id !== id || S.reader) return;
     try {
       const page = await invoke("get_manga", { id });
+      // Skip the full re-render when the background refresh changed
+      // nothing visible (same chapter states) — rebuilding 1,100 rows
+      // for an identical payload is pure flicker.
+      const sig = (chs) => (chs || []).map((c) => [c.id, c.read ? 1 : 0, c.bookmark ? 1 : 0, c.lastPage || 0, c.durationSecs || 0, c.downloaded ? 1 : 0, c.progressSecs || 0].join(":")).join(",");
+      const same = S.chapters.length === page.chapters.length && sig(S.chapters) === sig(page.chapters) && S.manga.title === page.manga.title && S.manga.favorite === page.manga.favorite;
       S.manga = page.manga;
       S.chapters = page.chapters;
-      renderManga();
+      if (!same) renderManga();
     } catch {}
   });
 }
@@ -2812,12 +2910,14 @@ function bindMangaActions(unreadIdx) {
   }
   $("#m-unhide", root)?.addEventListener("click", async () => {
     await invoke("set_hidden", { id: m.id, hidden: false });
+    S._hiddenLoaded = false;
     toast("Series unhidden — back in your Library");
     const page = await invoke("get_manga", { id: m.id }); S.manga = page.manga; S.chapters = page.chapters; renderManga();
     refreshLibraryData();
   });
   $("#m-hide", root)?.addEventListener("click", async () => {
     await invoke("set_hidden", { id: m.id, hidden: true });
+    S._hiddenLoaded = false;
     toast("Series hidden — find it in the Hidden section (downloads unchanged)");
     gotoTab(S.hiddenUnlocked ? "hidden" : "library");
   });
@@ -2925,13 +3025,19 @@ function patchChapterDlStates(jobs) {
     const cid = +cell.dataset.dlstate;
     const job = byChapter.get(cid);
     if (!job) return; // completion/cancel handled by the caller's refresh
+    // Effectively paused = per-job paused, or queued while the global
+    // pause is on (job.paused from the backend; older payloads may not
+    // carry it, so fall back to the state string).
+    const effectivelyPaused = job.paused ?? (job.state === "paused");
     const label = job.state === "failed"
       ? `<span class="tag" style="color:var(--bad);border:1px solid var(--bad)">Failed</span>`
-      : job.state === "running"
-        ? `<span class="faint small">${dlJobLabel(job)}</span>`
-        : job.state === "paused"
-          ? `<button type="button" class="btn small" data-dl-resume="${job.id}" title="Resume this download">${icon("play")} Paused</button>`
+      : effectivelyPaused
+        ? `<button type="button" class="btn small" data-dl-resume="${job.id}" title="Resume this download">${icon("play")} Resume</button>`
+        : job.state === "running"
+          ? `<span class="faint small">${dlJobLabel(job)}</span>`
           : `<span class="faint small">Queued</span>`;
+    // (Resume buttons patched in here are handled by the delegated
+    // click handler on #m-chapters in renderChapterList.)
     if (cell.innerHTML !== label) cell.innerHTML = label;
   });
 }
@@ -2990,76 +3096,94 @@ function renderChapterList() {
           ? `<span class="faint small">${esc(c.progress)}</span>`
           : c.queued === "failed"
             ? `<span class="tag" style="color:var(--bad);border:1px solid var(--bad)">Failed</span>`
-            : c.queued
-              ? `<span class="faint small">Queued</span>`
+            : c.queued === "paused" && c.dlJobId
+              ? `<button type="button" class="btn small" data-dl-resume="${c.dlJobId}" title="Resume this download">${icon("play")} Resume</button>`
+              : c.queued
+                ? `<span class="faint small">Queued</span>`
               : `<button class="btn small" data-dl="${c.id}" aria-label="Download">${icon("download")}</button>`}</span>
       <span class="faint small">${fmtDate(c.date)}</span>
       <button class="icon-btn" data-more="${i}" title="More">${icon("moreHoriz")}</button>
     </div>`).join("")}</div>`;
-  // Whole row opens the chapter/episode; the bookmark, download and
-  // more-options buttons keep their own actions (stopPropagation below).
-  host.querySelectorAll(".chapter-row[data-read]").forEach((row) => {
-    row.addEventListener("click", () => openReader(+row.dataset.read));
-    row.addEventListener("keydown", (e) => {
-      if (e.key !== "Enter" && e.key !== " ") return;
-      if (e.target !== row) return; // let button keys do their own thing
-      e.preventDefault();
-      openReader(+row.dataset.read);
-    });
-  });
-  host.querySelectorAll("[data-bm]").forEach((b) => b.addEventListener("click", async (e) => {
-    e.stopPropagation();
-    const ch = S.chapters.find((c) => c.id === +b.dataset.bm);
-    if (!ch) return;
-    await invoke("set_chapter_bookmark", { chapterId: ch.id, bookmark: !ch.bookmark });
-    ch.bookmark = !ch.bookmark; renderManga();
-  }));
-  // "Downloaded" pill (Todo.md): clicking it offers to delete the download.
-  host.querySelectorAll("[data-dl-pill]").forEach((b) => b.addEventListener("click", (e) => {
-    e.stopPropagation();
-    const chId = +b.dataset.dlPill;
-    const ch = S.chapters.find((x) => x.id === chId);
-    if (!ch) return;
-    openMenu(b, [
-      { label: `Delete download of “${ch.name}”`, icon: "delete", danger: true, onClick: async () => {
-        try { await invoke("delete_chapter_download", { mangaId: S.manga.id, chapterId: ch.id }); toast("Download deleted"); }
+  // Delegated handlers on the persistent host (was 6 querySelectorAll
+  // passes + 4-6 listeners per row on every render). Buttons keep their
+  // own actions; anything else on the row opens the chapter/episode.
+  // onclick/onkeydown *assignment* (not addEventListener) also covers
+  // buttons patchChapterDlStates injects between renders, and can never
+  // stack duplicates across re-renders.
+  host.onclick = (e) => {
+    const bm = e.target.closest("[data-bm]");
+    if (bm) {
+      (async () => {
+        const ch = S.chapters.find((c) => c.id === +bm.dataset.bm);
+        if (!ch) return;
+        await invoke("set_chapter_bookmark", { chapterId: ch.id, bookmark: !ch.bookmark });
+        ch.bookmark = !ch.bookmark; renderManga();
+      })();
+      return;
+    }
+    const pill = e.target.closest("[data-dl-pill]");
+    if (pill) {
+      const chId = +pill.dataset.dlPill;
+      const ch = S.chapters.find((x) => x.id === chId);
+      if (!ch) return;
+      openMenu(pill, [
+        { label: `Delete download of “${ch.name}”`, icon: "delete", danger: true, onClick: async () => {
+          try { await invoke("delete_chapter_download", { mangaId: S.manga.id, chapterId: ch.id }); toast("Download deleted"); }
+          catch (err) { toast(String(err), { err: true }); }
+          refreshChapters();
+        } },
+      ]);
+      return;
+    }
+    const resume = e.target.closest("[data-dl-resume]");
+    if (resume) {
+      (async () => {
+        try { await invoke("resume_download", { id: +resume.dataset.dlResume }); toast("Resumed"); }
         catch (err) { toast(String(err), { err: true }); }
         refreshChapters();
-      } },
-    ]);
-  }));
-  host.querySelectorAll("[data-dl-resume]").forEach((b) => b.addEventListener("click", async (e) => {
-    e.stopPropagation();
-    try { await invoke("resume_download", { id: +b.dataset.dlResume }); toast("Resumed"); }
-    catch (err) { toast(String(err), { err: true }); }
-    refreshChapters();
-  }));
-  host.querySelectorAll("[data-dl]").forEach((b) => b.addEventListener("click", async (e) => {
-    e.stopPropagation();
-    try { await invoke("queue_chapter_download", { mangaId: S.manga.id, chapterId: +b.dataset.dl }); toast("Queued"); }
-    catch (e) { toast(String(e), { err: true }); }
-    refreshChapters();
-  }));
-  host.querySelectorAll("[data-more]").forEach((b) => b.addEventListener("click", (e) => {
-    e.stopPropagation();
-    const i = +b.dataset.more; const c = S.chapters[i];
-    const items = [
-      { label: c.read ? "Mark as unread" : "Mark as read", icon: "checkCircle", outline: c.read, onClick: async () => { await invoke("mark_chapter_read", { chapterId: c.id, read: !c.read }); refreshChapters(true); } },
-      { label: c.bookmark ? "Remove bookmark" : "Bookmark", icon: "bookmark", outline: !c.bookmark, onClick: async () => { await invoke("set_chapter_bookmark", { chapterId: c.id, bookmark: !c.bookmark }); refreshChapters(true); } },
-      { label: "Mark previous as read", icon: "checkCircle", onClick: () => markPrevious(i, true) },
-      { label: "Mark previous as unread", icon: "radioUnchecked", onClick: () => markPrevious(i, false) },
-    ];
-    if (c.downloaded) {
-      items.push({ sep: true });
-      items.push({ label: "Delete download", icon: "delete", danger: true, onClick: async () => { await invoke("delete_chapter_download", { mangaId: S.manga.id, chapterId: c.id }); toast("Download deleted"); refreshChapters(); } });
+      })();
+      return;
     }
-    openMenu(b, items);
-    async function markPrevious(idx, read) {
-      const n = await invoke("mark_previous", { mangaId: S.manga.id, chapterIndex: idx, read });
-      toast(`Marked ${n} previous chapter(s) as ${read ? "read" : "unread"}`);
-      refreshChapters(true);
+    const dl = e.target.closest("[data-dl]");
+    if (dl) {
+      (async () => {
+        try { await invoke("queue_chapter_download", { mangaId: S.manga.id, chapterId: +dl.dataset.dl }); toast("Queued"); }
+        catch (err) { toast(String(err), { err: true }); }
+        refreshChapters();
+      })();
+      return;
     }
-  }));
+    const more = e.target.closest("[data-more]");
+    if (more) {
+      const i = +more.dataset.more; const c = S.chapters[i];
+      const items = [
+        { label: c.read ? "Mark as unread" : "Mark as read", icon: "checkCircle", outline: c.read, onClick: async () => { await invoke("mark_chapter_read", { chapterId: c.id, read: !c.read }); refreshChapters(true); } },
+        { label: c.bookmark ? "Remove bookmark" : "Bookmark", icon: "bookmark", outline: !c.bookmark, onClick: async () => { await invoke("set_chapter_bookmark", { chapterId: c.id, bookmark: !c.bookmark }); refreshChapters(true); } },
+        { label: "Mark previous as read", icon: "checkCircle", onClick: () => markPrevious(i, true) },
+        { label: "Mark previous as unread", icon: "radioUnchecked", onClick: () => markPrevious(i, false) },
+      ];
+      if (c.downloaded) {
+        items.push({ sep: true });
+        items.push({ label: "Delete download", icon: "delete", danger: true, onClick: async () => { await invoke("delete_chapter_download", { mangaId: S.manga.id, chapterId: c.id }); toast("Download deleted"); refreshChapters(); } });
+      }
+      openMenu(more, items);
+      async function markPrevious(idx, read) {
+        const n = await invoke("mark_previous", { mangaId: S.manga.id, chapterIndex: idx, read });
+        toast(`Marked ${n} previous chapter(s) as ${read ? "read" : "unread"}`);
+        refreshChapters(true);
+      }
+      return;
+    }
+    const row = e.target.closest(".chapter-row[data-read]");
+    if (row) openReader(+row.dataset.read);
+  };
+  host.onkeydown = (e) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    const row = e.target.closest?.(".chapter-row[data-read]");
+    if (!row || e.target !== row) return; // let button keys do their own thing
+    e.preventDefault();
+    openReader(+row.dataset.read);
+  };
 }
 
 
@@ -3197,7 +3321,6 @@ async function playHosterVideo(hoster, req, startSecs) {
   rd.curHoster = hoster.name;
   rd.curVideoUrl = video.url;
   rd.timestamps = video.timestamps || [];
-  rd.pickHoster = false;
   rd.loading = true;
   renderReader();
   const curPos = rd.playerState && Number.isFinite(Number(rd.playerState.timePos)) ? Number(rd.playerState.timePos) : (ch && ch.progressSecs) || 0;
@@ -3225,7 +3348,6 @@ async function loadReaderChapter(idx, lastPage = false) {
       const res = await invoke("get_novel_chapter", { mangaId: rd.mangaId, chapterId: ch.id });
       if (!S.reader || S.reader.reqId !== req) return;
       rd.html = (res && res.html) || "";
-      rd.downloaded = !!(res && res.downloaded);
       rd.loading = false;
       if (!rd.html) { rd.error = "This chapter has no text"; renderReader(); return; }
       renderReader();
@@ -3261,7 +3383,7 @@ async function loadReaderChapter(idx, lastPage = false) {
     rd.error = String(e); rd.loading = false; renderReader();
   }
 }
-function onNovelScroll() {
+function onNovelScroll(force = false) {
   const rd = S.reader; if (!rd || rd.kind !== "novel") return;
   const stage = $("#rd-stage"); if (!stage) return;
   const max = Math.max(1, stage.scrollHeight - stage.clientHeight);
@@ -3270,7 +3392,13 @@ function onNovelScroll() {
   const done = permille >= 980;
   rd.lastVisible = done ? 1 : 0;
   const ch = rd.chapters[rd.idx]; if (!ch) return;
-  invoke("set_chapter_progress", { chapterId: ch.id, page: permille, isRead: done, mangaId: rd.mangaId }).catch(() => {});
+  // Throttle the IPC/DB write during continuous scrolling (the bar/rd
+  // updates above stay per-tick); explicit saves (close/chapter change)
+  // pass force=true via readerSaveProgress.
+  if (force || !rd._novelSaveAt || Date.now() - rd._novelSaveAt >= 2000) {
+    rd._novelSaveAt = Date.now();
+    invoke("set_chapter_progress", { chapterId: ch.id, page: permille, isRead: done, mangaId: rd.mangaId }).catch(() => {});
+  }
   const bar = $(".reader-progressbar > div");
   if (bar) bar.style.width = `${Math.round((permille / 1000) * 100)}%`;
 }
@@ -3285,17 +3413,22 @@ function currentSpread() {
   const dual = rd.dual && rd.mode === "paged";
   return spreadF(n, cur, dual, (i) => rd.wide.get(i) === true);
 }
-function readerSaveProgress() {
+function readerSaveProgress(throttled = false) {
   const rd = S.reader; if (!rd) return;
   const ch = rd.chapters[rd.idx]; if (!ch) return;
-  if (rd.kind === "novel") { onNovelScroll(); return; }
+  if (rd.kind === "novel") { onNovelScroll(!throttled); return; }
   if (rd.kind === "anime") return; // episode progress saves via player events
+  if (throttled) {
+    const now = Date.now();
+    if (rd._progSaveAt && now - rd._progSaveAt < 2000) return;
+    rd._progSaveAt = now;
+  }
   const done = rd.pages.length > 0 && rd.lastVisible + 1 >= rd.pages.length;
   invoke("set_chapter_progress", {
     chapterId: ch.id, page: rd.page, isRead: done, mangaId: rd.mangaId,
   }).catch(() => {});
 }
-function saveReaderProgress() { readerSaveProgress(); }
+function saveReaderProgress(throttled = false) { readerSaveProgress(throttled); }
 function gotoChapter(newIdx, lastPage = false) {
   const rd = S.reader; if (!rd) return;
   if (newIdx < 0 || newIdx >= rd.chapters.length) return;
@@ -3395,7 +3528,7 @@ function renderReader() {
         : rd.error
           ? `<div class="reader-error"><div class="reader-error-ic">${icon("errorOutline", { outline: true, cls: "ic ic-hero" })}</div><span>${esc(rd.error)}</span><button class="btn" id="rd-retry">${icon("refresh")} Retry</button></div>`
           : rd.mode === "webtoon"
-            ? `<div class="webtoon-col" id="rd-webtoon">${rd.pages.map((p, i) => `<img loading="lazy" data-idx="${i}" src="${esc(imgUrl(p))}" alt="page ${i + 1}">`).join("")}
+            ? `<div class="webtoon-col" id="rd-webtoon">${rd.pages.map((p, i) => { const ar = _pageAspect.get(p); return `<img loading="lazy" data-idx="${i}" src="${esc(imgUrl(p))}"${ar ? ` style="aspect-ratio:${ar}"` : ""} alt="page ${i + 1}">`; }).join("")}
                <div style="margin-top:24px"><button class="btn" id="rd-next-btn" ${canNext ? "" : "disabled"}>Next chapter ${icon("play")}</button></div></div>`
             : `<div class="paged-wrap" id="rd-paged">
                  ${second
@@ -3469,15 +3602,30 @@ function bindReaderChrome(first, second) {
   });
   const stage = $("#rd-stage", root);
   if (rd.mode === "webtoon" && stage) {
+    // Learn/cache each page's aspect ratio as it loads (and apply the
+    // reserved box immediately for already-cached pages) so scroll
+    // positions stay stable while lazy images stream in.
+    $$(".webtoon-col img[data-idx]", stage).forEach((img) => {
+      const page = rd.pages[+img.dataset.idx];
+      const applyAr = () => {
+        if (img.naturalWidth > 0) {
+          const ar = `${img.naturalWidth} / ${img.naturalHeight}`;
+          _pageAspect.set(page, ar);
+          img.style.aspectRatio = ar;
+        }
+      };
+      if (img.complete && img.naturalWidth > 0) applyAr();
+      else img.addEventListener("load", applyAr, { once: true });
+    });
     stage.addEventListener("scroll", debounce(() => onWebtoonScroll(stage), 120), { passive: true });
     onWebtoonScroll(stage);
   }
   preloadAround();
 }
 function preloadAround() {
-  const rd = S.reader; if (!rd || !rd.pages.length) return;
+  const rd = S.reader; if (!rd || !rd.pages.length || rd.mode === "webtoon") return;
   const cur = rd.page;
-  for (let k = 0; k < 6; k++) {
+  for (let k = 1; k < 6; k++) {
     const i = cur + k;
     if (i < rd.pages.length) { const im = new Image(); im.src = imgUrl(rd.pages[i]); }
   }
@@ -3508,7 +3656,7 @@ function onWebtoonScroll(stage) {
     if (bar) bar.style.width = `${Math.round(((rd.lastVisible + 1) / rd.pages.length) * 100)}%`;
     const ind = $(".reader-page-ind");
     if (ind) ind.textContent = `${rd.page + 1}/${rd.pages.length}`;
-    if (changed) saveReaderProgress();
+    if (changed) saveReaderProgress(true);
   }
   if (rd.lastVisible === rd.pages.length - 1 && rd.page !== rd.pages.length - 1) {
     rd.page = rd.pages.length - 1; saveReaderProgress();
@@ -3680,12 +3828,6 @@ function bindSeekThumb(slider) {
 // windows (thumb popup or settings popover), or null.
 let _playerPopupEl = null;
 let _playerPopupCutoutSent = "";
-function playerVideoRect() {
-  const el = $("#player-host");
-  if (!el) return null;
-  const r = el.getBoundingClientRect();
-  return r.width > 0 && r.height > 0 ? r : null;
-}
 /* Clip `el`'s rect out of the native video windows so the HTML popup
    (already z-indexed above the video) is visible/clickable there.
    No element (or an element outside the window) restores the full
@@ -3883,7 +4025,6 @@ function patchPlayerChrome(rd) {
     b.addEventListener("click", () => invoke("player_seek", { secs: Number(activeTs.end || 0) }).catch(() => {}));
     $(".player-chrome")?.before(b);
   }
-  rd._plInSeg = !!activeTs;
   // Fullscreen slim bar: patch in place too (never a full re-render).
   const fsSeek = $("#fs-seek");
   if (fsSeek && document.activeElement !== fsSeek) {
@@ -4026,8 +4167,8 @@ function renderPlayerReader(root, rd) {
   const canPrev = rd.idx + 1 < rd.chapters.length;
   const canNext = rd.idx > 0;
   const ps = rd.playerState || {};
-  const pos = Number(ps.timePos ?? ps.progressSecs ?? ch.progressSecs ?? 0);
-  const dur = Number(ps.duration ?? ps.durationSecs ?? ch.durationSecs ?? 0);
+  const pos = Number(ps.timePos ?? ch.progressSecs ?? 0);
+  const dur = Number(ps.duration ?? ch.durationSecs ?? 0);
   const pct = dur > 0 ? Math.min(100, Math.round((pos / dur) * 100)) : 0;
   const installed = S.player?.installed;
   const installing = S.player?.state === "installing";
@@ -4197,9 +4338,14 @@ function openMetaSearch(term, sourceId) {
 /* ---- hidden ---- */
 async function renderHidden() {
   const root = $("#view-hidden");
-  const st = await invoke("hidden_status").catch(() => ({ hasPin: false, unlocked: false }));
-  S.hiddenHasPin = !!st.hasPin;
-  S.hiddenUnlocked = !!st.unlocked;
+  // Status/items are cached after first fetch (lock state is tracked
+  // locally by every mutation site); S._hiddenLoaded is invalidated by
+  // hide/unhide and sync merges. Was 2 IPCs per search keystroke-pause.
+  if (S.hiddenHasPin == null) {
+    const st = await invoke("hidden_status").catch(() => ({ hasPin: false, unlocked: false }));
+    S.hiddenHasPin = !!st.hasPin;
+    S.hiddenUnlocked = !!st.unlocked;
+  }
   if (!S.hiddenHasPin) {
     root.innerHTML = `
       <div class="view-head"><h1>Hidden</h1></div>
@@ -4250,7 +4396,10 @@ async function renderHidden() {
     $("#hd-pin", root).focus();
     return;
   }
-  S.hiddenItems = (await invoke("get_hidden").catch(() => [])) || [];
+  if (!S._hiddenLoaded) {
+    S.hiddenItems = (await invoke("get_hidden").catch(() => [])) || [];
+    S._hiddenLoaded = true;
+  }
   // Hidden behaves exactly like the Library (search by field, shelf filter,
   // unread-only pill, continue-reading) — the only difference is the lock.
   S.hiddenCat = (S.hiddenCat === undefined ? 0 : S.hiddenCat);
@@ -4274,8 +4423,9 @@ async function renderHidden() {
     ${shown.length === 0
       ? `<div class="empty"><div class="big">${icon("visibilityOff", { outline: true, cls: "ic ic-hero" })}</div><h3>Nothing hidden here</h3><p>${S.hiddenItems.length ? "No hidden series match this shelf/search." : "Open a series and press Hide to put it here."}</p></div>`
       : `<div class="grid">${shown.map((m) => cardHtml(m, { continueReading: true })).join("")}</div>`}`;
-  $("#hd-q", root).oninput = debounce((e) => { S.hiddenQuery = e.target.value; renderHidden(); }, 160);
-  bindSelectBtn($("#hd-q-field", root), (v) => { S.hiddenSearchField = v; renderHidden(); });
+  const refocusHdQ = () => { const el = $("#hd-q", root); if (el) { el.focus(); try { el.setSelectionRange(el.value.length, el.value.length); } catch {} } };
+  $("#hd-q", root).oninput = debounce(async (e) => { S.hiddenQuery = e.target.value; await renderHidden(); refocusHdQ(); }, 160);
+  bindSelectBtn($("#hd-q-field", root), async (v) => { S.hiddenSearchField = v; await renderHidden(); refocusHdQ(); });
   bindSelectBtn($("#hd-shelf", root), (v) => { S.hiddenCat = +v; renderHidden(); });
   $("#hd-unread", root).onclick = (e) => {
     S.hiddenUnread = !S.hiddenUnread;
@@ -4306,6 +4456,7 @@ const SETTINGS_SECTIONS = [
   { id: "reader", label: "Reader/Player defaults" },
   { id: "keybinds", label: "Keybinds" },
   { id: "advanced", label: "Advanced" },
+  { id: "trackers", label: "Trackers" },
   { id: "about", label: "About" },
 ];
 function settingsSectionsInDom(root) {
@@ -4355,19 +4506,25 @@ function buildSettingsNav(root) {
   if (!S._settingsScrollBound) {
     S._settingsScrollBound = true;
     const view = $("#view-settings");
+    let ticking = false;
     view.addEventListener("scroll", () => {
-      if (S.tab !== "settings" || S.manga || S.reader) return;
-      const sectionsNow = settingsSectionsInDom(document);
-      const top = view.getBoundingClientRect().top;
-      let current = "";
-      for (const sec of sectionsNow) {
-        if (sec.el.classList.contains("set-hidden")) continue;
-        if (sec.el.getBoundingClientRect().top <= top + 90) current = sec.id;
-      }
-      if (current && current !== S.settingsSection) {
-        S.settingsSection = current;
-        $$(".settings-nav-item", view).forEach((b) => b.classList.toggle("active", b.dataset.setNav === current));
-      }
+      if (ticking) return;
+      ticking = true;
+      requestAnimationFrame(() => {
+        ticking = false;
+        if (S.tab !== "settings" || S.manga || S.reader) return;
+        const sectionsNow = S._settingsSectionsCache || (S._settingsSectionsCache = settingsSectionsInDom(document));
+        const top = view.getBoundingClientRect().top;
+        let current = "";
+        for (const sec of sectionsNow) {
+          if (sec.el.classList.contains("set-hidden")) continue;
+          if (sec.el.getBoundingClientRect().top <= top + 90) current = sec.id;
+        }
+        if (current && current !== S.settingsSection) {
+          S.settingsSection = current;
+          $$(".settings-nav-item", view).forEach((b) => b.classList.toggle("active", b.dataset.setNav === current));
+        }
+      });
     }, { passive: true });
   }
 }
@@ -4375,12 +4532,13 @@ function iconForSection(id) {
   const map = {
     sidebar: "browse", server: "extension", lightnovels: "menuBook", anime: "play", browse: "public", sync: "sync",
     downloads: "download", hidden: "visibilityOff", appearance: "palette",
-    updates: "update", reader: "menuBook", keybinds: "keyboard", advanced: "extension", about: "info",
+    updates: "update", reader: "menuBook", keybinds: "keyboard", advanced: "extension", trackers: "label", about: "info",
   };
   const name = map[id];
   return name ? icon(name, id === "hidden" ? { outline: true } : {}) : "";
 }
 function applySettingsQuery(root, scrollFirst = true) {
+  S._settingsSectionsCache = null;
   const q = (S.settingsQuery || "").trim().toLowerCase();
   const sections = settingsSectionsInDom(root);
   let firstMatch = null;
@@ -4421,13 +4579,11 @@ async function renderSettings() {
   const navRows = S.navOrder.map((key, i) => {
     const t = TABS[key]; if (!t) return "";
     if (key === "hidden") return ""; // Hidden has no sidebar entry (see renderNav)
-    const hideable = key !== "settings" && key !== "hidden";
+    if (key === "settings") return ""; // Settings is pinned to the sidebar bottom — not reorderable/hideable here.
     return `<div class="nav-row" data-navrow="${key}" draggable="true">
       <span class="nav-grip" title="Drag to reorder" aria-label="Drag to reorder">${icon("dragHandle")}</span>
       <div class="grow"><span class="nav-icon">${navIcon(key, S.tab === key)}</span><span>${esc(t.label)}</span></div>
-      ${hideable
-        ? `<label class="chk"><input type="checkbox" data-navshow="${key}" ${S.navHidden.has(key) ? "" : "checked"}> Show</label>`
-        : `<span class="faint small" title="${key === "settings" ? "Settings cannot be hidden" : "Hidden can never be sidebar-hidden"}">always shown</span>`}
+      <label class="chk"><input type="checkbox" data-navshow="${key}" ${S.navHidden.has(key) ? "" : "checked"}> Show</label>
     </div>`;
   }).join("");
   const srv = S.server || {};
@@ -4463,24 +4619,28 @@ async function renderSettings() {
           <button class="${!s.manageServer ? "active" : ""}" data-manage="0">My own Suwayomi server</button>
         </div></div>
       <div id="set-server-body">${serverSettingsHtml(srv, s)}</div>
-      <div class="field" style="margin-top:12px"><label>Extension repositories</label></div>
-      <div id="set-repos">${reposHtml()}</div>
       <div class="section-title" id="set-sec-lightnovels" style="margin-top:26px">${icon("menuBook")} Light novels</div>
       <p class="hint">Light-novel plugins (LNReader JavaScript) run in a small Node sidecar this app downloads and manages — nothing is bundled in the installer; click Install below to download it (~30 MB) once. Plugins are third-party code running locally; they only get network + storage access inside their own folder.</p>
       <div id="set-ln-body">${lnSettingsHtml(S.lnServer || {}, s)}</div>
-      <div class="field" style="margin-top:12px"><label>Plugin repositories</label></div>
-      <div id="set-ln-repos">${lnReposHtml()}</div>
       <div class="section-title" id="set-sec-anime" style="margin-top:26px">${icon("play")} Anime</div>
       <p class="hint">Anime extensions are installed from Browse → Extensions and run on the managed extension server (the TachiPi fork, which hosts Aniyomi AnimeSource APKs). If you run your own upstream Suwayomi-Server instead, it is manga-only: installed anime sources wait (tagged “needs server”) until an anime-capable server is running. The mpv player and ffmpeg used for playback and episode downloads are downloaded on request below; nothing video-related is bundled.</p>
       <div id="set-eng-body">${engSettingsHtml(S.engine || {})}</div>
       <div id="set-player-body">${playerSettingsHtml(S.player || {})}</div>
-      <div class="field" style="margin-top:12px"><label>Anime extension repositories</label><span class="faint small">Aniyomi APK repositories (index.min.json). Installs happen in Browse → Extensions.</span></div>
+      <div class="section-title" style="margin-top:26px">Extension repositories</div>
+      <p class="hint">Where extensions come from, per kind. Removing a repository also removes its extensions from the list.</p>
+      <div class="field" style="margin-top:12px"><label>Comics</label></div>
+      <div id="set-repos">${reposHtml()}</div>
+      <div class="field" style="margin-top:12px"><label>Light novels</label></div>
+      <div id="set-ln-repos">${lnReposHtml()}</div>
+      <div class="field" style="margin-top:12px"><label>Anime</label><span class="faint small">Aniyomi APK repositories (index.min.json). Installs happen in Browse → Extensions.</span></div>
       <div id="set-anime-repos">${animeReposHtml()}</div>
     </div>
     <div class="set-section" data-set-section="browse" id="set-sec-browse"><h2>${icon("public")} Browse & search</h2>
-      <p class="hint">Pin sources on the Browse page (pin icon) to keep them at the top of the source list. Turn this on to only show global-search results from pinned sources.</p>
+      <p class="hint">Pin sources on the Browse page (pin icon) to keep them at the top of the source list. Turn this on to only show global-search results from pinned sources. “Hide series already in library” removes library series from Browse source listings and global search results.</p>
       <div class="field"><label class="chk"><input type="checkbox" id="set-only-pinned" ${S.onlyPinnedSearch ? "checked" : ""}> Only pinned sources in global search</label>
       <span class="faint small">${S.pinnedSources.size} pinned</span></div>
+      <div class="field"><label class="chk"><input type="checkbox" id="set-sources-hide-lib" ${S.sourcesHideInLibrary ? "checked" : ""}> Hide series already in library in Browse</label>
+      <span class="faint small">Applies to source listings and global search</span></div>
     </div>
     <div class="set-section" data-set-section="sync" id="set-sec-sync"><h2>${icon("sync")} Sync with other devices</h2>
       <p class="hint">TachiPi can run a built-in Syncthing engine in the background (downloaded once, about 15&nbsp;MB) and keep your downloads folder in sync with Android or another computer — no separate sync tool to install. It runs only while TachiPi is open, on this computer only.</p>
@@ -4491,7 +4651,6 @@ async function renderSettings() {
       </div>
     </div>`;
   $("#settings-tail", root).innerHTML = settingsTailHtml(s);
-  buildSettingsNav(root);
   applySettingsQuery(root, false);
   bindSettings(root);
   updateImportProgressUi();
@@ -4597,6 +4756,14 @@ function settingsTailHtml(s) {
         <button class="btn" id="set-clear-covers">${icon("photoLibrary")} Clear cover cache</button>
         <span class="faint small" id="set-covers-size">Size: ${((s.coversSize || 0) / 1048576).toFixed(1)} MB</span></div>
       <div class="field"><label></label><span class="code">${esc(s.coversDir || "")}</span></div>
+      <div class="field"><label>Backup</label>
+        <button class="btn" id="set-export">${icon("download")} Export backup…</button>
+        <button class="btn" id="set-restore">Restore backup…</button>
+        <span class="faint small">Whole library (series, chapters with progress, categories, reader settings, tracker links, settings and the cover cache) to one .zip. Downloaded chapter files aren't included — back up that folder separately. Backup files contain tracker tokens; keep them private.</span></div>
+    </div>
+    <div class="set-section" data-set-section="trackers" id="set-sec-trackers"><h2>${icon("label")} Trackers</h2>
+      <p class="hint">Link AniList, MyAnimeList or Kitsu with an access token (created at the service's developer settings; the app never sees your password). Linked series report reading progress to the service automatically — never lowering the remote count. Press the service's Check button to verify a token.</p>
+      ${TRACKER_SVCS.map(([svc, label]) => `<div class="field"><label>${label} token</label><input type="password" id="tok-${svc}" value="${esc((s.trackers && s.trackers[svc]) || "")}" placeholder="Access token" style="flex:1;max-width:380px"><button class="btn small" data-toktest="${svc}">Check</button></div>`).join("")}
     </div>
     <div class="set-section" data-set-section="about" id="set-sec-about"><h2>${icon("info")} About</h2>
       <div class="field"><label>TachiPi</label><span>${esc(S.meta?.version || "")}</span></div>
@@ -4744,7 +4911,7 @@ function playerSettingsHtml(pl) {
     <div class="field"><label>Log file</label><span class="code">${esc(pl.logPath || "")}</span></div>`;
 }
 function lnReposHtml() {
-  const rows = (S.lnRepos || []).map((r) => `
+  const rows = dedupeRepos(S.lnRepos).map((r) => `
     <div class="row"><div class="row-main"><div class="row-sub code">${esc(r.url)}</div></div>
     <label class="chk"><input type="checkbox" data-ln-repo-enabled="${esc(r.url)}" ${r.enabled ? "checked" : ""}> Enabled</label>
     <button class="btn small danger" data-ln-repo-del="${esc(r.url)}">Remove</button></div>`).join("");
@@ -4819,7 +4986,7 @@ function animeReposHtml() {
   // ticked (enabled) repositories serve extensions in Browse → Extensions.
   // A URL matching a known catalog entry gets its name/note shown;
   // every row here was added by the user and can be removed freely.
-  const rows = (S.animeRepos || []).map((r) => `
+  const rows = dedupeRepos(S.animeRepos).map((r) => `
     <div class="row"><div class="row-main"><strong>${esc(r.name || "Custom repository")}</strong>
       ${r.builtin ? ` <span class="tag lang">${r.url === "https://raw.githubusercontent.com/aniyomiorg/aniyomi-extensions/repo/index.min.json" ? "OFFICIAL" : "BUILT-IN"}</span>` : ""}
       ${r.note ? `<div class="row-sub">${esc(r.note)}</div>` : ""}
@@ -4843,25 +5010,25 @@ function bindAnimeRepoButtons(root) {
       if (host) { host.innerHTML = animeReposHtml(); bindAnimeRepoButtons(root); }
     }
   };
-  root.querySelectorAll("[data-anime-repo-del]").forEach((b) => b.addEventListener("click", async () => {
+  root.querySelectorAll("[data-anime-repo-del]").forEach((b) => bindOnce(b, "click", async () => {
     try { await invoke("anime_remove_repository", { url: b.dataset.animeRepoDel }); toast("Repository removed"); } catch (e) { toast(String(e), { err: true }); }
     await refresh();
-  }));
-  root.querySelectorAll("[data-anime-repo-enabled]").forEach((c) => c.addEventListener("change", async () => {
+  }, "anime-repo-del"));
+  root.querySelectorAll("[data-anime-repo-enabled]").forEach((c) => bindOnce(c, "change", async () => {
     try { await invoke("anime_set_repository_enabled", { url: c.dataset.animeRepoEnabled, enabled: c.checked }); }
     catch (e) { toast(String(e), { err: true }); c.checked = !c.checked; return; }
     await refresh();
-  }));
-  $("#anime-repo-add", root)?.addEventListener("click", async () => {
+  }, "anime-repo-enabled"));
+  bindOnce($("#anime-repo-add", root), "click", async () => {
     const url = $("#anime-repo-url", root)?.value.trim();
     if (!url) return;
     try { await invoke("anime_add_repository", { url }); toast("Repository added"); } catch (e) { toast(String(e), { err: true }); }
     await refresh();
-  });
+  }, "anime-repo-add");
 }
 function bindAnimeButtons(root) {
   bindAnimeRepoButtons(root);
-  root.querySelectorAll("[data-anime]").forEach((b) => b.addEventListener("click", async () => {
+  root.querySelectorAll("[data-anime]").forEach((b) => bindOnce(b, "click", async () => {
     const action = b.dataset.anime, pkg = b.dataset.pkg;
     const busyKey = extBusyKey(pkg, b.dataset.repo);
     S.animeBusy.add(busyKey); renderBrowse();
@@ -4885,7 +5052,7 @@ function bindAnimeButtons(root) {
     catch (e) { toast(plainExtensionError(e), { err: true }); }
     S.animeBusy.delete(busyKey);
     await loadAnimeExts(); await loadSources(true); renderBrowse();
-  }));
+  }, "anime-ext"));
 }
 function bindLnRepoButtons(root) {
   // Repo add/remove refreshes ONLY the repos host in Settings (never the
@@ -4900,45 +5067,46 @@ function bindLnRepoButtons(root) {
       if (host) { host.innerHTML = lnReposHtml(); bindLnRepoButtons(root); }
     }
   };
-  root.querySelectorAll("[data-ln-repo-del]").forEach((b) => b.addEventListener("click", async () => {
+  root.querySelectorAll("[data-ln-repo-del]").forEach((b) => bindOnce(b, "click", async () => {
     try { await invoke("ln_remove_repository", { url: b.dataset.lnRepoDel }); toast("Repository removed"); } catch (e) { toast(String(e), { err: true }); }
     await refresh();
-  }));
-  root.querySelectorAll("[data-ln-repo-enabled]").forEach((c) => c.addEventListener("change", async () => {
+  }, "ln-repo-del"));
+  root.querySelectorAll("[data-ln-repo-enabled]").forEach((c) => bindOnce(c, "change", async () => {
     await invoke("ln_set_repository_enabled", { url: c.dataset.lnRepoEnabled, enabled: c.checked }).catch(() => {});
     await loadLnPlugins();
     if (S.tab === "browse") renderBrowse();
-  }));
-  $("#ln-repo-add", root)?.addEventListener("click", async () => {
+  }, "ln-repo-enabled"));
+  bindOnce($("#ln-repo-add", root), "click", async () => {
     const url = $("#ln-repo-url", root)?.value.trim();
     if (!url) return;
     try { await invoke("ln_add_repository", { url }); toast("Repository added"); } catch (e) { toast(String(e), { err: true }); }
     await refresh();
-  });
+  }, "ln-repo-add");
 }
 function bindLnButtons(root) {
-  $("#set-ln-install", root)?.addEventListener("click", async () => { await invoke("ln_server_install"); toast("Setting up the light-novel server…"); });
-  $("#ln-setup", root)?.addEventListener("click", async () => { await invoke("ln_server_install"); toast("Setting up the light-novel server…"); });
-  $("#set-ln-start", root)?.addEventListener("click", async () => { await invoke("ln_server_start"); });
-  $("#ln-start", root)?.addEventListener("click", async () => { await invoke("ln_server_start"); });
-  $("#set-ln-stop", root)?.addEventListener("click", async () => { await invoke("ln_server_stop"); });
-  $("#set-ln-restart", root)?.addEventListener("click", async () => { await invoke("ln_server_restart"); });
-  $("#ln-refresh", root)?.addEventListener("click", async () => { await loadLnRepos(); await loadLnPlugins(); renderBrowse(); }); // (legacy id, kept harmless)
-  $("#set-player-install", root)?.addEventListener("click", async () => { await invoke("player_install"); toast("Installing the anime player…"); });
-  $("#set-eng-install", root)?.addEventListener("click", async () => { try { await invoke("server_install"); toast("Setting up the extension server…"); } catch (e) { toast(String(e), { err: true }); } });
-  $("#set-eng-start", root)?.addEventListener("click", async () => { try { await invoke("server_start"); } catch (e) { toast(String(e), { err: true }); } });
-  $("#set-eng-stop", root)?.addEventListener("click", async () => { try { await invoke("server_stop"); } catch (e) { toast(String(e), { err: true }); } });
-  $("#set-eng-restart", root)?.addEventListener("click", async () => { await invoke("server_restart"); });
-  $("#set-eng-webview", root)?.addEventListener("change", async (e) => {
+  // bindOnce everywhere: watcher ticks re-run this binder while only ONE
+  // settings body was replaced — controls on persistent nodes (novel
+  // font/leading/width, repo hosts) stacked a duplicate handler per tick.
+  const on = (sel, ev, key, fn) => bindOnce($(sel, root), ev, fn, key);
+  on("#set-ln-install", "click", "ln-install", async () => { await invoke("ln_server_install"); toast("Setting up the light-novel server…"); });
+  on("#set-ln-start", "click", "ln-start", async () => { await invoke("ln_server_start"); });
+  on("#set-ln-stop", "click", "ln-stop", async () => { await invoke("ln_server_stop"); });
+  on("#set-ln-restart", "click", "ln-restart", async () => { await invoke("ln_server_restart"); });
+  on("#set-player-install", "click", "player-install", async () => { await invoke("player_install"); toast("Installing the anime player…"); });
+  on("#set-eng-install", "click", "eng-install", async () => { try { await invoke("server_install"); toast("Setting up the extension server…"); } catch (e) { toast(String(e), { err: true }); } });
+  on("#set-eng-start", "click", "eng-start", async () => { try { await invoke("server_start"); } catch (e) { toast(String(e), { err: true }); } });
+  on("#set-eng-stop", "click", "eng-stop", async () => { try { await invoke("server_stop"); } catch (e) { toast(String(e), { err: true }); } });
+  on("#set-eng-restart", "click", "eng-restart", async () => { await invoke("server_restart"); });
+  on("#set-eng-webview", "change", "eng-webview", async (e) => {
     await invoke("set_engine_webview", { on: e.target.checked }).catch(() => {});
     if (S.engine) S.engine.webviewOn = e.target.checked;
     toast(e.target.checked ? "WebView extractors allowed" : "WebView extractors off");
   });
-  $("#set-novel-font", root)?.addEventListener("change", (e) => invoke("set_setting", { key: "novel_font_size", value: e.target.value }).catch(() => {}));
-  $("#set-novel-lh", root)?.addEventListener("change", (e) => invoke("set_setting", { key: "novel_line_height", value: e.target.value }).catch(() => {}));
-  $("#set-novel-width", root)?.addEventListener("change", (e) => invoke("set_setting", { key: "novel_width", value: e.target.value }).catch(() => {}));
+  on("#set-novel-font", "change", "novel-font", (e) => invoke("set_setting", { key: "novel_font_size", value: e.target.value }).catch(() => {}));
+  on("#set-novel-lh", "change", "novel-lh", (e) => invoke("set_setting", { key: "novel_line_height", value: e.target.value }).catch(() => {}));
+  on("#set-novel-width", "change", "novel-width", (e) => invoke("set_setting", { key: "novel_width", value: e.target.value }).catch(() => {}));
   bindLnRepoButtons(root);
-  root.querySelectorAll("[data-ln]").forEach((b) => b.addEventListener("click", async () => {
+  root.querySelectorAll("[data-ln]").forEach((b) => bindOnce(b, "click", async () => {
     const action = b.dataset.ln, pid = b.dataset.pid;
     const busyKey = extBusyKey(pid, b.dataset.repo);
     S.lnBusy.add(busyKey); renderBrowse();
@@ -4946,7 +5114,7 @@ function bindLnButtons(root) {
     catch (e) { toast(`Plugin action failed: ${e}`, { err: true }); }
     S.lnBusy.delete(busyKey);
     await loadLnPlugins(); await loadSources(true); renderBrowse();
-  }));
+  }, "ln-plugin"));
   bindAnimeButtons(root);
 }
 function hiddenPinSettingsHtml(s) {
@@ -5074,6 +5242,11 @@ function bindSettings(root) {
     toast("Sidebar reset");
   });
   $("#set-collapsed", root)?.addEventListener("change", (e) => setCollapsed(e.target.checked));
+  $("#set-sources-hide-lib", root)?.addEventListener("change", (e) => {
+    S.sourcesHideInLibrary = e.target.checked;
+    invoke("set_setting", { key: "sources_hide_in_library", value: S.sourcesHideInLibrary ? "1" : "0" }).catch(() => {});
+    toast(S.sourcesHideInLibrary ? "Library series hidden in Browse" : "Library series shown in Browse");
+  });
   $("#set-only-pinned", root)?.addEventListener("change", (e) => {
     S.onlyPinnedSearch = e.target.checked;
     persistPinnedSources();
@@ -5274,26 +5447,26 @@ function refreshKeybindRows(root) {
 function bindKeybindSettings(root) {
   capturingKeybind = capturingKeybind; // keep current capture across rebinds
   root.querySelectorAll("[data-kb-capture]").forEach((btn) => {
-    btn.addEventListener("click", () => {
+    bindOnce(btn, "click", () => {
       capturingKeybind = btn.dataset.kbCapture;
       refreshKeybindRows(root);
-    });
+    }, "kb-capture");
   });
   root.querySelectorAll("[data-kb-clear]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
+    bindOnce(btn, "click", async () => {
       const id = btn.dataset.kbClear;
       keybinds[id] = { key: "", ctrl: false, alt: false, meta: false };
       await persistKeybinds();
       toast(`${KEYBIND_ACTIONS.find((a) => a.id === id)?.label || id} unbound`);
       refreshKeybindRows(root);
-    });
+    }, "kb-clear");
   });
-  $("#set-kb-reset", root)?.addEventListener("click", async () => {
+  bindOnce($("#set-kb-reset", root), "click", async () => {
     keybinds = JSON.parse(JSON.stringify(DEFAULT_KEYBINDS));
     await persistKeybinds();
     toast("Keybinds reset to defaults");
     refreshKeybindRows(root);
-  });
+  }, "kb-reset");
 }
 function handleKeybindCapture(e) {
   if (!capturingKeybind) return false;
@@ -5320,6 +5493,41 @@ function updateKeybindTitles() {
   if (t) t.title = `Toggle sidebar (${formatBinding(keybinds.toggleSidebar)})`;
   const bm = $("#rd-bookmark");
   if (bm) bm.title = `Bookmark this chapter (${formatBinding(keybinds.bookmarkChapter)})`;
+}
+function bindHiddenPinSettings(root) {
+  bindOnce($("#hp-open", root), "click", () => gotoTab("hidden"), "hp-open");
+  bindOnce($("#hp-change", root), "click", async () => {
+    const cur = $("#hp-cur", root).value.trim();
+    const nw = $("#hp-new", root).value.trim();
+    const nw2 = $("#hp-new2", root).value.trim();
+    const msg = $("#hp-msg", root);
+    const err = (m) => { msg.textContent = m; msg.style.color = "var(--bad)"; };
+    const ok = (m) => { msg.textContent = m; msg.style.color = "var(--good)"; };
+    if (!(await invoke("verify_hidden_pin", { pin: cur }).catch(() => false))) return err("Current PIN is wrong.");
+    if (!nw) return err("New PIN must not be empty.");
+    if (nw !== nw2) return err("New PINs don't match.");
+    await invoke("set_hidden_pin", { pin: nw });
+    $("#hp-cur", root).value = ""; $("#hp-new", root).value = ""; $("#hp-new2", root).value = "";
+    ok("PIN changed.");
+    S.hiddenUnlocked = true;
+  }, "hp-change");
+  bindOnce($("#hp-remove", root), "click", async () => {
+    const cur = $("#hp-cur", root).value.trim();
+    const msg = $("#hp-msg", root);
+    const removed = await invoke("clear_hidden_pin", { currentPin: cur }).catch(() => false);
+    if (removed) {
+      msg.textContent = "PIN removed — the Hidden section is now open until you set a new PIN.";
+      msg.style.color = "var(--good)";
+      await invoke("lock_hidden").catch(() => {});
+      S.hiddenUnlocked = false; S.hiddenHasPin = false;
+      const host = $("#set-hidden-pin", root);
+      if (host) host.innerHTML = hiddenPinSettingsHtml(S.settings || {});
+      bindHiddenPinSettings(root);
+    } else {
+      msg.textContent = "Current PIN is wrong.";
+      msg.style.color = "var(--bad)";
+    }
+  }, "hp-remove");
 }
 function bindSettingsTail(root, set) {
   bindKeybindSettings(root);
@@ -5365,39 +5573,7 @@ function bindSettingsTail(root, set) {
     try { toast(await invoke("restore_backup", { path: p })); bootRefresh(); }
     catch (e) { toast(String(e), { err: true }); }
   });
-  $("#hp-open", root)?.addEventListener("click", () => gotoTab("hidden"));
-  $("#hp-change", root)?.addEventListener("click", async () => {
-    const cur = $("#hp-cur", root).value.trim();
-    const nw = $("#hp-new", root).value.trim();
-    const nw2 = $("#hp-new2", root).value.trim();
-    const msg = $("#hp-msg", root);
-    const err = (m) => { msg.textContent = m; msg.style.color = "var(--bad)"; };
-    const ok = (m) => { msg.textContent = m; msg.style.color = "var(--good)"; };
-    if (!(await invoke("verify_hidden_pin", { pin: cur }).catch(() => false))) return err("Current PIN is wrong.");
-    if (!nw) return err("New PIN must not be empty.");
-    if (nw !== nw2) return err("New PINs don't match.");
-    await invoke("set_hidden_pin", { pin: nw });
-    $("#hp-cur", root).value = ""; $("#hp-new", root).value = ""; $("#hp-new2", root).value = "";
-    ok("PIN changed.");
-    S.hiddenUnlocked = true;
-  });
-  $("#hp-remove", root)?.addEventListener("click", async () => {
-    const cur = $("#hp-cur", root).value.trim();
-    const msg = $("#hp-msg", root);
-    const removed = await invoke("clear_hidden_pin", { currentPin: cur }).catch(() => false);
-    if (removed) {
-      msg.textContent = "PIN removed — the Hidden section is now open until you set a new PIN.";
-      msg.style.color = "var(--good)";
-      await invoke("lock_hidden").catch(() => {});
-      S.hiddenUnlocked = false; S.hiddenHasPin = false;
-      const host = $("#set-hidden-pin", root);
-      if (host) host.innerHTML = hiddenPinSettingsHtml(S.settings || {});
-      bindSettingsTail(root, (k, v) => invoke("set_setting", { key: k, value: v }).catch(() => {}));
-    } else {
-      msg.textContent = "Current PIN is wrong.";
-      msg.style.color = "var(--bad)";
-    }
-  });
+  bindHiddenPinSettings(root);
   $("#set-theme", root)?.addEventListener("click", async (e) => {
     const b = e.target.closest("[data-theme]"); if (!b) return;
     const v = b.dataset.theme;
@@ -5463,7 +5639,7 @@ function bindSettingsTail(root, set) {
     const c = customColors();
     c[role] = hex;
     S.customColors = c;
-    persistCustomColors();
+    persistCustomColorsSoon();
   });
   $("#set-icon-variant", root)?.addEventListener("click", async (e) => {
     const b = e.target.closest("[data-icon-variant]"); if (!b) return;
@@ -5866,6 +6042,7 @@ async function boot() {
     // Background merge changed local data. RULE: no page ever re-renders
     // from a background event - the user sees fresh data on their next
     // navigation/click. Just refresh the cached library silently.
+    S._hiddenLoaded = false;
     refreshLibraryData(true).catch(() => {});
   });
   let lastDlSig = "";
@@ -5960,6 +6137,7 @@ async function boot() {
       S.pinnedSources = new Set(settings.pinnedSources.split(",").map((x) => x.trim()).filter(Boolean));
     }
     S.onlyPinnedSearch = !!settings.onlyPinnedSearch;
+    S.sourcesHideInLibrary = !!settings.sourcesHideInLibrary;
     S.customColors = parseCustomColorsSetting(settings.customColors);
     if (settings.defaultThemeMode === "light" || settings.defaultThemeMode === "dark") S.defaultThemeMode = settings.defaultThemeMode;
     if (settings.theme === "dark" || settings.theme === "light") S.defaultThemeMode = settings.theme;

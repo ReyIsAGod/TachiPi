@@ -161,10 +161,6 @@ function loadPlugins() {
   return { loaded, failed };
 }
 
-function pluginMeta(inst) {
-  return { id: inst.id || '', name: inst.name || '', site: inst.site || '', lang: inst.lang || 'en', version: inst.version || '', icon: inst.icon || '' };
-}
-
 function withTimeout(promise, ms) {
   return Promise.race([
     promise,
@@ -220,18 +216,6 @@ const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     if (url.pathname === '/health') return sendJson(res, 200, { ok: true, version: '1', plugins: plugins.size });
     if (!authorized(req)) return sendJson(res, 401, { error: { code: 'Unauthorized', message: 'bad token' } });
-    if (req.method === 'GET' && url.pathname === '/plugins') {
-      return sendJson(res, 200, { plugins: [...plugins.values()].map(pluginMeta) });
-    }
-    if (req.method === 'GET' && url.pathname === '/filters') {
-      // The plugin instance's declared filters (LNReader passes these as the
-      // `filters` argument to popularNovels; plugins read .value off them).
-      const id = url.searchParams.get('pluginId') || '';
-      const inst = plugins.get(id);
-      if (!inst) return sendJson(res, 404, { error: { code: 'NoSuchPlugin', message: "Plugin '" + id + "' is not loaded" } });
-      const filters = (inst && typeof inst.filters === 'object' && inst.filters) || {};
-      return sendJson(res, 200, { filters });
-    }
     if (req.method === 'POST' && url.pathname === '/plugins/reload') {
       novelCache.clear();
       const r = loadPlugins();

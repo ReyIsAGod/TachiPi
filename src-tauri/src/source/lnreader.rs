@@ -25,10 +25,16 @@ impl LnReader {
     }
 
     fn invoke(&self, method: &str, args: Value) -> Result<Value> {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(180))
-            .connect_timeout(Duration::from_secs(10))
-            .build()?;
+        // Shared client (was rebuilt per invoke — every LN browse/details/
+        // chapters call, and chapters paginates up to 20 invokes).
+        static C: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+        let client = C.get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(180))
+                .connect_timeout(Duration::from_secs(10))
+                .build()
+                .expect("http client")
+        });
         let mut req = client.post(format!("{}/invoke", self.base)).json(&serde_json::json!({
             "pluginId": self.plugin_id,
             "method": method,

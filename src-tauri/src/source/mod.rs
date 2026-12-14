@@ -117,24 +117,12 @@ pub trait Source: Send + Sync {
 
     // ---- video (anime) seam: anime sources override these ----
     // Mirrors Aniyomi's two-step extraction (lib 16+): an episode page lists
-    // hosters, each hoster resolves to playable videos. Legacy single-stream
-    // sources only override `episode_stream()`; the default `hosters()` wraps
-    // it as one eager `no_hoster_list` pseudo-hoster, like Aniyomi does.
+    // hosters, each hoster resolves to playable videos.
     fn is_video(&self) -> bool {
         false
     }
-    fn episode_stream(&self, _manga_key: &str, _chapter_key: &str) -> Result<VideoEntry> {
+    fn hosters(&self, _manga_key: &str, _chapter_key: &str) -> Result<Vec<HosterEntry>> {
         Err(anyhow::anyhow!("not a video source"))
-    }
-    fn hosters(&self, manga_key: &str, chapter_key: &str) -> Result<Vec<HosterEntry>> {
-        let v = self.episode_stream(manga_key, chapter_key)?;
-        Ok(vec![HosterEntry {
-            url: String::new(),
-            name: "no_hoster_list".into(),
-            internal_data: String::new(),
-            lazy: false,
-            videos: Some(vec![v]),
-        }])
     }
     /// Resolve one hoster's videos. `hoster.videos` already populated (eager
     /// hosters / `no_hoster_list`) short-circuits here.

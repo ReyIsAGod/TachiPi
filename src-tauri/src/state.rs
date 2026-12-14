@@ -33,6 +33,10 @@ pub struct DlJob {
     /// Per-job pause (Todo.md: each download its own pause button) —
     /// independent of the global `dl_paused` queue pause.
     pub user_paused: bool,
+    /// This job was explicitly resumed while the GLOBAL pause is on: the
+    /// pump may run it despite `dl_paused`. Cleared when a global pause
+    /// cancels it back to queued, and on global unpause/retry.
+    pub override_pause: bool,
 }
 
 pub struct AppState {
@@ -69,6 +73,10 @@ pub struct AppState {
     /// Manga ids with a downloaded-episode duration backfill currently
     /// running (see spawn_duration_backfill).
     pub duration_backfill_inflight: Mutex<HashSet<i64>>,
+    /// anime sid -> owning APK pkg (+ the lone installed pkg), TTL-cached:
+    /// resolution used to open a fresh DB connection and parse every
+    /// extension's sources JSON on every call.
+    pub ext_pkg_cache: Mutex<Option<(std::time::Instant, std::collections::HashMap<String, String>, Option<String>)>>,
 }
 
 pub fn default_downloads_dir() -> PathBuf {
@@ -132,6 +140,7 @@ impl AppState {
             image_base: Mutex::new(String::new()),
             page_count_cache: Mutex::new(std::collections::HashMap::new()),
             duration_backfill_inflight: Mutex::new(HashSet::new()),
+            ext_pkg_cache: Mutex::new(None),
         });
         state.spawn_image_server();
         // Very first launch ever (no setting recorded, no library yet, server
@@ -268,7 +277,17 @@ impl AppState {
         // and explains instead of erroring on click; the flag clears itself
         // once an anime-capable server runs. (Existing library rows and
         // delete-downloads resolve names via the saved `sources` table.)
-        let anime_host = self.server_ready() && Aniyomi::host_available(&self.base());
+        // ONE anime-sources query for both the `anime_host` flag below and
+        // the server-sources merge at the end (was: host_available probe +
+        // a second identical list_server_sources call).
+        let (server_sources, anime_host) = if self.server_ready() {
+            match Aniyomi::list_server_sources(&self.base()) {
+                Ok(s) => (s, true),
+                Err(_) => (Vec::new(), false),
+            }
+        } else {
+            (Vec::new(), false)
+        };
         {
             let db = self.db();
             for (pkg, _name, lang, _ver, _code, _apk, nsfw, _repo, sources_json) in db.anime_extensions() {
@@ -305,16 +324,14 @@ impl AppState {
         // which can differ from the repo-index id recorded at install time.
         // Dedupe by package — a server row replaces any local row for the
         // same pkg, keeping exactly the keys the server will accept.
-        if self.server_ready() {
-            if let Ok(s) = Aniyomi::list_server_sources(&self.base()) {
-                let server_pkgs: HashSet<&str> = s.iter().map(|i| i.ext_pkg.as_str()).filter(|p| !p.is_empty()).collect();
-                if !server_pkgs.is_empty() {
-                    v.retain(|x| !(x.id.starts_with("anime:") && server_pkgs.contains(x.ext_pkg.as_str())));
-                }
-                for info in s {
-                    if !v.iter().any(|x| x.id == info.id) {
-                        v.push(info);
-                    }
+        if !server_sources.is_empty() {
+            let server_pkgs: HashSet<&str> = server_sources.iter().map(|i| i.ext_pkg.as_str()).filter(|p| !p.is_empty()).collect();
+            if !server_pkgs.is_empty() {
+                v.retain(|x| !(x.id.starts_with("anime:") && server_pkgs.contains(x.ext_pkg.as_str())));
+            }
+            for info in server_sources {
+                if !v.iter().any(|x| x.id == info.id) {
+                    v.push(info);
                 }
             }
         }
@@ -366,9 +383,6 @@ pub fn sync_scope_view(state: &AppState) -> crate::models::SyncScopeView {
         })
         .collect();
     crate::models::SyncScopeView {
-        kind: scope.kind().to_string(),
-        extension: scope.extension().to_string(),
-        selected: scope.selected(),
         sources,
         selected_names,
     }
@@ -382,7 +396,7 @@ impl AppState {
             let guard = self.sources.lock().unwrap();
             guard.iter().find(|s| s.id == id).cloned()
         };
-        live.or_else(|| self.db().source_info(id).map(|(name, lang)| SourceInfo { id: id.into(), name, lang, latest: true, nsfw: false, ext_pkg: ext_pkg_for_source(id), needs_server: id.starts_with("anime:") }))
+        live.or_else(|| self.db().source_info(id).map(|(name, lang)| SourceInfo { id: id.into(), name, lang, latest: true, nsfw: false, ext_pkg: self.ext_pkg_for_source(id), needs_server: id.starts_with("anime:") }))
             .or_else(|| {
                 if id == "mangadex" {
                     Some(SourceInfo { id: id.into(), name: "MangaDex".into(), lang: "en".into(), latest: true, nsfw: false, ext_pkg: String::new(), needs_server: false })
@@ -393,8 +407,17 @@ impl AppState {
     }
 
     pub fn source_display_name_with(&self, db: &Db, id: &str) -> String {
-        let live = self.sources.lock().unwrap().clone();
-        resolve_source_name(&live, db, id)
+        // Clone at most the ONE matching entry (was: whole sources Vec per
+        // call, per get_manga). The scoped guard drops before resolve runs
+        // its db fallback, same as source_info above.
+        let live_one = {
+            let guard = self.sources.lock().unwrap();
+            guard.iter().find(|s| s.id == id).cloned().map(|s| vec![s])
+        };
+        match live_one {
+            Some(v) => resolve_source_name(&v, db, id),
+            None => resolve_source_name(&[], db, id),
+        }
     }
 
     /// Source-id → downloads-folder-name map, built WITHOUT holding the db
@@ -461,7 +484,15 @@ impl AppState {
             }
         }
         let n = downloads::page_count(path);
-        self.page_count_cache.lock().unwrap().insert(path.to_path_buf(), (key, n));
+        {
+            let mut cache = self.page_count_cache.lock().unwrap();
+            // Bound the cache: a long session browsing many series would
+            // otherwise accumulate an entry per chapter path forever.
+            if cache.len() > 8192 {
+                cache.clear();
+            }
+            cache.insert(path.to_path_buf(), (key, n));
+        }
         n
     }
 }
@@ -499,7 +530,9 @@ pub fn spawn_duration_backfill(state: Arc<AppState>, manga_id: i64) {
         }
         let list: Vec<(i64, String, String)> = missing.iter().map(|c| (c.id, c.scanlator.clone(), c.name.clone())).collect();
         let paths = downloads::downloaded_map(&dir, &list);
-        let mut stamped = 0usize;
+        // Collect first, stamp in batches (one tx per chunk instead of a
+        // DB lock + UPDATE per episode).
+        let mut found: Vec<(i64, i64)> = Vec::new();
         for c in &missing {
             let Some(p) = paths.get(&c.id) else { continue };
             let file = if p.is_dir() {
@@ -512,9 +545,15 @@ pub fn spawn_duration_backfill(state: Arc<AppState>, manga_id: i64) {
             let Some(file) = file else { continue };
             if let Some(secs) = crate::downloads::probe_duration(&ffmpeg, &file) {
                 if secs > 0.0 {
-                    state.db().set_episode_progress(c.id, 0, secs.round() as i64, false);
-                    stamped += 1;
+                    found.push((c.id, secs.round() as i64));
                 }
+            }
+        }
+        let stamped = found.len();
+        if stamped > 0 {
+            let db = state.db();
+            for chunk in found.chunks(64) {
+                db.stamp_durations(chunk);
             }
         }
         done(&state);
@@ -545,7 +584,7 @@ fn job_json(state: &AppState, j: &DlJob) -> serde_json::Value {
         "bytesTotal": bytes_total,
         "bytesFrac": if bytes_total == 0 { 0.0 } else { bytes_done as f64 / bytes_total as f64 },
         "kind": if j.src.is_video() { "video" } else if j.src.is_text() { "text" } else { "pages" },
-        "paused": j.user_paused || state.dl_paused.load(AO::SeqCst),
+        "paused": j.user_paused || (state.dl_paused.load(AO::SeqCst) && !j.override_pause),
     })
 }
 
@@ -557,38 +596,48 @@ pub fn snapshot_jobs(state: &AppState) -> Vec<serde_json::Value> {
 
 /// Owning extension package for a source id (offline fallback): LN plugin id
 /// for `lnreader:<id>`; the APK pkg whose recorded sources contain an
-/// `anime:<sid>`; "" otherwise.
-pub fn ext_pkg_for_source(id: &str) -> String {
-    if let Some(pid) = id.strip_prefix("lnreader:") {
-        return pid.to_string();
-    }
-    if let Some(sid) = id.strip_prefix("anime:") {
-        if let Ok(db) = Db::open_existing() {
-            let rows = db.anime_extensions();
-            for (pkg, _n, _l, _v, _c, _a, _ns, _r, sources_json) in &rows {
-                let parsed: Vec<serde_json::Value> = serde_json::from_str(sources_json).unwrap_or_default();
-                if parsed.iter().any(|s| s["id"].as_str().map(str::trim) == Some(sid.trim())) {
-                    return pkg.clone();
+/// `anime:<sid>`; "" otherwise. The sid->pkg map is TTL-cached on AppState
+/// (30s); cache misses still use a fresh connection like before, so this
+/// stays safe to call while the shared Db guard is held by the caller.
+impl AppState {
+    pub fn ext_pkg_for_source(&self, id: &str) -> String {
+        if let Some(pid) = id.strip_prefix("lnreader:") {
+            return pid.to_string();
+        }
+        let Some(sid) = id.strip_prefix("anime:") else { return String::new() };
+        let fresh = self.ext_pkg_cache.lock().unwrap().as_ref().is_some_and(|(at, _, _)| at.elapsed() < std::time::Duration::from_secs(30));
+        if !fresh {
+            let mut map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+            let mut single: Option<String> = None;
+            if let Ok(db) = Db::open_existing() {
+                let rows = db.anime_extensions();
+                if rows.len() == 1 {
+                    single = Some(rows[0].0.clone());
+                }
+                for (pkg, _n, _l, _v, _c, _a, _ns, _r, sources_json) in &rows {
+                    let parsed: Vec<serde_json::Value> = serde_json::from_str(sources_json).unwrap_or_default();
+                    for s in &parsed {
+                        if let Some(src_id) = s["id"].as_str().map(str::trim).filter(|x| !x.is_empty()) {
+                            map.entry(src_id.to_string()).or_insert_with(|| pkg.clone());
+                        }
+                    }
                 }
             }
-            // The fork computes source ids itself (generateId(name, lang,
-            // versionId)), so a server-reported `anime:<sid>` may not match
-            // the repo-index id recorded at install time — that mismatch
-            // returned "" here and the Sources-tab Uninstall button failed
-            // with "cannot be uninstalled from here". When exactly one
-            // anime APK is installed, it is unambiguously the owner.
-            if rows.len() == 1 {
-                return rows[0].0.clone();
-            }
-            // Fallback-row case: load_sources_blocking emits `anime:<pkg>`
-            // when an installed APK recorded no sources, so a dotted sid is
-            // a package name. Numeric sids are server-generated source ids,
-            // never package names — only match dotted sids against actual
-            // installed packages (handled above); nothing else is safe.
-            let _ = sid;
+            *self.ext_pkg_cache.lock().unwrap() = Some((std::time::Instant::now(), map, single));
         }
+        let guard = self.ext_pkg_cache.lock().unwrap();
+        let (_, map, single) = guard.as_ref().unwrap();
+        if let Some(pkg) = map.get(sid.trim()) {
+            return pkg.clone();
+        }
+        // The fork computes source ids itself (generateId(name, lang,
+        // versionId)), so a server-reported `anime:<sid>` may not match
+        // the repo-index id recorded at install time — that mismatch
+        // returned "" here and the Sources-tab Uninstall button failed
+        // with "cannot be uninstalled from here". When exactly one
+        // anime APK is installed, it is unambiguously the owner.
+        single.clone().unwrap_or_default()
     }
-    String::new()
 }
 
 /// Display name for a source id: live list first, then the saved sources
@@ -633,16 +682,7 @@ pub fn make_source(id: &str, base: &str, ln: &Arc<LnServerManager>) -> Option<Ar
 /// Plugin `site` is persisted in the sources table only as (name, lang); the
 /// authoritative site is read from `ln_plugins` via a fresh DB connection.
 fn ln_site_for_plugin(ln: &LnServerManager, plugin_id: &str) -> String {
-    let _ = ln;
-    match Db::open_existing() {
-        Ok(db) => db
-            .ln_plugins()
-            .into_iter()
-            .find(|(id, _, _, _, _, _, _, _)| id == plugin_id)
-            .map(|(_, _, site, _, _, _, _, _)| site)
-            .unwrap_or_default(),
-        Err(_) => String::new(),
-    }
+    ln.plugin_site(plugin_id)
 }
 
 pub fn emit_jobs(app: &AppHandle, state: &AppState) {
@@ -655,29 +695,54 @@ pub fn emit_jobs(app: &AppHandle, state: &AppState) {
 // ---------- downloads engine ----------
 
 pub fn pump_downloads(state: Arc<AppState>) {
-    if state.dl_paused.load(AO::SeqCst) {
-        return;
-    }
+    let global_paused = state.dl_paused.load(AO::SeqCst);
     let job = {
         let mut q = state.dl_queue.lock().unwrap();
-        let Some(j) = q.iter_mut().find(|j| j.state == "queued" && !j.user_paused) else { return };
+        // A job explicitly resumed while the global pause is on
+        // (override_pause) may run despite it; everything else waits.
+        let Some(j) = q.iter_mut().find(|j| j.state == "queued" && !j.user_paused && (!global_paused || j.override_pause)) else { return };
         j.state = "running".into();
         (j.id, j.src.clone(), j.mkey.clone(), j.ckey.clone(), j.mdir.clone(), j.dirname.clone(), j.cbz, j.prog.clone(), j.chapter_id)
     };
     let (id, src, mk, ck, dir, name, cbz, prog, chapter_id) = job;
-    // progress ticker: push snapshots while this job runs
+    // progress ticker: push snapshots while this job runs, but only when
+    // something actually changed (a paused job used to re-serialize and
+    // emit the whole queue every 300ms forever).
     {
         let st = state.clone();
-        std::thread::spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            let still_running = {
-                let q = st.dl_queue.lock().unwrap();
-                q.iter().any(|j| j.id == id && (j.state == "running" || j.state == "paused"))
-            };
-            if !still_running {
-                break;
+        std::thread::spawn(move || {
+            let mut last_sig = String::new();
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let (sig, still_running) = {
+                    let q = st.dl_queue.lock().unwrap();
+                    let sig = q
+                        .iter()
+                        .map(|j| {
+                            format!(
+                                "{}:{}:{}:{}:{}:{}:{}:{}",
+                                j.id,
+                                j.state,
+                                j.prog.done.load(AO::SeqCst),
+                                j.prog.total.load(AO::SeqCst),
+                                j.prog.bytes_done.load(AO::SeqCst),
+                                j.prog.bytes_total.load(AO::SeqCst),
+                                j.user_paused,
+                                j.override_pause
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    (sig, q.iter().any(|j| j.id == id && (j.state == "running" || j.state == "paused")))
+                };
+                if !still_running {
+                    break;
+                }
+                if sig != last_sig {
+                    last_sig = sig;
+                    emit_jobs(&st.app, &st);
+                }
             }
-            emit_jobs(&st.app, &st);
         });
     }
     let st = state.clone();
@@ -874,7 +939,12 @@ pub fn finish_download(state: &Arc<AppState>, id: u64, r: anyhow::Result<()>) {
                     q[pos].prog.bytes_done.store(bd, AO::SeqCst);
                     q[pos].prog.bytes_total.store(bt, AO::SeqCst);
                     // Per-job pause keeps its "paused" state (Resume button);
-                    // a global pause re-queues for the next pump.
+                    // a global pause re-queues for the next pump. A
+                    // global-pause cancel also drops any resume override,
+                    // so the job waits again until explicitly resumed.
+                    if state.dl_paused.load(AO::SeqCst) && !q[pos].user_paused {
+                        q[pos].override_pause = false;
+                    }
                     q[pos].state = if q[pos].user_paused { "paused".into() } else { "queued".into() };
                     q[pos].error.clear();
                 }
@@ -925,6 +995,7 @@ pub fn queue_chapter_rows(state: &AppState, m: &db::Manga, chs: Vec<db::Chapter>
                 state: "queued".into(),
                 error: String::new(),
                 user_paused: false,
+                override_pause: false,
             });
             added += 1;
         }
@@ -1277,10 +1348,31 @@ impl AppState {
                 return;
             }
             *st.image_base.lock().unwrap() = format!("http://127.0.0.1:{port}");
-            for stream in listener.incoming() {
-                let Ok(mut s) = stream else { continue };
+            // Fixed worker pool instead of a thread per connection: a
+            // library scroll bursts hundreds of cover requests, and
+            // thread spawn + stack churn dominated those tiny responses.
+            let (tx, rx) = std::sync::mpsc::sync_channel::<std::net::TcpStream>(64);
+            let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+            for _ in 0..8 {
+                let rx = rx.clone();
                 let st2 = st.clone();
-                std::thread::spawn(move || handle_image_request(&mut s, &st2));
+                std::thread::spawn(move || loop {
+                    let stream = {
+                        let guard = rx.lock().unwrap();
+                        match guard.recv() {
+                            Ok(s) => s,
+                            Err(_) => return,
+                        }
+                    };
+                    let mut s = stream;
+                    handle_image_request(&mut s, &st2);
+                });
+            }
+            for stream in listener.incoming() {
+                let Ok(s) = stream else { continue };
+                if tx.send(s).is_err() {
+                    break;
+                }
             }
         });
     }

@@ -30,19 +30,6 @@ pub enum Scope {
 }
 
 impl Scope {
-    pub fn kind(&self) -> &'static str {
-        match self {
-            Scope::Library => "library",
-            Scope::Extension(_) => "extension",
-            Scope::Selected(_) => "selected",
-        }
-    }
-    pub fn extension(&self) -> &str {
-        match self {
-            Scope::Extension(s) => s.as_str(),
-            _ => "",
-        }
-    }
     pub fn selected(&self) -> Vec<String> {
         match self {
             Scope::Selected(v) => v.clone(),
@@ -206,7 +193,9 @@ pub fn build_export_at(
         let chs = db.chapters(m.id);
         let list: Vec<(i64, String, String)> = chs.iter().map(|c| (c.id, c.scanlator.clone(), c.name.clone())).collect();
         let on_disk: HashSet<i64> = crate::downloads::downloaded_set(&mdir, &list);
-        let tss = db.sync_chapter_ts(m.id);
+        let chapter_ids: Vec<i64> = chs.iter().map(|c| c.id).collect();
+        let tss = db.sync_chapter_ts(&chapter_ids);
+        let dl_tss = db.sync_dl_ts_map(&chapter_ids);
         let mut chapters = vec![];
         for c in &chs {
             let (read_ts, bm_ts) = tss.get(&c.id).copied().unwrap_or((0, 0));
@@ -221,8 +210,8 @@ pub fn build_export_at(
                 bookmark: c.bookmark,
                 bm_ts,
                 downloaded: dl,
-                dl_ts: match db.sync_dl_ts(m.id, c.id) {
-                    Some(ts) => ts,
+                dl_ts: match dl_tss.get(&c.id) {
+                    Some(ts) => *ts,
                     None if dl => {
                         // First observation of files already on disk: stamp
                         // once so the marker is stable across re-exports.
@@ -241,7 +230,7 @@ pub fn build_export_at(
             title: m.title.clone(),
             cover: m.cover.clone(),
             in_library: m.favorite,
-            lib_ts: db.sync_lib_ts(m.id).unwrap_or(0),
+            lib_ts: db.sync_lib_ts_by_canon(&canon).unwrap_or(0),
             chapters,
             deleted_chapters: db.sync_deleted_chapters(&canon),
         });
@@ -251,7 +240,6 @@ pub fn build_export_at(
 }
 #[derive(Clone, Debug, Default)]
 pub struct MergeStats {
-    pub series_seen: usize,
     pub series_added: usize,
     pub chapters_updated: usize,
     pub removed: usize,
@@ -268,11 +256,14 @@ pub fn merge_into_db(
 ) -> Result<MergeStats> {
     let mut stats = MergeStats::default();
     let tombs: std::collections::HashMap<String, i64> = doc.tombstones.iter().map(|t| (t.id.clone(), t.ts)).collect();
+    // Canonical (source,title) -> local id, built ONCE (was a full
+    // all_manga() scan inside canonical_manga_id per remote series).
+    let mut canon_map: std::collections::HashMap<(String, String), i64> =
+        db.all_manga().iter().map(|m| (crate::db::canonical_key(&m.source, &m.title), m.id)).collect();
     for s in &doc.series {
-        stats.series_seen += 1;
         let local_ts = db.sync_lib_ts_by_canon(&s.id).unwrap_or(0);
         let remote_wins = s.lib_ts > local_ts;
-        match db.canonical_manga_id(&s.source, &s.title) {
+        match canon_map.get(&crate::db::canonical_key(&s.source, &s.title)).copied() {
             None => {
                 if !s.in_library || !scope.includes_series(&s.source, &s.id) {
                     continue;
@@ -283,6 +274,7 @@ pub fn merge_into_db(
                     }
                 }
                 if let Ok(id) = db.sync_insert_series(s) {
+                    canon_map.insert(crate::db::canonical_key(&s.source, &s.title), id);
                     stats.series_added += 1;
                     apply_chapters(db, id, s, dl_root, &source_name);
                 }
@@ -316,9 +308,22 @@ fn apply_chapters(db: &crate::db::Db, mid: i64, s: &SeriesRec, dl_root: &Path, s
     let mut changed = false;
     let mdir = crate::downloads::manga_dir(dl_root, &source_name(&s.source), &s.title);
     let local_chs = db.chapters(mid);
-    let tss = db.sync_chapter_ts(mid);
+    let chapter_ids: Vec<i64> = local_chs.iter().map(|c| c.id).collect();
+    let tss = db.sync_chapter_ts(&chapter_ids);
+    let dl_tss = db.sync_dl_ts_map(&chapter_ids);
+    // Lookup maps built once (was a linear scan per remote chapter that
+    // re-string-built the cid key on every comparison).
+    let mut by_key: std::collections::HashMap<&str, &crate::db::Chapter> = std::collections::HashMap::new();
+    let mut by_cid: std::collections::HashMap<String, &crate::db::Chapter> = std::collections::HashMap::new();
+    for c in &local_chs {
+        by_key.entry(&c.key).or_insert(c);
+        by_cid.entry(chapter_cid(mid, &c.scanlator, &c.name)).or_insert(c);
+    }
+    // One series-folder listing for the on-disk checks below (was one
+    // find_chapter listing per chapter with a newer dl_ts).
+    let listing = crate::downloads::listing_map(&mdir);
     for ch in &s.chapters {
-        let Some(local) = local_chs.iter().find(|c| c.key == ch.key || chapter_cid(mid, &c.scanlator, &c.name) == ch.cid) else { continue };
+        let Some(local) = by_key.get(ch.key.as_str()).copied().or_else(|| by_cid.get(&ch.cid).copied()) else { continue };
         let (l_read_ts, l_bm_ts) = tss.get(&local.id).copied().unwrap_or((0, 0));
         if ch.read_ts > l_read_ts && ch.read != local.read {
             db.sync_apply_read(local.id, ch.read, ch.read_ts);
@@ -328,10 +333,10 @@ fn apply_chapters(db: &crate::db::Db, mid: i64, s: &SeriesRec, dl_root: &Path, s
             db.sync_apply_bookmark(local.id, ch.bookmark, ch.bm_ts);
             changed = true;
         }
-        let l_dl = db.sync_dl_ts(mid, local.id).unwrap_or(0);
+        let l_dl = dl_tss.get(&local.id).copied().unwrap_or(0);
         if ch.dl_ts > l_dl {
             db.sync_set_dl_ts(mid, local.id, ch.dl_ts);
-            let on_disk = crate::downloads::find_chapter(&mdir, &local.scanlator, &local.name).is_some();
+            let on_disk = crate::downloads::find_chapter_in(&listing, &local.scanlator, &local.name).is_some();
             if !ch.downloaded && on_disk {
                 // Latest change says deleted — honour it on disk too.
                 let _ = crate::downloads::delete_chapter(&mdir, &local.scanlator, &local.name);
@@ -341,7 +346,7 @@ fn apply_chapters(db: &crate::db::Db, mid: i64, s: &SeriesRec, dl_root: &Path, s
         }
     }
     for t in &s.deleted_chapters {
-        if let Some(c) = local_chs.iter().find(|c| chapter_cid(mid, &c.scanlator, &c.name) == t.id) {
+        if let Some(c) = by_cid.get(&t.id).copied() {
             let _ = crate::downloads::delete_chapter(&mdir, &c.scanlator, &c.name);
             db.sync_set_dl_ts(mid, c.id, t.ts);
             changed = true;

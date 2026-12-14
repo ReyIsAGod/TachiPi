@@ -587,8 +587,7 @@ let proc = null;
     const patched = async (cmd, args) => {
       calls.push(cmd);
       if (cmd === 'player_open') return null;
-      if (cmd === 'player_set_bounds') return null;
-      if (cmd === 'set_episode_progress') return null;
+            if (cmd === 'set_episode_progress') return null;
       if (cmd === 'get_episode_streams') return { hosters: [
         { name: 'VidCloud', lazy: false, videos: [
           { url: 'https://cdn.example/720.m3u8', title: '720p', resolution: 720, preferred: false, timestamps: [{ start: 0, end: 90, name: 'OP', kind: 'Opening' }] },
@@ -671,7 +670,7 @@ let proc = null;
     // Re-open the player, then enter fullscreen via the real toggle.
     S.chapters = [{ id: 91, name: 'Episode 1', read: false, lastPage: 0, bookmark: false, progressSecs: 0, durationSecs: 1415 }];
     S.manga = { id: 9, title: 'Anime Show', kind: 'anime', source: 'anime:1', favorite: true, categoryId: 0, autoDownload: true };
-    S.reader = null; S.playerInfo = null;
+    S.reader = null;
     await openPlayer(0);
     await new Promise(r => setTimeout(r, 300));
     await togglePlayerFullscreen(S.reader);

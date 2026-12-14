@@ -4,7 +4,54 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-pub struct Db(pub(crate) Connection);
+/// Which optional columns the opened schema actually has, detected ONCE
+/// at construction. The `has_*_column()` helpers used to re-run
+/// `PRAGMA table_info` (prepare + collect every column name) on every
+/// call — `manga()`/`chapters()` alone did 2–3 per call, and they sit on
+/// per-row library/sync/playback-tick paths.
+#[derive(Clone, Copy)]
+struct ColumnFlags {
+    hidden: bool,
+    related: bool,
+    season: bool,
+    lib_order: bool,
+    first_seen: bool,
+    progress: bool,
+    filler: bool,
+    category: bool,
+}
+
+fn detect_columns(c: &Connection) -> ColumnFlags {
+    let cols = |table: &str| -> Vec<String> {
+        c.prepare(&format!("PRAGMA table_info({table})"))
+            .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(1)).map(|it| it.filter_map(|r| r.ok()).collect::<Vec<_>>()))
+            .unwrap_or_default()
+    };
+    let manga = cols("manga");
+    let chapter = cols("chapter");
+    let has = |list: &[String], n: &str| list.iter().any(|x| x == n);
+    ColumnFlags {
+        hidden: has(&manga, "hidden"),
+        related: has(&manga, "related"),
+        season: has(&manga, "season_number"),
+        lib_order: has(&manga, "lib_order"),
+        first_seen: has(&chapter, "first_seen"),
+        progress: has(&chapter, "progress_secs"),
+        filler: has(&chapter, "filler"),
+        category: has(&manga, "category_id"),
+    }
+}
+
+pub struct Db(pub(crate) Connection, std::sync::OnceLock<ColumnFlags>);
+
+impl Db {
+    /// Column-presence flags, detected lazily on first use (not at
+    /// construction: `Db::open` builds the struct before its migrations,
+    /// and minimal test schemas create their tables afterwards).
+    fn flags(&self) -> &ColumnFlags {
+        self.1.get_or_init(|| detect_columns(&self.0))
+    }
+}
 
 impl Db {
     #[cfg(test)]
@@ -34,7 +81,7 @@ impl Db {
              CREATE TABLE IF NOT EXISTS sync_tombs(kind TEXT NOT NULL, entity TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY(kind,entity));",
         )
         .unwrap();
-        Self(c)
+        Self(c, std::sync::OnceLock::new())
     }
 
     /// Opens the app's database (used by background workers that can't use the UI connection).
@@ -44,7 +91,7 @@ impl Db {
         // when the app's own connection holds a write transaction — this
         // made "Import downloaded" hang forever (spinner, no completion).
         let _ = c.busy_timeout(std::time::Duration::from_secs(10));
-        Ok(Self(c))
+        Ok(Self(c, std::sync::OnceLock::new()))
     }
 }
 
@@ -65,8 +112,6 @@ pub struct Manga {
     /// Stored ", "-joined related-series titles; "" = none known. Kept tolerant
     /// (missing column reads as "") so minimal test schemas keep working.
     pub related: String,
-    /// `SAnime.season_number` (Aniyomi); -1 = none / not anime. Tolerant read.
-    pub season_number: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -90,8 +135,9 @@ pub struct LibManga {
     /// Series kind derived from the source-id prefix (manga|novel|anime).
     pub kind: String,
     /// Source id (for kind derivation in DTOs that lack a manga row).
-    #[allow(dead_code)]
     pub source: String,
+    /// Hidden-section flag (library() selects it tolerantly).
+    pub hidden: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -189,11 +235,12 @@ pub struct Category {
 /// recovered from the name (first digit run). Used by migration matching and
 /// by the series-page chapter search.
 pub fn chapter_number_from_name(name: &str) -> f64 {
-    let lower = name.to_lowercase();
+    // No lowercasing pass needed: digit/dot detection is case-independent
+    // (this runs per chapter row on every series-page DTO build).
     let mut num = String::new();
     let mut seen_digit = false;
     let mut seen_dot = false;
-    for ch in lower.chars() {
+    for ch in name.chars() {
         if ch.is_ascii_digit() {
             seen_digit = true;
             if num.len() < 12 { num.push(ch); }
@@ -458,20 +505,30 @@ impl Db {
                 }
             }
         }
-        let db = Self(c);
+        let db = Self(c, std::sync::OnceLock::new());
+        // Secondary indexes for the recents/stats/history scans (only the
+        // UNIQUE auto-indexes existed). Cheap no-ops once created.
+        let _ = db.0.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_chapter_manga_first_seen ON chapter(manga_id, first_seen);
+             CREATE INDEX IF NOT EXISTS idx_chapter_manga_read_at ON chapter(manga_id, read_at);
+             CREATE INDEX IF NOT EXISTS idx_chapter_read_at ON chapter(read_at);
+             CREATE INDEX IF NOT EXISTS idx_manga_favorite_added ON manga(favorite, added_at);",
+        );
         // Built-in kind default shelves ("Default comics" is id 0; light
         // novels and anime each get their own). Seeded here (idempotent) and
         // existing novel/anime series still on shelf 0 are moved onto theirs.
         db.ensure_default_kind_shelves();
-        // Collapse any series that was stored twice under different source keys
-        // (Suwayomi hands out a new internal id on each uncached fetch).
-        db.dedupe_manga();
-        // Heal legacy anime chapter keys (episode URL instead of the fork's
-        // numeric id): fold non-numeric duplicates into their numeric twin
-        // by (manga_id, name). Runs unconditionally at startup so stale rows
-        // disappear even before the next network refresh (Todo.md).
-        db.heal_legacy_chapter_keys();
-        db.heal_duplicate_chapters();
+        // One-time heals (collapse duplicate series rows, heal legacy anime
+        // chapter keys, collapse duplicate chapter rows). They used to run
+        // unconditionally at every startup — full-table scans even on a
+        // clean DB. The marker is cleared by backup restore (which can
+        // reintroduce duplicates), so restored DBs heal on next start.
+        if db.setting("heals_done_v1").as_deref() != Some("1") {
+            db.dedupe_manga();
+            db.heal_legacy_chapter_keys();
+            db.heal_duplicate_chapters();
+            db.set_setting("heals_done_v1", "1");
+        }
         Ok(db)
     }
 
@@ -521,7 +578,6 @@ impl Db {
             status: r.get(9)?, favorite: r.get::<_, i64>(10)? != 0,
             hidden: r.get::<_, i64>(11).unwrap_or(0) != 0,
             related: r.get::<_, String>(12).unwrap_or_default(),
-            season_number: r.get::<_, f64>(13).unwrap_or(-1.0),
         })
     }
 
@@ -530,38 +586,22 @@ impl Db {
     /// Does this database have the `hidden` column? (Real DBs are migrated in
     /// `Db::open`; minimal test schemas may not be.)
     fn has_hidden_column(&self) -> bool {
-        self.0
-            .prepare("PRAGMA table_info(manga)")
-            .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(1)).map(|it| it.filter_map(|r| r.ok()).collect::<Vec<_>>()))
-            .map(|names| names.iter().any(|n| n == "hidden"))
-            .unwrap_or(false)
+        self.flags().hidden
     }
 
     /// Does this database have the `season_number` column? (Same tolerance as above.)
     fn has_season_column(&self) -> bool {
-        self.0
-            .prepare("PRAGMA table_info(manga)")
-            .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(1)).map(|it| it.filter_map(|r| r.ok()).collect::<Vec<_>>()))
-            .map(|names| names.iter().any(|n| n == "season_number"))
-            .unwrap_or(false)
+        self.flags().season
     }
 
     /// Does this database have the `related` column? (Same tolerance as above.)
     fn has_related_column(&self) -> bool {
-        self.0
-            .prepare("PRAGMA table_info(manga)")
-            .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(1)).map(|it| it.filter_map(|r| r.ok()).collect::<Vec<_>>()))
-            .map(|names| names.iter().any(|n| n == "related"))
-            .unwrap_or(false)
+        self.flags().related
     }
 
     /// Does this database have the manual-order column? (Same tolerance as above.)
     fn has_lib_order_column(&self) -> bool {
-        self.0
-            .prepare("PRAGMA table_info(manga)")
-            .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(1)).map(|it| it.filter_map(|r| r.ok()).collect::<Vec<_>>()))
-            .map(|names| names.iter().any(|n| n == "lib_order"))
-            .unwrap_or(false)
+        self.flags().lib_order
     }
 
     pub fn all_manga(&self) -> Vec<Manga> {
@@ -579,11 +619,15 @@ impl Db {
     }
 
     pub fn save_sources(&self, list: &[crate::source::SourceInfo]) {
-        for s in list {
-            let _ = self.0.execute(
-                "INSERT INTO sources(id,name,lang) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, lang=excluded.lang",
-                params![s.id, s.name, s.lang],
-            );
+        // One transaction (was one autocommit WAL write per source).
+        if let Ok(tx) = self.0.unchecked_transaction() {
+            for s in list {
+                let _ = tx.execute(
+                    "INSERT INTO sources(id,name,lang) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, lang=excluded.lang",
+                    params![s.id, s.name, s.lang],
+                );
+            }
+            let _ = tx.commit();
         }
     }
     pub fn source_info(&self, id: &str) -> Option<(String, String)> {
@@ -626,26 +670,33 @@ impl Db {
     /// Canonical identities of every library series (favourites), for marking browse
     /// results that are already in the library. Normalised like `canonical_manga_id`,
     /// so Suwayomi re-keyed series and filename-sanitised titles still match.
-    pub fn library_keys(&self) -> HashSet<(String, String)> {
-        self.all_manga()
-            .into_iter()
-            .filter(|m| m.favorite && !m.hidden)
-            .map(|m| canonical_key(&m.source, &m.title))
-            .collect()
+    /// Both key sets from ONE lightweight scan (source/title/favorite/hidden
+    /// only — `all_manga()` also materializes every description/author/
+    /// genres blob just to drop it). Used per browse page and once per
+    /// global search instead of 2N full scans.
+    pub fn library_and_hidden_keys(&self) -> (HashSet<(String, String)>, HashSet<(String, String)>) {
+        let hidden_expr = if self.has_hidden_column() { "COALESCE(hidden,0)" } else { "0" };
+        let sql = format!("SELECT source,title,favorite,{hidden_expr} FROM manga");
+        let mut lib = HashSet::new();
+        let mut hidden = HashSet::new();
+        if let Ok(mut st) = self.0.prepare(&sql) {
+            if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)? != 0, r.get::<_, i64>(3).unwrap_or(0) != 0))) {
+                for row in rows.flatten() {
+                    let (source, title, fav, hid) = row;
+                    if hid {
+                        hidden.insert(canonical_key(&source, &title));
+                    } else if fav {
+                        lib.insert(canonical_key(&source, &title));
+                    }
+                }
+            }
+        }
+        (lib, hidden)
     }
 
-    /// Canonical identities of hidden series — browsing must never badge or
-    /// surface these (they must look exactly like any other non-library result).
-    pub fn hidden_keys(&self) -> HashSet<(String, String)> {
-        self.all_manga()
-            .into_iter()
-            .filter(|m| m.hidden)
-            .map(|m| canonical_key(&m.source, &m.title))
-            .collect()
-    }
-
-    pub fn manga_hidden(&self, manga_id: i64) -> bool {
-        self.manga(manga_id).map(|m| m.hidden).unwrap_or(false)
+    /// Any manga row at all? (Cheaper than `!all_manga().is_empty()`.)
+    pub fn has_any_manga(&self) -> bool {
+        self.0.query_row("SELECT 1 FROM manga LIMIT 1", [], |_| Ok(())).optional().is_ok_and(|o| o.is_some())
     }
 
     /// Hide/unhide a series. This flips only the `hidden` flag: the series keeps
@@ -657,7 +708,7 @@ impl Db {
 
     /// Hidden favourites, like `library()` but for the Hidden section only.
     pub fn hidden_library(&self) -> Vec<LibManga> {
-        self.library().into_iter().filter(|m| self.manga_hidden(m.id)).collect()
+        self.library().into_iter().filter(|m| m.hidden).collect()
     }
 
     // ---------- hidden-section PIN ----------
@@ -778,11 +829,7 @@ impl Db {
     /// Does the chapter table have `first_seen`? (Real DBs are migrated in
     /// `Db::open`; minimal test schemas may not be — same tolerance as `hidden`.)
     fn has_first_seen_column(&self) -> bool {
-        self.0
-            .prepare("PRAGMA table_info(chapter)")
-            .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(1)).map(|it| it.filter_map(|r| r.ok()).collect::<Vec<_>>()))
-            .map(|names| names.iter().any(|n| n == "first_seen"))
-            .unwrap_or(false)
+        self.flags().first_seen
     }
 
     /// Persists a manual (drag & drop) library order: `ids` in display order.
@@ -806,6 +853,7 @@ impl Db {
             "0"
         };
         let order_expr = if self.has_lib_order_column() { "COALESCE(m.lib_order,0)" } else { "0" };
+        let hidden_expr = if self.has_hidden_column() { "COALESCE(m.hidden,0)" } else { "0" };
         let sql = format!(
             "SELECT m.id,m.title,m.cover,m.added_at,m.author,m.artist,m.genres,
                (SELECT COUNT(*) FROM chapter c WHERE c.manga_id=m.id AND c.read=0),
@@ -814,7 +862,8 @@ impl Db {
                COALESCE((SELECT MAX(date) FROM chapter c WHERE c.manga_id=m.id),0),
                {fetched_expr},
                {order_expr},
-               COALESCE(m.source,'')
+               COALESCE(m.source,''),
+               {hidden_expr}
              FROM manga m WHERE m.favorite=1"
         );
         let mut st = match self.0.prepare(&sql) {
@@ -824,21 +873,17 @@ impl Db {
         let rows: Vec<LibManga> = st
             .query_map([], |r| {
                 let source: String = r.get(13).unwrap_or_default();
-                Ok(LibManga { id: r.get(0)?, title: r.get(1)?, cover: r.get(2)?, added: r.get(3)?, author: r.get(4)?, artist: r.get(5)?, genres: r.get(6)?, unread: r.get(7)?, total: r.get(8)?, last_read: r.get(9)?, latest_chapter: r.get(10)?, date_fetched: r.get(11)?, lib_order: r.get(12)?, kind: crate::source::kind_of(&source).to_string(), source })
+                Ok(LibManga { id: r.get(0)?, title: r.get(1)?, cover: r.get(2)?, added: r.get(3)?, author: r.get(4)?, artist: r.get(5)?, genres: r.get(6)?, unread: r.get(7)?, total: r.get(8)?, last_read: r.get(9)?, latest_chapter: r.get(10)?, date_fetched: r.get(11)?, lib_order: r.get(12)?, kind: crate::source::kind_of(&source).to_string(), source, hidden: r.get::<_, i64>(14).unwrap_or(0) != 0 })
             })
             .map(|it| it.filter_map(|x| x.ok()).collect())
             .unwrap_or_default();
         // Safety net: never show the same series twice, even if duplicate rows still exist
         // in the table (dedupe_manga runs at startup; this covers anything created since).
         let mut seen: HashSet<(String, String)> = HashSet::new();
+        // Dedupe on the row's own source/title (already selected) — this
+        // used to re-fetch each manga row (3 PRAGMAs + a SELECT per row).
         rows.into_iter()
-            .filter(|r| {
-                let m = self.manga(r.id);
-                match m {
-                    Some(m) => seen.insert(canonical_key(&m.source, &m.title)),
-                    None => true,
-                }
-            })
+            .filter(|r| seen.insert(canonical_key(&r.source, &r.title)))
             .collect()
     }
 
@@ -865,38 +910,41 @@ impl Db {
                     _ => false,
                 }
             };
-            let mut ranked: Vec<(Manga, i64)> = group
+            // Usable-cover + chapter count computed ONCE per row here —
+            // the sort comparator used to re-read the cover file from disk
+            // on every comparison.
+            let mut ranked: Vec<(Manga, i64, bool)> = group
                 .into_iter()
                 .map(|m| {
                     let n = self
                         .0
                         .query_row("SELECT count(*) FROM chapter WHERE manga_id=?", [m.id], |r| r.get::<_, i64>(0))
                         .unwrap_or(0);
-                    (m, n)
+                    let u = usable(&m);
+                    (m, n, u)
                 })
                 .collect();
             ranked.sort_by(|a, b| {
                 b.0.favorite
                     .cmp(&a.0.favorite)
-                    .then(usable(&b.0).cmp(&usable(&a.0)))
+                    .then(b.2.cmp(&a.2))
                     .then(b.1.cmp(&a.1))
                     .then(a.0.id.cmp(&b.0.id))
             });
-            let group_favourite = ranked.iter().any(|(m, _)| m.favorite);
-            let (keep, _) = ranked.remove(0);
+            let group_favourite = ranked.iter().any(|(m, _, _)| m.favorite);
+            let (keep, _, keep_usable) = ranked.remove(0);
             // If the survivor's cover is unusable but a merged twin has a usable one,
             // adopt the twin's key + cover (a Suwayomi thumbnail URL embeds the key, so
             // the cover only works with the matching key).
             let mut keep = keep;
-            let keep_usable = usable(&keep);
             if !keep_usable {
-                if let Some((dup, _)) = ranked.iter().find(|(m, _)| usable(m)) {
+                if let Some((dup, _, _)) = ranked.iter().find(|(_, _, u)| *u) {
                     keep.key = dup.key.clone();
                     keep.cover = dup.cover.clone();
                 }
             }
             let Some(tx) = self.0.unchecked_transaction().ok() else { continue };
-            for (dup, _) in &ranked {
+            for (dup, ..) in &ranked {
                 // chapters the survivor already has keep the survivor's progress;
                 // the rest move over (plain UPDATE would clash on UNIQUE(manga_id,key)).
                 let _ = tx.execute(
@@ -1287,9 +1335,13 @@ impl Db {
             params![format!("chapters_fetched_at_{manga_id}"), t.to_string()],
         );
         if stamp_seen {
-            // Old rows (0) were backfilled by the migration above: stamp them so only
-            // chapters first seen from now on can ever look "new".
-            let _ = self.0.execute("UPDATE chapter SET first_seen=? WHERE first_seen=0", [t]);
+            // Stamp this series' pre-existing rows (0) so only chapters first
+            // seen from now on can ever look "new". Scoped to this series:
+            // the unscoped sweep full-scanned the whole chapter table on
+            // every save (per series during a library update). Other
+            // series' 0-rows are harmless (never `> since`) and get stamped
+            // when their own chapters next save.
+            let _ = self.0.execute("UPDATE chapter SET first_seen=? WHERE manga_id=? AND first_seen=0", params![t, manga_id]);
         }
         Ok(())
     }
@@ -1308,20 +1360,12 @@ impl Db {
     /// Anime progress columns present? (Real DBs are migrated in `Db::open`;
     /// minimal test schemas may not be — same tolerance as `hidden`.)
     fn has_episode_progress_columns(&self) -> bool {
-        self.0
-            .prepare("PRAGMA table_info(chapter)")
-            .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(1)).map(|it| it.filter_map(|r| r.ok()).collect::<Vec<_>>()))
-            .map(|names| names.iter().any(|n| n == "progress_secs"))
-            .unwrap_or(false)
+        self.flags().progress
     }
 
     /// Aniyomi episode columns (`filler`, `preview_url`) present? Tolerant like above.
     fn has_episode_meta_columns(&self) -> bool {
-        self.0
-            .prepare("PRAGMA table_info(chapter)")
-            .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(1)).map(|it| it.filter_map(|r| r.ok()).collect::<Vec<_>>()))
-            .map(|names| names.iter().any(|n| n == "filler"))
-            .unwrap_or(false)
+        self.flags().filler
     }
 
     fn chapter_exprs(&self) -> (String, String, String, String) {
@@ -1378,6 +1422,34 @@ impl Db {
         })
         .map(|it| it.filter_map(|x| x.ok()).collect())
         .unwrap_or_default()
+    }
+
+    /// One chapter row by id (vs. materializing the series' whole chapter
+    /// list just to find it — the common case for opens/plays/downloads).
+    pub fn chapter(&self, chapter_id: i64) -> Option<Chapter> {
+        let (p_expr, d_expr, f_expr, pv_expr) = self.chapter_exprs();
+        let sql = format!("SELECT id,key,name,scanlator,date,read,last_page,bookmark,{p_expr},{d_expr},{f_expr},{pv_expr} FROM chapter WHERE id=?");
+        self.0
+            .query_row(&sql, [chapter_id], |r| {
+                Ok(Chapter { id: r.get(0)?, key: r.get(1)?, name: r.get(2)?, scanlator: r.get(3)?, date: r.get(4)?, read: r.get::<_, i64>(5)? != 0, last_page: r.get(6)?, bookmark: r.get::<_, i64>(7)? != 0, progress_secs: r.get(8).unwrap_or(0), duration_secs: r.get(9).unwrap_or(0), filler: r.get::<_, i64>(10).unwrap_or(0) != 0, preview_url: r.get::<_, String>(11).unwrap_or_default() })
+            })
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// Stamp runtimes (seconds) for many chapters in one transaction —
+    /// the duration-backfill path. Only fills zero durations.
+    pub fn stamp_durations(&self, pairs: &[(i64, i64)]) {
+        if pairs.is_empty() || !self.has_episode_progress_columns() {
+            return;
+        }
+        if let Ok(tx) = self.0.unchecked_transaction() {
+            for (id, secs) in pairs {
+                let _ = tx.execute("UPDATE chapter SET duration_secs=? WHERE id=? AND duration_secs=0", params![secs, id]);
+            }
+            let _ = tx.commit();
+        }
     }
 
     /// Saves watched position for an anime episode (seconds). Marks the
@@ -1873,6 +1945,21 @@ impl Db {
             .unwrap_or(0)
     }
 
+    /// Every series' shelf in one scan (vs. a query per library row).
+    pub fn manga_categories(&self) -> std::collections::HashMap<i64, i64> {
+        let expr = if self.flags().category { "COALESCE(category_id,0)" } else { "0" };
+        let sql = format!("SELECT id,{expr} FROM manga");
+        let mut out = std::collections::HashMap::new();
+        if let Ok(mut st) = self.0.prepare(&sql) {
+            if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1).unwrap_or(0)))) {
+                for row in rows.flatten() {
+                    out.insert(row.0, row.1);
+                }
+            }
+        }
+        out
+    }
+
     /// Moves a series to a category (0 = "Default comics").
     pub fn set_manga_category(&self, manga_id: i64, category_id: i64) {
         let _ = self
@@ -2092,31 +2179,57 @@ impl Db {
         rows.map(|it| it.filter_map(|r| r.ok()).collect()).unwrap_or_default()
     }
 
-    pub fn sync_lib_ts(&self, manga_id: i64) -> Option<i64> {
-        let Some(m) = self.manga(manga_id) else { return None };
-        self.sync_lib_ts_by_canon(&crate::syncdoc::canonical_id(&m.source, &m.title))
-    }
-
     pub fn sync_lib_ts_by_canon(&self, canon: &str) -> Option<i64> {
         self.0
             .query_row("SELECT ts FROM sync_ts WHERE kind='series' AND entity=? AND field='lib'", [canon], |r| r.get::<_, i64>(0))
             .ok()
     }
 
-    /// (read_ts, bookmark_ts) per chapter id of one series.
-    pub fn sync_chapter_ts(&self, manga_id: i64) -> std::collections::HashMap<i64, (i64, i64)> {
+    /// (read_ts, bookmark_ts) per chapter id, for the given chapter ids —
+    /// ONE query for the batch (was: a fresh `chapters()` load plus two
+    /// queries per chapter, on every sync export/merge cycle).
+    pub fn sync_chapter_ts(&self, chapter_ids: &[i64]) -> std::collections::HashMap<i64, (i64, i64)> {
+        let mut out: std::collections::HashMap<i64, (i64, i64)> = chapter_ids.iter().map(|id| (*id, (0, 0))).collect();
+        if chapter_ids.is_empty() {
+            return out;
+        }
+        let placeholders = chapter_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT entity,field,ts FROM sync_ts WHERE kind='chapter' AND field IN ('read','bm') AND entity IN ({placeholders})");
+        let params: Vec<String> = chapter_ids.iter().map(|i| i.to_string()).collect();
+        if let Ok(mut st) = self.0.prepare(&sql) {
+            if let Ok(rows) = st.query_map(rusqlite::params_from_iter(params.iter()), |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))) {
+                for row in rows.flatten() {
+                    if let Ok(id) = row.0.parse::<i64>() {
+                        let e = out.entry(id).or_default();
+                        if row.1 == "read" {
+                            e.0 = row.2;
+                        } else {
+                            e.1 = row.2;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// dl timestamps for a batch of chapter ids (one query).
+    pub fn sync_dl_ts_map(&self, chapter_ids: &[i64]) -> std::collections::HashMap<i64, i64> {
         let mut out = std::collections::HashMap::new();
-        for c in self.chapters(manga_id) {
-            let e = c.id.to_string();
-            let read_ts = self
-                .0
-                .query_row("SELECT ts FROM sync_ts WHERE kind='chapter' AND entity=? AND field='read'", [&e], |r| r.get::<_, i64>(0))
-                .unwrap_or(0);
-            let bm_ts = self
-                .0
-                .query_row("SELECT ts FROM sync_ts WHERE kind='chapter' AND entity=? AND field='bm'", [&e], |r| r.get::<_, i64>(0))
-                .unwrap_or(0);
-            out.insert(c.id, (read_ts, bm_ts));
+        if chapter_ids.is_empty() {
+            return out;
+        }
+        let placeholders = chapter_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT entity,ts FROM sync_ts WHERE kind='chapter' AND field='dl' AND entity IN ({placeholders})");
+        let params: Vec<String> = chapter_ids.iter().map(|i| i.to_string()).collect();
+        if let Ok(mut st) = self.0.prepare(&sql) {
+            if let Ok(rows) = st.query_map(rusqlite::params_from_iter(params.iter()), |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
+                for row in rows.flatten() {
+                    if let Ok(id) = row.0.parse::<i64>() {
+                        out.insert(id, row.1);
+                    }
+                }
+            }
         }
         out
     }
@@ -2202,7 +2315,7 @@ mod tests {
     use super::*;
     #[test]
     fn library_flow() {
-        let db = Db(Connection::open_in_memory().unwrap());
+        let db = Db(Connection::open_in_memory().unwrap(), std::sync::OnceLock::new());
         db.0.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE manga(id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, description TEXT DEFAULT '', author TEXT DEFAULT '', artist TEXT DEFAULT '', genres TEXT DEFAULT '', status TEXT DEFAULT '', favorite INTEGER DEFAULT 0, added_at INTEGER DEFAULT 0, UNIQUE(source,key));
           CREATE TABLE chapter(id INTEGER PRIMARY KEY, manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, key TEXT NOT NULL, name TEXT NOT NULL, number REAL DEFAULT -1, scanlator TEXT DEFAULT '', date INTEGER DEFAULT 0, ord INTEGER DEFAULT 0, read INTEGER DEFAULT 0, last_page INTEGER DEFAULT 0, read_at INTEGER DEFAULT 0, bookmark INTEGER DEFAULT 0, UNIQUE(manga_id,key));").unwrap();
         let e = MangaEntry { key: "k".into(), title: "T".into(), ..Default::default() };
@@ -2238,7 +2351,7 @@ mod tests {
 
     #[test]
     fn bookmark_survives_refresh_and_is_independent_of_read() {
-        let db = Db(Connection::open_in_memory().unwrap());
+        let db = Db(Connection::open_in_memory().unwrap(), std::sync::OnceLock::new());
         db.0.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE manga(id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, description TEXT DEFAULT '', author TEXT DEFAULT '', artist TEXT DEFAULT '', genres TEXT DEFAULT '', status TEXT DEFAULT '', favorite INTEGER DEFAULT 0, added_at INTEGER DEFAULT 0, UNIQUE(source,key));
           CREATE TABLE chapter(id INTEGER PRIMARY KEY, manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, key TEXT NOT NULL, name TEXT NOT NULL, number REAL DEFAULT -1, scanlator TEXT DEFAULT '', date INTEGER DEFAULT 0, ord INTEGER DEFAULT 0, read INTEGER DEFAULT 0, last_page INTEGER DEFAULT 0, read_at INTEGER DEFAULT 0, bookmark INTEGER DEFAULT 0, UNIQUE(manga_id,key));").unwrap();
         let e = MangaEntry { key: "k".into(), title: "T".into(), ..Default::default() };
@@ -2270,7 +2383,7 @@ mod tests {
         // Suwayomi assigns a new internal id when a series is fetched again, so the same
         // series arrives with a different key. It must reuse the existing row (keeping its
         // chapters/progress), not insert a duplicate.
-        let db = Db(Connection::open_in_memory().unwrap());
+        let db = Db(Connection::open_in_memory().unwrap(), std::sync::OnceLock::new());
         db.0.execute_batch("CREATE TABLE manga(id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, description TEXT DEFAULT '', author TEXT DEFAULT '', artist TEXT DEFAULT '', genres TEXT DEFAULT '', status TEXT DEFAULT '', favorite INTEGER DEFAULT 0, added_at INTEGER DEFAULT 0, UNIQUE(source,key));
           CREATE TABLE chapter(id INTEGER PRIMARY KEY, manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, key TEXT NOT NULL, name TEXT NOT NULL, number REAL DEFAULT -1, scanlator TEXT DEFAULT '', date INTEGER DEFAULT 0, ord INTEGER DEFAULT 0, read INTEGER DEFAULT 0, last_page INTEGER DEFAULT 0, read_at INTEGER DEFAULT 0, bookmark INTEGER DEFAULT 0, UNIQUE(manga_id,key));").unwrap();
         let src = "tachidesk:1";
@@ -2294,7 +2407,7 @@ mod tests {
 
     #[test]
     fn dedupe_merges_duplicate_series() {
-        let db = Db(Connection::open_in_memory().unwrap());
+        let db = Db(Connection::open_in_memory().unwrap(), std::sync::OnceLock::new());
         db.0.execute_batch("CREATE TABLE manga(id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, description TEXT DEFAULT '', author TEXT DEFAULT '', artist TEXT DEFAULT '', genres TEXT DEFAULT '', status TEXT DEFAULT '', favorite INTEGER DEFAULT 0, added_at INTEGER DEFAULT 0, UNIQUE(source,key));
           CREATE TABLE chapter(id INTEGER PRIMARY KEY, manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, key TEXT NOT NULL, name TEXT NOT NULL, number REAL DEFAULT -1, scanlator TEXT DEFAULT '', date INTEGER DEFAULT 0, ord INTEGER DEFAULT 0, read INTEGER DEFAULT 0, last_page INTEGER DEFAULT 0, read_at INTEGER DEFAULT 0, bookmark INTEGER DEFAULT 0, UNIQUE(manga_id,key));
           CREATE TABLE manga_reader(manga_id INTEGER PRIMARY KEY REFERENCES manga(id) ON DELETE CASCADE, mode TEXT NOT NULL, rtl INTEGER NOT NULL, dual INTEGER NOT NULL);").unwrap();
@@ -2332,7 +2445,7 @@ mod tests {
     }
 
     fn test_db() -> Db {
-        let db = Db(Connection::open_in_memory().unwrap());
+        let db = Db(Connection::open_in_memory().unwrap(), std::sync::OnceLock::new());
         db.0.execute_batch("PRAGMA foreign_keys=ON;
           CREATE TABLE manga(id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, description TEXT DEFAULT '', author TEXT DEFAULT '', artist TEXT DEFAULT '', genres TEXT DEFAULT '', status TEXT DEFAULT '', favorite INTEGER DEFAULT 0, added_at INTEGER DEFAULT 0, category_id INTEGER DEFAULT 0, auto_download INTEGER DEFAULT 1, hidden INTEGER DEFAULT 0, lib_order INTEGER DEFAULT 0, UNIQUE(source,key));
           CREATE TABLE chapter(id INTEGER PRIMARY KEY, manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, key TEXT NOT NULL, name TEXT NOT NULL, number REAL DEFAULT -1, scanlator TEXT DEFAULT '', date INTEGER DEFAULT 0, ord INTEGER DEFAULT 0, read INTEGER DEFAULT 0, last_page INTEGER DEFAULT 0, read_at INTEGER DEFAULT 0, bookmark INTEGER DEFAULT 0, first_seen INTEGER DEFAULT 0, UNIQUE(manga_id,key));
@@ -2485,7 +2598,7 @@ mod tests {
     /// bring such a table to the current shape so installs/reads work.
     #[test]
     fn anime_extensions_schema_drift_migrates() {
-        let db = Db(Connection::open_in_memory().unwrap());
+        let db = Db(Connection::open_in_memory().unwrap(), std::sync::OnceLock::new());
         db.0.execute_batch(
             "CREATE TABLE anime_extensions(pkg TEXT PRIMARY KEY, name TEXT, lang TEXT, version TEXT, code INTEGER DEFAULT 0, apk TEXT, signature TEXT, sources TEXT, repo_url TEXT, nsfw INTEGER DEFAULT 0, installed_at INTEGER DEFAULT 0);",
         )
@@ -2565,12 +2678,12 @@ mod tests {
     fn library_keys_match_browse_results() {
         let db = test_db();
         let (a, b, _) = seed_two_library_series(&db);
-        let keys = db.library_keys();
+        let keys = db.library_and_hidden_keys().0;
         assert!(keys.contains(&canonical_key("s", &db.manga(a).unwrap().title)));
         assert!(keys.contains(&canonical_key("s", &db.manga(b).unwrap().title)));
         // a series that is known but removed from the library stops matching
         db.set_favorite(b, false);
-        let keys = db.library_keys();
+        let keys = db.library_and_hidden_keys().0;
         assert!(keys.contains(&canonical_key("s", &db.manga(a).unwrap().title)));
         assert!(!keys.contains(&canonical_key("s", &db.manga(b).unwrap().title)));
         // different source or unknown title never matches
@@ -2585,19 +2698,19 @@ mod tests {
     fn hidden_series_are_excluded_everywhere_except_hidden_section() {
         let db = test_db();
         let (a, b, _) = seed_two_library_series(&db);
-        assert!(!db.manga_hidden(a));
+        assert!(!db.manga(a).unwrap().hidden);
         assert_eq!(db.library().len(), 2);
         assert_eq!(db.hidden_library().len(), 0);
-        assert!(db.library_keys().contains(&canonical_key("s", &db.manga(a).unwrap().title)));
+        assert!(db.library_and_hidden_keys().0.contains(&canonical_key("s", &db.manga(a).unwrap().title)));
 
         db.set_hidden(a, true);
-        assert!(db.manga_hidden(a));
+        assert!(db.manga(a).unwrap().hidden);
         assert!(db.manga(a).unwrap().favorite); // membership untouched
         assert!(db.manga(a).unwrap().hidden);
         // library() itself stays "all favourites" (shared with hidden_library());
         // the app filters hidden rows out of the visible library. History excludes them in SQL.
         assert_eq!(db.library().len(), 2);
-        let visible: Vec<_> = db.library().into_iter().filter(|m| !db.manga_hidden(m.id)).collect();
+        let visible: Vec<_> = db.library().into_iter().filter(|m| !m.hidden).collect();
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].id, b);
         db.save_chapters(a, &[ChapterEntry { key: "h1".into(), name: "hc1".into(), ..Default::default() }]).unwrap();
@@ -2606,9 +2719,9 @@ mod tests {
         assert!(db.history().iter().all(|h| h.manga_id != a));
         assert_eq!(db.hidden_library().len(), 1);
         assert_eq!(db.hidden_library()[0].id, a);
-        assert!(!db.library_keys().contains(&canonical_key("s", &db.manga(a).unwrap().title)));
-        assert!(db.library_keys().contains(&canonical_key("s", &db.manga(b).unwrap().title)));
-        assert!(db.hidden_keys().contains(&canonical_key("s", &db.manga(a).unwrap().title)));
+        assert!(!db.library_and_hidden_keys().0.contains(&canonical_key("s", &db.manga(a).unwrap().title)));
+        assert!(db.library_and_hidden_keys().0.contains(&canonical_key("s", &db.manga(b).unwrap().title)));
+        assert!(db.library_and_hidden_keys().1.contains(&canonical_key("s", &db.manga(a).unwrap().title)));
 
         db.set_hidden(a, false);
         assert_eq!(db.library().len(), 2);
@@ -2745,7 +2858,7 @@ mod tests {
     fn all_manga_includes_non_library_series() {
         // The downloads import favourites series from this list, so it must include
         // series that are known (opened once) but not in the library yet.
-        let db = Db(Connection::open_in_memory().unwrap());
+        let db = Db(Connection::open_in_memory().unwrap(), std::sync::OnceLock::new());
         db.0.execute_batch("CREATE TABLE manga(id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, description TEXT DEFAULT '', author TEXT DEFAULT '', artist TEXT DEFAULT '', genres TEXT DEFAULT '', status TEXT DEFAULT '', favorite INTEGER DEFAULT 0, added_at INTEGER DEFAULT 0, UNIQUE(source,key));").unwrap();
         let a = db.upsert_manga("mangadex", &MangaEntry { key: "a".into(), title: "A".into(), ..Default::default() }).unwrap();
         let b = db.upsert_manga("mangadex", &MangaEntry { key: "b".into(), title: "B".into(), ..Default::default() }).unwrap();

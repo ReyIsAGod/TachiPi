@@ -223,8 +223,9 @@ impl SyncManager {
     pub fn device_id(&self) -> String {
         fs::read_to_string(self.config_path()).ok().and_then(|x| parse_first_device_id(&x)).unwrap_or_default()
     }
-    fn client(&self) -> Result<reqwest::blocking::Client> {
-        Ok(reqwest::blocking::Client::builder().timeout(Duration::from_secs(5)).build()?)
+    fn client(&self) -> &'static reqwest::blocking::Client {
+        static C: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+        C.get_or_init(|| reqwest::blocking::Client::builder().timeout(Duration::from_secs(5)).build().expect("http client"))
     }
     fn authed(&self, c: &reqwest::blocking::Client, method: reqwest::Method, path: &str) -> reqwest::blocking::RequestBuilder {
         let mut b = c.request(method, format!("{}{path}", self.base_url()));
@@ -235,8 +236,8 @@ impl SyncManager {
     }
     /// Something answering the Syncthing REST API (with our key) is listening.
     pub fn is_up(&self) -> bool {
-        let Ok(c) = self.client() else { return false };
-        self.authed(&c, reqwest::Method::GET, "/rest/system/status")
+        let c = self.client();
+        self.authed(c, reqwest::Method::GET, "/rest/system/status")
             .send()
             .map(|r| r.status().is_success())
             .unwrap_or(false)
@@ -473,8 +474,8 @@ impl SyncManager {
             return info;
         }
         let connected: std::collections::HashMap<String, bool> = {
-            let Ok(c) = self.client() else { return info };
-            match self.authed(&c, reqwest::Method::GET, "/rest/system/connections").send() {
+            let c = self.client();
+            match self.authed(c, reqwest::Method::GET, "/rest/system/connections").send() {
                 Ok(r) if r.status().is_success() => r
                     .json::<serde_json::Value>()
                     .ok()
@@ -505,8 +506,9 @@ impl SyncManager {
                 });
             }
         }
-        if let Ok(c) = self.client() {
-            if let Ok(r) = self.authed(&c, reqwest::Method::GET, &format!("/rest/db/status?folder={META_FOLDER_ID}")).send() {
+        {
+            let c = self.client();
+            if let Ok(r) = self.authed(c, reqwest::Method::GET, &format!("/rest/db/status?folder={META_FOLDER_ID}")).send() {
                 if r.status().is_success() {
                     if let Ok(v) = r.json::<serde_json::Value>() {
                         info.folder_state = v.get("state").and_then(|s| s.as_str()).unwrap_or_default().to_string();
@@ -534,8 +536,10 @@ impl SyncManager {
         if !changed && !last_write_due {
             return Ok(false);
         }
-        let (mut applied, mut wrote) = (false, false);
+        let mut applied = false;
+        let mut prev_ts = 0;
         if let Some(doc) = crate::syncdoc::load_doc(&meta) {
+            prev_ts = doc.generated_at;
             let stats = crate::syncdoc::merge_into_db(db, &doc, scope, dl_root, &source_name)?;
             applied = stats.series_added > 0 || stats.chapters_updated > 0 || stats.removed > 0;
         }
@@ -544,7 +548,6 @@ impl SyncManager {
         // differ on every cycle, rewrite the file forever, churn Syncthing,
         // and falsely report "merged" — which used to re-render the visible
         // page every ~20s. Compare bodies ignoring generated_at.
-        let prev_ts = crate::syncdoc::load_doc(&meta).map(|d| d.generated_at).unwrap_or(0);
         let export = crate::syncdoc::build_export_at(db, scope, dl_root, &source_name, &self.device_id(), prev_ts);
         let text = serde_json::to_string_pretty(&export).unwrap_or_default();
         let cur: String = std::fs::read_to_string(&path).unwrap_or_default();
@@ -552,7 +555,6 @@ impl SyncManager {
             let mut fresh = export.clone();
             fresh.generated_at = crate::db::now();
             crate::syncdoc::save_doc(&meta, &fresh)?;
-            wrote = true;
         }
         *self.doc_hash.lock().unwrap() = {
             let b = std::fs::read(&path).unwrap_or_default();
@@ -560,9 +562,10 @@ impl SyncManager {
             b.hash(&mut h);
             format!("{:x}", h.finish())
         };
-        if wrote {
-            *self.doc_last_write.lock().unwrap() = Some(Instant::now());
-        }
+        // Stamp EVERY completed cycle, not only writes: otherwise a stable
+        // doc (no write) leaves last_write_due true forever and the full
+        // merge+export re-runs on every 2s watcher tick indefinitely.
+        *self.doc_last_write.lock().unwrap() = Some(Instant::now());
         // Only a remote-side change matters to the UI; our own re-export
         // never re-renders anything.
         Ok(applied)
@@ -643,8 +646,8 @@ impl SyncManager {
     }
 
     fn rest_get(&self, path: &str) -> Result<serde_json::Value> {
-        let c = self.client()?;
-        let r = self.authed(&c, reqwest::Method::GET, path).send()?;
+        let c = self.client();
+        let r = self.authed(c, reqwest::Method::GET, path).send()?;
         if r.status().is_success() {
             Ok(r.json()?)
         } else {
@@ -653,8 +656,8 @@ impl SyncManager {
     }
 
     fn rest_put(&self, path: &str, body: &serde_json::Value) -> Result<()> {
-        let c = self.client()?;
-        let r = self.authed(&c, reqwest::Method::PUT, path).json(body).send()?;
+        let c = self.client();
+        let r = self.authed(c, reqwest::Method::PUT, path).json(body).send()?;
         if r.status().is_success() {
             Ok(())
         } else {
@@ -663,8 +666,8 @@ impl SyncManager {
     }
 
     fn rest_delete(&self, path: &str) -> Result<()> {
-        let c = self.client()?;
-        let r = self.authed(&c, reqwest::Method::DELETE, path).send()?;
+        let c = self.client();
+        let r = self.authed(c, reqwest::Method::DELETE, path).send()?;
         if r.status().is_success() {
             Ok(())
         } else {

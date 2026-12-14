@@ -198,7 +198,27 @@ impl Aniyomi {
     /// anime calls right now" — callers use this to keep dead `anime:`
     /// sources out of Browse instead of surfacing that raw error per click.
     pub fn host_available(base: &str) -> bool {
-        Self::list_server_sources(base).is_ok()
+        // Short-TTL cache: this is a full GraphQL query used as a boolean
+        // probe from many paths (sources load, engine status, installs).
+        // Positives cache 30s, negatives 5s (a starting server shouldn't
+        // be hidden for long).
+        use std::sync::{Mutex, OnceLock};
+        use std::time::{Duration, Instant};
+        static CACHE: OnceLock<Mutex<std::collections::HashMap<String, (Instant, bool)>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+        if let Ok(map) = cache.lock() {
+            if let Some((at, v)) = map.get(base) {
+                let ttl = if *v { Duration::from_secs(30) } else { Duration::from_secs(5) };
+                if at.elapsed() < ttl {
+                    return *v;
+                }
+            }
+        }
+        let v = Self::list_server_sources(base).is_ok();
+        if let Ok(mut map) = cache.lock() {
+            map.insert(base.to_string(), (Instant::now(), v));
+        }
+        v
     }
 
     /// Only GraphQL *validation* failures (the field/type doesn't exist on

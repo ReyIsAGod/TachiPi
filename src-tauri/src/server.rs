@@ -98,6 +98,12 @@ pub struct ServerManager {
     child: Arc<Mutex<Option<Child>>>,
     stop_requested: Arc<AtomicBool>,
     root: PathBuf,
+    // Binary/version resolution caches, keyed by status snapshot + 10s TTL:
+    // DTO builds (every watcher tick, every app_meta) used to re-walk the
+    // install tree (find_java) and re-read the version marker each time.
+    // A status change (Installing -> Stopped/Running) invalidates.
+    java_cache: Arc<Mutex<Option<(Status, Instant, Option<PathBuf>)>>>,
+    version_cache: Arc<Mutex<Option<(Status, Instant, Option<String>)>>>,
 }
 
 fn set(status: &Arc<Mutex<Status>>, s: Status) {
@@ -150,7 +156,8 @@ pub fn asset_suffix() -> Result<&'static str> {
 }
 
 pub fn is_up(base: &str) -> bool {
-    let Ok(c) = reqwest::blocking::Client::builder().timeout(Duration::from_secs(2)).build() else { return false };
+    static C: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    let c = C.get_or_init(|| reqwest::blocking::Client::builder().timeout(Duration::from_secs(2)).build().expect("http client"));
     c.post(format!("{base}/api/graphql"))
         .json(&serde_json::json!({ "query": "{ __typename }" }))
         .send()
@@ -192,6 +199,8 @@ impl ServerManager {
             child: Arc::new(Mutex::new(None)),
             stop_requested: Arc::new(AtomicBool::new(false)),
             root,
+            java_cache: Arc::new(Mutex::new(None)),
+            version_cache: Arc::new(Mutex::new(None)),
         };
         if m.installed() {
             *m.status.lock().unwrap() = Status::Stopped;
@@ -214,15 +223,41 @@ impl ServerManager {
     pub fn log_path(&self) -> PathBuf {
         self.root.join("suwayomi.log")
     }
+    fn java_cached(&self) -> Option<PathBuf> {
+        let st = self.status();
+        if let Some((s, at, v)) = &*self.java_cache.lock().unwrap() {
+            if *s == st && at.elapsed() < Duration::from_secs(10) {
+                return v.clone();
+            }
+        }
+        let v = find_java(&self.install_dir());
+        // Only positive results are cached: a binary/marker appearing
+        // externally must be seen immediately, not after the TTL.
+        if v.is_some() {
+            *self.java_cache.lock().unwrap() = Some((st, Instant::now(), v.clone()));
+        }
+        v
+    }
+
     pub fn installed(&self) -> bool {
         let d = self.install_dir();
-        find_java(&d).is_some() && d.join("bin").join("Suwayomi-Server.jar").exists()
+        self.java_cached().is_some() && d.join("bin").join("Suwayomi-Server.jar").exists()
     }
 
     /// Version recorded by `do_install` in `<install>/.version`, trimmed.
     /// `None` for a missing/legacy install that predates the marker.
     pub fn installed_version(&self) -> Option<String> {
-        installed_version_at(&self.install_dir())
+        let st = self.status();
+        if let Some((s, at, v)) = &*self.version_cache.lock().unwrap() {
+            if *s == st && at.elapsed() < Duration::from_secs(10) {
+                return v.clone();
+            }
+        }
+        let v = installed_version_at(&self.install_dir());
+        if v.is_some() {
+            *self.version_cache.lock().unwrap() = Some((st, Instant::now(), v.clone()));
+        }
+        v
     }
 
     /// Whether the installed managed server differs from the pinned release
@@ -354,6 +389,8 @@ impl ServerManager {
             child: self.child.clone(),
             stop_requested: self.stop_requested.clone(),
             root: self.root.clone(),
+            java_cache: self.java_cache.clone(),
+            version_cache: self.version_cache.clone(),
         }
     }
 

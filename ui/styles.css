@@ -60,7 +60,6 @@ input, select, textarea { font-family: inherit; }
 .tb-icon { width: 21px; height: 21px; border-radius: 5px; display: block; flex: 0 0 auto; }
 .ic { width: 18px; height: 18px; fill: currentColor; stroke: none; flex: 0 0 auto; vertical-align: -3px; }
 .ic-sm { width: 14px; height: 14px; }
-.ic-xs { width: 12px; height: 12px; vertical-align: -2px; }
 .ic-hero { width: 44px; height: 44px; }
 .ic-faint { color: var(--faint); opacity: .75; }
 .banner-ic { display: inline-flex; align-items: center; color: var(--text); }
@@ -244,7 +243,6 @@ strong { font-weight: 650; }
 /* Library search: field selector at the right end of the search box. */
 .search-box.has-field select { border-left: none; border-radius: 0 999px 999px 0; padding-right: 26px; cursor: pointer; }
 .search-box.has-field input[type="search"] { border-radius: 999px 0 0 999px; }
-.search-box.has-field .sel-chev { right: 8px; }
 /* Pill toggle (e.g. Library "Unread only"): a pill-shaped switch button. */
 .pill-toggle { display: inline-flex; align-items: center; gap: 7px; padding: 6px 14px 6px 12px; border-radius: 999px;
   border: 1px solid var(--border); background: var(--panel); color: var(--muted); font-size: 13px; font-weight: 600;
@@ -352,18 +350,40 @@ select option { background: var(--bg-2); color: var(--text); }
 /* progress */
 .progress { height: 8px; border-radius: 5px; background: var(--panel-2); overflow: hidden; min-width: 120px; }
 .progress > div { height: 100%; background: var(--accent); border-radius: 5px; transition: width .3s; }
-/* Loading spinner: WHITE arc everywhere (dark theme: near-white ring;
-   light/custom themes keep the white ring readable via a soft shadow —
-   the spinner must stay white in every theme). */
-.spinner { width: 20px; height: 20px; border-radius: 50%; display: inline-block; flex: 0 0 auto;
-  background: conic-gradient(from 0deg, transparent 0deg, #ffffff 40deg, #ffffff 200deg, transparent 280deg);
-  filter: drop-shadow(0 0 1px rgba(0,0,0,.55));
-  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 2px));
-          mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 2px));
-  animation: spin .9s linear infinite; }
-.spinner.lg { width: 34px; height: 34px; }
-.spinner.sm { width: 15px; height: 15px; }
+/* Loading spinner: dots travelling between two invisible concentric
+   guide circles — A (radius R) and B (radius 2R) — both rings rotating
+   clockwise with a 2s period while the dots pulse radially over the
+   same 2s (out and back), so the loop is seamless. Large (.lg, 35px):
+   A's dots sit at 0/90/180/270° and pulse outward to B's circumference
+   while B's dots (45/135/225/315°) pulse inward to A's. Small (21px):
+   ring A only, dots pulse inward to just before neighbours would touch.
+   Dot diameter = 2/3R (4.67px) in both versions. Dots use the select
+   chevron's theme colour (--muted, via currentColor). The
+   dots are background layers on the rotating ring pseudos, so each dot
+   keeps its size while only its radial position animates. Dot diameter
+   is 2/3R (4.67px); background positions below are offset by half the
+   size reduction so dot CENTERS stay exactly on the guide circles. */
+.spinner { position: relative; display: inline-block; flex: 0 0 auto; width: 21px; height: 21px; color: var(--muted);
+  filter: drop-shadow(0 0 1px rgba(0,0,0,.55)); }
+.spinner::before, .spinner::after { content: ""; position: absolute; inset: 0; border-radius: 50%;
+  background-repeat: no-repeat; background-size: 4.67px 4.67px;
+  background-image: radial-gradient(circle closest-side, currentColor 98%, transparent 100%), radial-gradient(circle closest-side, currentColor 98%, transparent 100%), radial-gradient(circle closest-side, currentColor 98%, transparent 100%), radial-gradient(circle closest-side, currentColor 98%, transparent 100%); }
+.spinner::before { animation: spin 2s linear infinite, pulse-a-sm 2s ease-in-out infinite; }
+.spinner::after { display: none; }
+.spinner.lg { width: 35px; height: 35px; }
+.spinner.lg::before { animation: spin 2s linear infinite, pulse-a-lg 2s ease-in-out infinite; }
+.spinner.lg::after { display: block; animation: spin 2s linear infinite, pulse-b-lg 2s ease-in-out infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
+/* Layer order is always [top, right, bottom, left] (clockwise from top). */
+@keyframes pulse-a-sm {
+  0%, 100% { background-position: 8.17px 1.17px, 15.17px 8.17px, 8.17px 15.17px, 1.17px 8.17px; }
+  50% { background-position: 8.17px 2.92px, 13.42px 8.17px, 8.17px 13.42px, 2.92px 8.17px; } }
+@keyframes pulse-a-lg {
+  0%, 100% { background-position: 15.17px 8.17px, 22.17px 15.17px, 15.17px 22.17px, 8.17px 15.17px; }
+  50% { background-position: 15.17px 1.17px, 29.17px 15.17px, 15.17px 29.17px, 1.17px 15.17px; } }
+@keyframes pulse-b-lg {
+  0%, 100% { background-position: 25.07px 5.27px, 25.07px 25.07px, 5.27px 25.07px, 5.27px 5.27px; }
+  50% { background-position: 20.12px 10.22px, 20.12px 20.12px, 10.22px 20.12px, 10.22px 10.22px; } }
 /* Full-view loading block: shimmering placeholder bars + label, used instead
    of a lone spinner in empty states. */
 .loading-block { display: flex; flex-direction: column; align-items: center; gap: 16px; padding: 60px 20px; color: var(--muted); }
@@ -476,11 +496,6 @@ img.cover-broken { display: none !important; }
 .ext-group-head.collapsed .chev { transform: rotate(-90deg); }
 /* Language dropdown next to the source filter: padded custom select with
    the chevron inset from the edge (native arrow sits too close to the text). */
-.select-wrap { position: relative; display: inline-flex; }
-.select-wrap select { appearance: none; -webkit-appearance: none; padding: 9px 34px 9px 12px; border-radius: 999px; cursor: pointer; }
-.select-wrap .sel-chev { position: absolute; right: 11px; top: 50%; transform: translateY(-50%); color: var(--muted); pointer-events: none; display: inline-flex; }
-.select-wrap .sel-chev .ic { width: 18px; height: 18px; }
-.select-wrap select:hover { border-color: var(--accent-2); }
 /* Bookmarked chapter: gold-gradient outline. The row has a transparent
    border by default, so this never shifts layout. */
 .chapter-row.bookmarked { border-color: rgba(212,175,55,.55); background: linear-gradient(90deg, rgba(212,175,55,.10), transparent 55%); }
@@ -519,7 +534,7 @@ img.cover-broken { display: none !important; }
 .detail-cell .chk.chk-first input[type="checkbox"] { width: 16px; height: 16px; }
 .detail-cell .btn.small { padding: 2px 8px; font-size: 11.5px; }
 /* Genre/tag chips: many tags collapse behind "Show more". */
-.genre-chips button.more-toggle { color: var(--gold-text); border-color: rgba(212,175,55,.5); background: var(--gold-soft); font-weight: 700; }
+.genre-chips button.more-toggle { color: var(--accent-2); border-color: var(--accent); background: var(--panel); font-weight: 700; }
 /* Disabled buttons don't show tooltips — wrap carries the title instead. */
 .btn-wrap-disabled { display: inline-flex; cursor: not-allowed; }
 .chapter-row.read .row-title { color: var(--faint); font-weight: 500; }
@@ -528,6 +543,10 @@ img.cover-broken { display: none !important; }
    off-screen rows instead of laying out the whole list on every render.
    `auto` remembers each row's real height after its first render. */
 .chapter-row { content-visibility: auto; contain-intrinsic-size: auto 48px; }
+/* Same skip for the other large-N surfaces (library/browse card grids,
+   downloads/browse row lists): off-screen entries skip layout/paint. */
+#lib-body .card, #browse-body .card { content-visibility: auto; contain-intrinsic-size: auto 270px; }
+#dl-body .row, #browse-body .row { content-visibility: auto; contain-intrinsic-size: auto 60px; }
 .chapter-row:focus-visible { outline: 2px solid var(--accent-2); outline-offset: -2px; }
 .section-title { font-size: 16px; font-weight: 700; margin: 20px 0 10px; display: flex; align-items: center; gap: 10px; }
 
@@ -720,8 +739,6 @@ body.player-fullscreen #view-reader.player-fullscreen { inset: 0; padding: 0; }
 .color-kind-inputs { display: inline-flex; gap: 4px; align-items: center; }
 .color-kind-inputs input { width: 52px; text-align: center; }
 .color-kind-inputs input.color-hex { width: 92px; text-align: left; }
-.color-rgb, .color-hsl { display: inline-flex; gap: 4px; align-items: center; }
-.color-rgb input, .color-hsl input { width: 52px; text-align: center; }
 /* Saved custom-scheme presets. */
 .scheme-preset-list { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 .scheme-preset { display: inline-flex; align-items: center; gap: 8px; padding: 6px 8px 6px 12px; border-radius: 999px;

@@ -74,8 +74,6 @@ pub struct MangaDto {
     pub reader: Option<ReaderDto>,
     /// Series kind: manga | novel | anime.
     pub kind: String,
-    /// `SAnime.season_number` (Aniyomi); -1 = none / not anime.
-    pub season_number: f64,
     /// Novel text-reader settings for this series (novels only).
     pub novel_reader: Option<NovelReaderDto>,
     /// Per-series anime Sub/Dub override ("sub"|"dub"|"auto"); None = follow
@@ -122,7 +120,6 @@ impl From<&Manga> for MangaDto {
             auto_download: false,
             reader: None,
             kind: crate::source::kind_of(&m.source).to_string(),
-            season_number: m.season_number,
             novel_reader: None,
             audio_pref: None,
             quality_pref: None,
@@ -150,7 +147,10 @@ pub struct ChapterDto {
     pub last_page: i64,
     pub bookmark: bool,
     pub downloaded: bool,
-    pub queued: Option<String>, // "queued" | "failed"
+    pub queued: Option<String>, // "queued" | "failed" | "paused"
+    /// Download job id for this chapter, when one is queued/running/
+    /// paused (lets the series page offer a working Resume button).
+    pub dl_job_id: Option<u64>,
     pub progress: Option<String>, // "done/total" while running
     /// Anime watched position (seconds) / runtime; 0 = unknown.
     pub progress_secs: i64,
@@ -180,6 +180,7 @@ impl From<&Chapter> for ChapterDto {
             bookmark: c.bookmark,
             downloaded: false,
             queued: None,
+            dl_job_id: None,
             progress: None,
             progress_secs: c.progress_secs,
             duration_secs: c.duration_secs,
@@ -195,13 +196,12 @@ impl From<&Chapter> for ChapterDto {
 pub struct CategoryDto {
     pub id: i64,
     pub name: String,
-    pub sort_order: i64,
     pub count: i64,
 }
 
 impl From<&Category> for CategoryDto {
     fn from(c: &Category) -> Self {
-        Self { id: c.id, name: c.name.clone(), sort_order: c.sort_order, count: 0 }
+        Self { id: c.id, name: c.name.clone(), count: 0 }
     }
 }
 
@@ -282,7 +282,6 @@ pub struct ExtDto {
     /// Publisher APK URL for this exact store entry — sent back on
     /// install/update so duplicate packages resolve to the clicked row.
     pub apk_url: String,
-    pub code_long: i64,
 }
 
 impl From<&ExtInfo> for ExtDto {
@@ -291,7 +290,7 @@ impl From<&ExtInfo> for ExtDto {
             name: e.name.clone(), pkg: e.pkg.clone(), lang: e.lang.clone(), version: e.version.clone(),
             installed: e.installed, has_update: e.has_update, obsolete: e.obsolete, nsfw: e.nsfw,
             repo_url: e.repo_url.clone(), repo_name: e.repo_name.clone(),
-            apk_url: e.apk_url.clone(), code_long: e.code_long,
+            apk_url: e.apk_url.clone(),
         }
     }
 }
@@ -447,17 +446,11 @@ pub struct SyncDto {
     pub enabled: bool,
     pub base_url: String,
     pub log_path: String,
-    pub home_dir: String,
     pub device_id: String,
-    pub device_name: String,
     pub folder_path: String,
     pub folder_state: String,
     pub devices: Vec<SyncDeviceDto>,
     pub qr_svg: String,
-    pub share_files: bool,
-    pub scope_kind: String,
-    pub scope_extension: String,
-    pub scope_selected: Vec<String>,
     pub sources_in_library: Vec<(String, String)>,
     pub selected_names: Vec<(String, String)>,
 }
@@ -481,9 +474,7 @@ impl SyncDto {
             enabled,
             base_url: mgr.base_url(),
             log_path: mgr.log_path().to_string_lossy().to_string(),
-            home_dir: mgr.home_dir().to_string_lossy().to_string(),
             device_id: if info.device_id.is_empty() { mgr.device_id() } else { info.device_id },
-            device_name: mgr.device_name(),
             folder_path: mgr.folder_path().to_string_lossy().to_string(),
             folder_state: info.folder_state,
             devices: info
@@ -492,10 +483,6 @@ impl SyncDto {
                 .map(|d| SyncDeviceDto { id: d.id, name: d.name, connected: d.connected, on_folder: d.on_folder, on_files: d.on_files })
                 .collect(),
             qr_svg: mgr.device_qr_svg(),
-            share_files: mgr.share_files(),
-            scope_kind: scope.kind.clone(),
-            scope_extension: scope.extension.clone(),
-            scope_selected: scope.selected.clone(),
             sources_in_library: scope.sources.clone(),
             selected_names: scope.selected_names.clone(),
         }
@@ -659,9 +646,6 @@ pub struct EngineDto {
 
 /// Scope as the Settings page needs it (filled from the settings store).
 pub struct SyncScopeView {
-    pub kind: String,
-    pub extension: String,
-    pub selected: Vec<String>,
     pub sources: Vec<(String, String)>,
     pub selected_names: Vec<(String, String)>,
 }

@@ -164,6 +164,9 @@ pub struct PlayerManager {
     /// area. The standalone mpv window is minimized while this is set, and
     /// `layout_standalone` keeps remembering bounds without re-showing it.
     popup_hidden: Arc<AtomicBool>,
+    // Status-keyed + 10s-TTL binary-resolution caches (see mpv_binary).
+    mpv_cache: Arc<Mutex<Option<(Status, Instant, Option<PathBuf>)>>>,
+    ffmpeg_cache: Arc<Mutex<Option<(Status, Instant, Option<PathBuf>)>>>,
 }
 
 impl PlayerManager {
@@ -185,6 +188,8 @@ impl PlayerManager {
             session: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             last_standalone: Arc::new(Mutex::new(None)),
             popup_hidden: Arc::new(AtomicBool::new(false)),
+            mpv_cache: Arc::new(Mutex::new(None)),
+            ffmpeg_cache: Arc::new(Mutex::new(None)),
         };
         if m.installed() {
             *m.status.lock().unwrap() = Status::Ready;
@@ -201,7 +206,19 @@ impl PlayerManager {
         self.root.join("player.log")
     }
     pub fn mpv_binary(&self) -> Option<PathBuf> {
-        self.managed_mpv_binary().or_else(system_mpv_binary)
+        // Status-keyed + 10s TTL (DTO builds used to re-walk the player
+        // dir / rescan PATH on every tick).
+        let st = self.status();
+        if let Some((s, at, v)) = &*self.mpv_cache.lock().unwrap() {
+            if *s == st && at.elapsed() < Duration::from_secs(10) {
+                return v.clone();
+            }
+        }
+        let v = self.managed_mpv_binary().or_else(system_mpv_binary);
+        if v.is_some() {
+            *self.mpv_cache.lock().unwrap() = Some((st, Instant::now(), v.clone()));
+        }
+        v
     }
 
     /// mpv inside the managed player dir (the pinned download from the
@@ -281,7 +298,17 @@ impl PlayerManager {
     }
 
     pub fn ffmpeg_binary(&self) -> Option<PathBuf> {
-        self.managed_ffmpeg_binary().or_else(system_ffmpeg_binary)
+        let st = self.status();
+        if let Some((s, at, v)) = &*self.ffmpeg_cache.lock().unwrap() {
+            if *s == st && at.elapsed() < Duration::from_secs(10) {
+                return v.clone();
+            }
+        }
+        let v = self.managed_ffmpeg_binary().or_else(system_ffmpeg_binary);
+        if v.is_some() {
+            *self.ffmpeg_cache.lock().unwrap() = Some((st, Instant::now(), v.clone()));
+        }
+        v
     }
 
     /// ffmpeg inside the managed player dir (the pinned download every
