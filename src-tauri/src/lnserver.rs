@@ -41,10 +41,17 @@ fn set(status: &Arc<Mutex<Status>>, s: Status) {
 }
 
 /// (archive file name, pinned SHA-256) for this platform's Node build.
+/// Digests are nodejs.org's official SHASUMS256.txt for the pinned release.
 fn node_asset() -> Result<(&'static str, &'static str)> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
+    node_asset_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn node_asset_for(os: &str, arch: &str) -> Result<(&'static str, &'static str)> {
+    match (os, arch) {
         ("windows", "x86_64") => Ok(("node-v22.14.0-win-x64.zip", "55b639295920b219bb2acbcfa00f90393a2789095b7323f79475c9f34795f217")),
+        ("windows", "aarch64") => Ok(("node-v22.14.0-win-arm64.zip", "2d71f5f9b2fffa33baa108c07d74b0d24e0c3dd8f441d567772ae0e3dd4b1a22")),
         ("linux", "x86_64") => Ok(("node-v22.14.0-linux-x64.tar.gz", "9d942932535988091034dc94cc5f42b6dc8784d6366df3a36c4c9ccb3996f0c2")),
+        ("linux", "aarch64") => Ok(("node-v22.14.0-linux-arm64.tar.gz", "8cf30ff7250f9463b53c18f89c6c606dfda70378215b2c905d0a9a8b08bd45e0")),
         ("macos", "aarch64") => Ok(("node-v22.14.0-darwin-arm64.tar.gz", "e9404633bc02a5162c5c573b1e2490f5fb44648345d64a958b17e325729a5e42")),
         ("macos", "x86_64") => Ok(("node-v22.14.0-darwin-x64.tar.gz", "6698587713ab565a94a360e091df9f6d91c8fadda6d00f0cf6526e9b40bed250")),
         (o, a) => Err(anyhow!("there is no Node build for {o}/{a}; light-novel plugins are unavailable on this platform")),
@@ -168,7 +175,10 @@ impl LnServerManager {
         std::thread::spawn(move || match do_install(&root, &status) {
             Ok(()) => set(&status, Status::Stopped),
             Err(e) => {
-                let _ = fs::remove_dir_all(root.join("ln-host"));
+                // do_install swaps only after verify, restoring the old
+                // install on failure — clean scratch artifacts only,
+                // never ln-host itself.
+                let _ = fs::remove_dir_all(root.join("ln-extract-tmp"));
                 let _ = fs::remove_file(root.join("ln-download.part"));
                 set(&status, Status::Failed(format!("Install failed: {e}")));
             }
@@ -232,9 +242,18 @@ impl LnServerManager {
 
     pub fn stop(&self) {
         self.stop_requested.store(true, Ordering::SeqCst);
+        let mut killed_owned = false;
         if let Some(mut c) = self.child.lock().unwrap().take() {
             let _ = c.kill();
             let _ = c.wait();
+            killed_owned = true;
+        }
+        // Attached-running case (start() found a host already answering and
+        // took no ownership): verified-kill the listener under our install
+        // dir, like the Suwayomi manager — otherwise the orphan keeps the
+        // port (and on Windows, node.exe) locked while we report Stopped.
+        if !killed_owned {
+            crate::server::kill_port_listener(PORT, &self.install_dir());
         }
         let s = if self.installed() { Status::Stopped } else { Status::NotInstalled };
         if !matches!(self.status(), Status::Installing { .. }) {
@@ -275,14 +294,32 @@ fn spawn_host(node: &Path, install: &Path, plugins_dir: &Path, log: &Path, token
 
 
 fn do_install(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
-    let (asset, want_sha) = node_asset()?;
-    let url = std::env::var("TACHIPI_LN_NODE_URL").unwrap_or_else(|_| format!("https://nodejs.org/dist/{NODE_VERSION}/{asset}"));
+    // Override first (like Suwayomi): a TACHIPI_LN_NODE_URL dev build must
+    // install even on a tuple with no pinned asset, and skips the SHA pin
+    // (a custom build never matches it — previously overrides could
+    // never pass verification at all).
+    let override_url = std::env::var("TACHIPI_LN_NODE_URL").ok();
+    let (asset, pinned_sha): (&str, Option<&str>) = match node_asset() {
+        Ok((a, s)) => (a, Some(s)),
+        Err(e) => {
+            if override_url.is_none() {
+                return Err(e);
+            }
+            ("", None)
+        }
+    };
+    let want_sha: Option<&str> = if override_url.is_some() { None } else { pinned_sha };
+    let url = override_url.unwrap_or_else(|| format!("https://nodejs.org/dist/{NODE_VERSION}/{asset}"));
     fs::create_dir_all(root)?;
     let archive = root.join("ln-download.part");
     let tmp = root.join("ln-extract-tmp");
     let install = root.join("ln-host");
+    let old_install = root.join("ln-host-old");
     let _ = fs::remove_dir_all(&tmp);
-    let _ = fs::remove_dir_all(&install);
+    let _ = fs::remove_dir_all(&old_install);
+    // NOTE: the live install dir is NOT removed up front (Suwayomi
+    // pattern): swapped only after download + SHA + layout verification,
+    // with the old install restored on any later failure.
 
     let client = reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(30)).timeout(None).user_agent("TachiPi/0.1").build()?;
     let mut resp = client.get(&url).send()?.error_for_status()?;
@@ -308,15 +345,18 @@ fn do_install(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
             return Err(anyhow!("download was cut short"));
         }
     }
-    if sha256_hex(&bytes) != want_sha {
-        return Err(anyhow!("downloaded Node archive failed its SHA-256 check — please try again"));
+    if let Some(want) = want_sha {
+        let got = sha256_hex(&bytes);
+        if got != want {
+            return Err(anyhow!("downloaded Node archive failed its SHA-256 check (expected {want}, got {got}) — please try again"));
+        }
     }
     fs::write(&archive, &bytes)?;
     drop(bytes);
 
     fs::create_dir_all(&tmp)?;
     set(status, Status::Installing { msg: "Unpacking…".into(), frac: 0.7 });
-    if asset.ends_with(".zip") {
+    if crate::server::url_is_zip(&url) {
         let mut ar = zip::ZipArchive::new(File::open(&archive)?)?;
         let n = ar.len();
         for i in 0..n {
@@ -348,7 +388,51 @@ fn do_install(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
         #[cfg(unix)]
         chmod_tree(&tmp)?;
     }
-    finish_install(&tmp, &archive, &install, status)
+    // Verify the extracted layout BEFORE touching the live install:
+    // a node binary at the top level or under bin/.
+    {
+        let mut entries: Vec<PathBuf> = fs::read_dir(&tmp)?.flatten().map(|e| e.path()).collect();
+        let top = if entries.len() == 1 && entries[0].is_dir() { entries.remove(0) } else { tmp.clone() };
+        let node_name = if cfg!(windows) { "node.exe" } else { "node" };
+        if !top.join(node_name).exists() && !top.join("bin").join(node_name).exists() {
+            return Err(anyhow!("the downloaded Node package has an unexpected layout"));
+        }
+    }
+    // Stop an attached/orphaned host before swapping files under it
+    // (owned-child reinstalls are already refused by install()'s guard,
+    // but an orphan from a previous app run holds node.exe locked on
+    // Windows). Verified kill + bounded wait for the port to go quiet.
+    crate::server::kill_port_listener(PORT, &install);
+    {
+        let base = format!("http://127.0.0.1:{PORT}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while is_up(&base) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        if is_up(&base) {
+            return Err(anyhow!("the running light-novel host did not stop — stop it and try again"));
+        }
+    }
+    // Swap: old install aside, finish (move + npm install) into a fresh
+    // install dir, old deleted on success / restored on failure. The
+    // previously-working install survives any download/verify failure.
+    let had_old = install.exists();
+    if had_old {
+        fs::rename(&install, &old_install)?;
+    }
+    match finish_install(&tmp, &archive, &install, status) {
+        Ok(()) => {
+            let _ = fs::remove_dir_all(&old_install);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = fs::remove_dir_all(&install);
+            if had_old {
+                let _ = fs::rename(&old_install, &install);
+            }
+            Err(e)
+        }
+    }
 }
 
 
@@ -363,7 +447,11 @@ fn finish_install(tmp: &Path, archive: &Path, install: &Path, status: &Arc<Mutex
             let _ = fs::rename(&src, install.join(name));
         }
     }
-    for name in ["bin", "lib", "include", "share"] {
+    // node_modules MUST be in this list: the Windows zip keeps npm at
+    // top-level node_modules/ (unix keeps it under lib/), and omitting it
+    // here silently deleted the whole npm tree with tmp on Windows —
+    // npm install was then skipped and the host ran without dependencies.
+    for name in ["bin", "lib", "include", "share", "node_modules"] {
         if top.join(name).exists() {
             let _ = fs::rename(top.join(name), install.join(name));
         }
@@ -382,7 +470,14 @@ fn finish_install(tmp: &Path, archive: &Path, install: &Path, status: &Arc<Mutex
     let node = install.join(node_name);
     let node = if node.exists() { node } else { install.join("bin").join(node_name) };
     if npm.exists() && node.exists() {
-        let out = Command::new(&node).arg(&npm).arg("install").arg("--omit=dev").arg("--no-audit").arg("--no-fund").current_dir(&host).stdout(Stdio::null()).stderr(Stdio::piped()).output();
+        let mut npm_cmd = Command::new(&node);
+        npm_cmd.arg(&npm).arg("install").arg("--omit=dev").arg("--no-audit").arg("--no-fund").current_dir(&host).stdout(Stdio::null()).stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            npm_cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW (node.exe is a console app)
+        }
+        let out = npm_cmd.output();
         match out {
             Ok(o) if o.status.success() => {}
             Ok(o) => return Err(anyhow!("npm install failed: {}", String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("unknown error"))),
@@ -419,6 +514,22 @@ mod tests {
         let (name, sha) = node_asset().unwrap();
         assert!(name.starts_with("node-v22.14.0-"));
         assert_eq!(sha.len(), 64);
+        // Every OS/arch the sync engine supports also has a pinned Node
+        // build — the tables must not drift apart again.
+        for (os, arch, frag) in [
+            ("windows", "x86_64", "win-x64.zip"),
+            ("windows", "aarch64", "win-arm64.zip"),
+            ("linux", "x86_64", "linux-x64.tar.gz"),
+            ("linux", "aarch64", "linux-arm64.tar.gz"),
+            ("macos", "aarch64", "darwin-arm64.tar.gz"),
+            ("macos", "x86_64", "darwin-x64.tar.gz"),
+        ] {
+            let (n, s) = node_asset_for(os, arch).unwrap();
+            assert!(n.ends_with(frag), "{os}/{arch}: {n}");
+            assert_eq!(s.len(), 64, "{os}/{arch}");
+            assert!(s.chars().all(|c| c.is_ascii_hexdigit()), "{os}/{arch}");
+        }
+        assert!(node_asset_for("freebsd", "x86_64").is_err());
     }
 }
 

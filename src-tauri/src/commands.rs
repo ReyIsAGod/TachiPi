@@ -350,20 +350,25 @@ pub async fn open_entry(state: State<'_, Arc<S>>, source_id: String, entry: Entr
     .await
 }
 
-pub fn apply_details(state: &AppState, id: i64, e: &MangaEntry) {
+pub fn apply_details(state: &AppState, id: i64, e: &MangaEntry) -> Result<()> {
     let old = state.db().manga(id);
-    state.db().update_details(id, e);
-    if let Some(o) = old {
+    // Rename the downloads folder BEFORE updating the title row: on
+    // Windows the rename can fail transiently (Explorer/AV holding a
+    // file), and failing loudly with the DB unchanged beats silently
+    // diverging folder vs. title (the old `let _ =` swallowed it).
+    if let Some(o) = &old {
         if !e.title.is_empty() && o.title != e.title {
             let mut renamed = o.clone();
             renamed.title = e.title.clone();
-            if let (Some(from), Some(to)) = (state.manga_dl_dir(&o), state.manga_dl_dir(&renamed)) {
+            if let (Some(from), Some(to)) = (state.manga_dl_dir(o), state.manga_dl_dir(&renamed)) {
                 if from.exists() && !to.exists() {
-                    let _ = std::fs::rename(from, to);
+                    std::fs::rename(&from, &to).map_err(|err| anyhow::anyhow!("renaming the downloads folder for \"{}\" failed: {err}", o.title))?;
                 }
             }
         }
     }
+    state.db().update_details(id, e);
+    Ok(())
 }
 
 
@@ -377,7 +382,7 @@ pub async fn refresh_manga(state: State<'_, Arc<S>>, id: i64, with_cover: bool) 
         // download inside refresh_meta_title is best-effort).
         let _ = with_cover;
         let (e, _) = logic::refresh_meta_title(&*src, &m.key, &m.title, m.cover.clone())?;
-        apply_details(&st, id, &e);
+        apply_details(&st, id, &e)?;
         // Refresh chapters too (details refresh in the old app fetched
         // both) — best-effort: a crashing episode fetch (e.g. extension
         // "lateinit url" bug) must not fail the whole refresh or leave
@@ -418,10 +423,16 @@ pub async fn remove_from_library(state: State<'_, Arc<S>>, id: i64, delete_downl
             let db = st.db();
             (db.manga(id), db.chapters(id).into_iter().map(|c| c.id).collect::<Vec<_>>())
         };
-        if let Some(m) = m {
+        if let Some(m) = &m {
             if delete_downloads {
-                if let Some(dir) = st.manga_dl_dir(&m) {
-                    let _ = std::fs::remove_dir_all(&dir);
+                if let Some(dir) = st.manga_dl_dir(m) {
+                    // Surface failures instead of silently orphaning the
+                    // folder while the DB/sync tombstone says "removed"
+                    // (on Windows a locked file made this a silent no-op;
+                    // POSIX unlink rarely fails, hence the asymmetry).
+                    if dir.exists() {
+                        std::fs::remove_dir_all(&dir).map_err(|e| anyhow::anyhow!("could not delete the downloads folder {}: {e}", dir.display()))?;
+                    }
                 }
             }
             // Latest change wins everywhere: deleting downloads is a sync event too.
@@ -1332,8 +1343,12 @@ pub async fn refresh_library_meta(state: State<'_, Arc<S>>) -> CmdResult<String>
             };
             match logic::refresh_meta_title(&*src, &full.key, &full.title, full.cover.clone()) {
                 Ok((e, _)) => {
-                    apply_details(&st, m.id, &e);
-                    ok += 1;
+                    // A failed folder rename counts as failed (details
+                    // were NOT applied — apply_details renames first).
+                    match apply_details(&st, m.id, &e) {
+                        Ok(()) => ok += 1,
+                        Err(_) => failed += 1,
+                    }
                 }
                 Err(_) => failed += 1,
             }
@@ -2946,15 +2961,26 @@ pub async fn player_toggle_fullscreen(state: State<'_, Arc<S>>) -> CmdResult<boo
         let mut now = false;
         if let Some(win) = app.get_webview_window("main") {
             now = win.is_fullscreen().unwrap_or(false);
-            let _ = win.set_fullscreen(!now);
-            now = !now;
+            // Report the state the OS actually reached, not the intent:
+            // set_fullscreen can be rejected (e.g. another Space active).
+            if win.set_fullscreen(!now).is_ok() {
+                now = !now;
+            }
         }
         // mpv's own fullscreen only applies to its standalone fallback
         // window (no embedded host); toggling it while embedded would
         // fullscreen the child HWND — invisible no-op that can desync.
+        // macOS/Linux deliberately skip this: on macOS the player window
+        // is a borderless always-on-top window that `player_layout`
+        // positions over the (now fullscreen) app stage (fullscreening
+        // that separate window would cover the app's own fullscreen
+        // control bar), and on Linux with the embedded X11 host (like
+        // Windows embedded) the Tauri window fullscreen + host re-layout
+        // is the whole story. Linux standalone (no X11) behaves as macOS.
         // Never let this best-effort IPC call surface an error (it raced
         // episode-switch respawns and produced the "player IPC connect
         // failed: os error 2" toast on Back).
+        #[cfg(windows)]
         if !st.player.ipc_name().is_empty() && st.player.video_host() == 0 {
             let _ = st.player.toggle_fullscreen().map_err(|e| {
                 let _ = e;
@@ -2994,8 +3020,9 @@ pub async fn window_toggle_fullscreen(state: State<'_, Arc<S>>) -> CmdResult<boo
         let mut now = false;
         if let Some(win) = app.get_webview_window("main") {
             now = win.is_fullscreen().unwrap_or(false);
-            let _ = win.set_fullscreen(!now);
-            now = !now;
+            if win.set_fullscreen(!now).is_ok() {
+                now = !now;
+            }
         }
         Ok(now)
     })
@@ -3017,24 +3044,94 @@ pub async fn player_stop(state: State<'_, Arc<S>>) -> CmdResult<()> {
 pub async fn player_layout(state: State<'_, Arc<S>>, x: f64, y: f64, w: f64, h: f64, scale: f64, visible: bool) -> CmdResult<()> {
     let st = state.inner().clone();
     let app = st.app.clone();
-    let app2 = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        let Some(parent) = main_window_hwnd(&app2) else { return };
-        if !visible || w <= 0.0 || h <= 0.0 {
-            st.player.layout_video_host(parent, (0, 0, 0, 0));
-            return;
-        }
-        let s = if scale > 0.0 { scale } else { 1.0 };
-        st.player.layout_video_host(
-            parent,
-            (
-                (x * s).round() as i32,
-                (y * s).round() as i32,
-                (w * s).round() as i32,
-                (h * s).round() as i32,
-            ),
-        );
-    });
+    // Windows: move/resize the embedded child HWND (must run on the UI
+    // thread). macOS/Linux: mpv is a separate borderless top-level window;
+    // translate the webview-relative rect into screen physical px and drive
+    // mpv's runtime `geometry` property off the main thread (IPC may block
+    // while mpv starts, and that must never freeze the UI).
+    #[cfg(windows)]
+    {
+        let app2 = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let Some(parent) = main_window_hwnd(&app2) else { return };
+            if !visible || w <= 0.0 || h <= 0.0 {
+                st.player.layout_video_host(parent, (0, 0, 0, 0));
+                return;
+            }
+            let s = if scale > 0.0 { scale } else { 1.0 };
+            st.player.layout_video_host(
+                parent,
+                (
+                    (x * s).round() as i32,
+                    (y * s).round() as i32,
+                    (w * s).round() as i32,
+                    (h * s).round() as i32,
+                ),
+            );
+        });
+    }
+    #[cfg(target_os = "linux")]
+    if st.player.video_host() != 0 {
+        // Embedded X11 host window: same window-local physical rects as
+        // the Windows child HWND, laid out on the UI thread. (Falls
+        // through to the standalone path below when embedding is
+        // unavailable, e.g. a pure-Wayland session without XWayland.)
+        let app2 = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let Some(parent) = main_window_hwnd(&app2) else { return };
+            if !visible || w <= 0.0 || h <= 0.0 {
+                st.player.layout_video_host(parent, (0, 0, 0, 0));
+                return;
+            }
+            let s = if scale > 0.0 { scale } else { 1.0 };
+            st.player.layout_video_host(
+                parent,
+                (
+                    (x * s).round() as i32,
+                    (y * s).round() as i32,
+                    (w * s).round() as i32,
+                    (h * s).round() as i32,
+                ),
+            );
+        });
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+        run_blocking(move || {
+            use tauri::Manager;
+            let Some(win) = app.get_webview_window("main") else { return Ok(()) };
+            let bounds = if !visible || w <= 0.0 || h <= 0.0 {
+                None
+            } else {
+                let s = if scale > 0.0 { scale } else { 1.0 };
+                let bw = (w * s).round() as i32;
+                let bh = (h * s).round() as i32;
+                // Webview rect -> screen physical px. inner_position() is
+                // the client-area origin, matching getBoundingClientRect's
+                // viewport origin (decorations excluded).
+                let (ox, oy) = win
+                    .inner_position()
+                    .map(|p| (p.x, p.y))
+                    .unwrap_or((0, 0));
+                let px = ox + (x * s).round() as i32;
+                #[allow(unused_mut)]
+                let mut py = oy + (y * s).round() as i32;
+                // mpv's --geometry uses a bottom-left origin on macOS.
+                #[cfg(target_os = "macos")]
+                {
+                    if let Ok(Some(mon)) = win.primary_monitor() {
+                        let mh = mon.size().height as i32;
+                        py = mh - (py + bh);
+                    }
+                }
+                Some((px, py, bw, bh))
+            };
+            st.player.layout_standalone(bounds)?;
+            Ok(())
+        })
+        .await?;
+    }
     Ok(())
 }
 
@@ -3047,25 +3144,68 @@ pub async fn player_layout(state: State<'_, Arc<S>>, x: f64, y: f64, w: f64, h: 
 #[tauri::command]
 pub async fn player_overlay_cutout(state: State<'_, Arc<S>>, x: f64, y: f64, w: f64, h: f64, scale: f64, visible: bool) -> CmdResult<()> {
     let st = state.inner().clone();
-    let app = st.app.clone();
-    let app2 = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        let Some(parent) = main_window_hwnd(&app2) else { return };
-        if !visible || w <= 0.0 || h <= 0.0 {
-            st.player.set_overlay_cutout(parent, None);
-            return;
-        }
-        let s = if scale > 0.0 { scale } else { 1.0 };
-        st.player.set_overlay_cutout(
-            parent,
-            Some((
-                (x * s).round() as i32,
-                (y * s).round() as i32,
-                (w * s).round() as i32,
-                (h * s).round() as i32,
-            )),
-        );
-    });
+    // Windows: clip a hole out of the embedded child HWNDs (must run on the
+    // main thread because window regions are UI-thread state).
+    #[cfg(windows)]
+    {
+        let app = st.app.clone();
+        let app2 = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let Some(parent) = main_window_hwnd(&app2) else { return };
+            if !visible || w <= 0.0 || h <= 0.0 {
+                st.player.set_overlay_cutout(parent, None);
+                return;
+            }
+            let s = if scale > 0.0 { scale } else { 1.0 };
+            st.player.set_overlay_cutout(
+                parent,
+                Some((
+                    (x * s).round() as i32,
+                    (y * s).round() as i32,
+                    (w * s).round() as i32,
+                    (h * s).round() as i32,
+                )),
+            );
+        });
+    }
+    // Linux embedded (X11 host): shape a popup-shaped hole out of the host
+    // and mpv's child window (XShape), on the UI thread like Windows.
+    #[cfg(target_os = "linux")]
+    if st.player.video_host() != 0 {
+        let app = st.app.clone();
+        let app2 = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let Some(parent) = main_window_hwnd(&app2) else { return };
+            if !visible || w <= 0.0 || h <= 0.0 {
+                st.player.set_overlay_cutout(parent, None);
+                return;
+            }
+            let s = if scale > 0.0 { scale } else { 1.0 };
+            st.player.set_overlay_cutout(
+                parent,
+                Some((
+                    (x * s).round() as i32,
+                    (y * s).round() as i32,
+                    (w * s).round() as i32,
+                    (h * s).round() as i32,
+                )),
+            );
+        });
+        return Ok(());
+    }
+    // macOS (and Linux standalone fallback): the player is a separate
+    // top-level window that cannot be hole-punched, so a popup over the
+    // video (player-settings popover) minimizes it for as long as it is
+    // open. Off the UI thread: IPC may block while mpv starts.
+    #[cfg(not(windows))]
+    {
+        let _ = (x, y, w, h, scale);
+        run_blocking(move || {
+            st.player.set_popup_hidden(visible);
+            Ok(())
+        })
+        .await?;
+    }
     Ok(())
 }
 
@@ -3080,7 +3220,21 @@ fn main_window_hwnd(app: &tauri::AppHandle) -> Option<isize> {
         _ => None,
     }
 }
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn main_window_hwnd(app: &tauri::AppHandle) -> Option<isize> {
+    use tauri::Manager;
+    let win = app.get_webview_window("main")?;
+    use raw_window_handle::HasWindowHandle;
+    let handle = win.window_handle().ok()?;
+    // Xlib handle (X11/XWayland session): the XID is the parent window the
+    // embedded mpv host is created under. A Wayland handle has no XID —
+    // embedding is impossible there and playback uses the standalone path.
+    match handle.as_raw() {
+        raw_window_handle::RawWindowHandle::Xlib(h) => Some(h.window as isize),
+        _ => None,
+    }
+}
+#[cfg(not(any(windows, target_os = "linux")))]
 fn main_window_hwnd(_app: &tauri::AppHandle) -> Option<isize> {
     None
 }
@@ -3279,9 +3433,53 @@ pub async fn migrate_series(state: State<'_, Arc<S>>, manga_id: i64, source_id: 
 }
 
 
+/// Show a native file dialog on the UI thread, parented to the main
+/// window (Windows/macOS): parented = modal to our window instead of
+/// opening behind it, and macOS panels are main-thread-affine (the sync
+/// API off the AppKit main thread is unsafe). Outer `None` = the
+/// main-thread dispatch itself failed (caller falls back to the
+/// blocking-pool dialog); `Some(None)` = user cancelled.
+/// Linux keeps the xdg-portal dialog on the blocking pool (the portal
+/// parents windows itself and needs no main-thread hop).
+#[cfg(any(windows, target_os = "macos"))]
+fn dialog_on_main<F>(app: &tauri::AppHandle, build: F) -> Option<Option<PathBuf>>
+where
+    F: FnOnce(rfd::FileDialog) -> Option<PathBuf> + Send + 'static,
+{
+    use tauri::Manager;
+    let (tx, rx) = std::sync::mpsc::channel::<Option<PathBuf>>();
+    let app2 = app.clone();
+    if app
+        .run_on_main_thread(move || {
+            let result = app2.get_webview_window("main").and_then(|win| build(rfd::FileDialog::new().set_parent(&win)));
+            let _ = tx.send(result);
+        })
+        .is_err()
+    {
+        return None;
+    }
+    rx.recv().ok()
+}
+
 #[tauri::command]
-pub async fn pick_folder(start: String) -> CmdResult<Option<String>> {
+pub async fn pick_folder(state: State<'_, Arc<S>>, start: String) -> CmdResult<Option<String>> {
+    let app = state.inner().app.clone();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = &app;
     run_blocking(move || {
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let start = start.clone();
+            if let Some(p) = dialog_on_main(&app, move |d| {
+                let mut d = d;
+                if !start.is_empty() {
+                    d = d.set_directory(&start);
+                }
+                d.pick_folder()
+            }) {
+                return Ok(p.map(|p| p.to_string_lossy().to_string()));
+            }
+        }
         let mut d = rfd::FileDialog::new();
         if !start.is_empty() {
             d = d.set_directory(&start);
@@ -3292,9 +3490,32 @@ pub async fn pick_folder(start: String) -> CmdResult<Option<String>> {
 }
 
 #[tauri::command]
-pub async fn pick_file(filters: Vec<(String, Vec<String>)>) -> CmdResult<Option<String>> {
+pub async fn pick_file(state: State<'_, Arc<S>>, filters: Vec<(String, Vec<String>)>, start: String) -> CmdResult<Option<String>> {
+    let app = state.inner().app.clone();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = &app;
     run_blocking(move || {
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let filters = filters.clone();
+            let start = start.clone();
+            if let Some(p) = dialog_on_main(&app, move |d| {
+                let mut d = d;
+                if !start.is_empty() {
+                    d = d.set_directory(&start);
+                }
+                for (name, exts) in &filters {
+                    d = d.add_filter(name, exts);
+                }
+                d.pick_file()
+            }) {
+                return Ok(p.map(|p| p.to_string_lossy().to_string()));
+            }
+        }
         let mut d = rfd::FileDialog::new();
+        if !start.is_empty() {
+            d = d.set_directory(&start);
+        }
         for (name, exts) in &filters {
             d = d.add_filter(name, exts);
         }
@@ -3304,9 +3525,33 @@ pub async fn pick_file(filters: Vec<(String, Vec<String>)>) -> CmdResult<Option<
 }
 
 #[tauri::command]
-pub async fn save_file(default_name: String, filters: Vec<(String, Vec<String>)>) -> CmdResult<Option<String>> {
+pub async fn save_file(state: State<'_, Arc<S>>, default_name: String, filters: Vec<(String, Vec<String>)>, start: String) -> CmdResult<Option<String>> {
+    let app = state.inner().app.clone();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = &app;
     run_blocking(move || {
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let filters = filters.clone();
+            let start = start.clone();
+            let default_name = default_name.clone();
+            if let Some(p) = dialog_on_main(&app, move |d| {
+                let mut d = d.set_file_name(&default_name);
+                if !start.is_empty() {
+                    d = d.set_directory(&start);
+                }
+                for (name, exts) in &filters {
+                    d = d.add_filter(name, exts);
+                }
+                d.save_file()
+            }) {
+                return Ok(p.map(|p| p.to_string_lossy().to_string()));
+            }
+        }
         let mut d = rfd::FileDialog::new().set_file_name(&default_name);
+        if !start.is_empty() {
+            d = d.set_directory(&start);
+        }
         for (name, exts) in &filters {
             d = d.add_filter(name, exts);
         }
@@ -3377,7 +3622,20 @@ pub fn open_url(url: &str) -> std::io::Result<()> {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        std::process::Command::new("xdg-open").arg(url).spawn().map(|_| ())
+        // xdg-open is not guaranteed on minimal Linux installs (and
+        // spawn failure there used to surface as a bare NotFound while
+        // Windows/macOS essentially cannot fail this way). Fall back to
+        // `gio open` (glib2, present wherever GTK is), then report both.
+        match std::process::Command::new("xdg-open").arg(url).spawn() {
+            Ok(_) => Ok(()),
+            Err(xdg_err) => match std::process::Command::new("gio").args(["open", url]).spawn() {
+                Ok(_) => Ok(()),
+                Err(_) => Err(std::io::Error::new(
+                    xdg_err.kind(),
+                    format!("could not open the link (no working xdg-open or gio found): {xdg_err}"),
+                )),
+            },
+        }
     }
 }
 

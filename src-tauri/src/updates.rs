@@ -38,27 +38,44 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
     }
 }
 
+/// Preferred download asset suffixes (installer first, then portable)
+/// for an OS/arch pair. Exact-arch on Linux/macOS — offering an x86_64
+/// .deb to an ARM64 Linux machine (or any first-listed asset to an
+/// unsupported platform, as the old fallback did) installs the wrong
+/// build or fails cryptically. Windows is the one exception: there is
+/// no ARM64 Windows build, and the x64 installer/portable run there
+/// under emulation, so any Windows arch maps to the x64 pair.
+fn asset_suffixes_for(os: &str, arch: &str) -> &'static [&'static str] {
+    match (os, arch) {
+        ("windows", _) => &["windows-x64-setup.exe", "windows-x64.zip"],
+        ("linux", "x86_64") => &["linux-x64.deb", "linux-x64.tar.gz"],
+        ("linux", "aarch64") => &["linux-arm64.deb", "linux-arm64.tar.gz"],
+        ("macos", "aarch64") => &["macos-arm64.pkg", "macos-arm64.tar.gz"],
+        ("macos", "x86_64") => &["macos-x64.pkg", "macos-x64.tar.gz"],
+        _ => &[],
+    }
+}
+
 /// Preferred download asset: the executable installer for this platform,
-/// falling back to the portable zip/tarball (older releases).
-fn pick_asset(v: &Value) -> Option<String> {
+/// falling back to the portable zip/tarball (older releases). `None`
+/// when the release has no build for this platform — never an unrelated
+/// asset (the UI then links to the release page generically).
+fn pick_asset_for(v: &Value, os: &str, arch: &str) -> Option<String> {
     let assets = v["assets"].as_array()?;
     let name = |a: &Value| a["name"].as_str().unwrap_or_default().to_string();
     let url = |a: &Value| a["browser_download_url"].as_str().map(String::from);
-    let want: &[&str] = match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("windows", _) => &["windows-x64-setup.exe", "windows-x64.zip"],
-        ("linux", _) => &["linux-x64.deb", "linux-x64.tar.gz"],
-        ("macos", "aarch64") => &["macos-arm64.pkg", "macos-arm64.tar.gz"],
-        ("macos", _) => &["macos-x64.pkg", "macos-x64.tar.gz"],
-        _ => &[],
-    };
-    for suffix in want {
+    for suffix in asset_suffixes_for(os, arch) {
         if let Some(a) = assets.iter().find(|a| name(a).ends_with(suffix)) {
             if let Some(u) = url(a) {
                 return Some(u);
             }
         }
     }
-    assets.iter().find_map(url)
+    None
+}
+
+fn pick_asset(v: &Value) -> Option<String> {
+    pick_asset_for(v, std::env::consts::OS, std::env::consts::ARCH)
 }
 
 fn parse_release(v: &Value) -> ReleaseInfo {
@@ -115,7 +132,12 @@ mod tests {
         });
         let r = parse_release(&v);
         assert_eq!(r.version, "0.3.0");
-        assert_eq!(r.asset_url.as_deref(), Some("https://example.com/x.zip"));
+        // Host-independent: ask for the Windows build explicitly.
+        assert_eq!(pick_asset_for(&v, "windows", "x86_64").as_deref(), Some("https://example.com/x.zip"));
+        // No Linux build in this release: never fall back to an
+        // unrelated platform's asset.
+        assert!(pick_asset_for(&v, "linux", "x86_64").is_none());
+        assert!(pick_asset_for(&v, "macos", "aarch64").is_none());
     }
     #[test]
     fn parse_release_prefers_installers() {
@@ -125,15 +147,21 @@ mod tests {
                 {"name": "TachiPi-0.4.3-windows-x64.zip", "browser_download_url": "https://e/zip"},
                 {"name": "TachiPi-0.4.3-windows-x64-setup.exe", "browser_download_url": "https://e/setup.exe"},
                 {"name": "TachiPi-0.4.3-linux-x64.deb", "browser_download_url": "https://e/deb"},
-                {"name": "TachiPi-0.4.3-macos-arm64.pkg", "browser_download_url": "https://e/pkg"}
+                {"name": "TachiPi-0.4.3-linux-arm64.deb", "browser_download_url": "https://e/deb-arm"},
+                {"name": "TachiPi-0.4.3-macos-arm64.pkg", "browser_download_url": "https://e/pkg"},
+                {"name": "TachiPi-0.4.3-macos-x64.pkg", "browser_download_url": "https://e/pkg-x64"}
             ]
         });
-        let got = pick_asset(&v).unwrap_or_default();
-        match (std::env::consts::OS, std::env::consts::ARCH) {
-            ("windows", _) => assert!(got.ends_with("setup.exe"), "{got}"),
-            ("linux", _) => assert!(got.ends_with("/deb"), "{got}"),
-            ("macos", "aarch64") => assert!(got.ends_with("/pkg"), "{got}"),
-            _ => assert!(!got.is_empty()),
-        }
+        // Installer beats portable; exact arch per platform.
+        assert_eq!(pick_asset_for(&v, "windows", "x86_64").as_deref(), Some("https://e/setup.exe"));
+        assert_eq!(pick_asset_for(&v, "windows", "aarch64").as_deref(), Some("https://e/setup.exe"));
+        assert_eq!(pick_asset_for(&v, "linux", "x86_64").as_deref(), Some("https://e/deb"));
+        assert_eq!(pick_asset_for(&v, "linux", "aarch64").as_deref(), Some("https://e/deb-arm"));
+        assert_eq!(pick_asset_for(&v, "macos", "aarch64").as_deref(), Some("https://e/pkg"));
+        assert_eq!(pick_asset_for(&v, "macos", "x86_64").as_deref(), Some("https://e/pkg-x64"));
+        // Unsupported platform/arch: no asset at all (no arbitrary pick).
+        assert!(pick_asset_for(&v, "freebsd", "x86_64").is_none());
+        assert!(pick_asset_for(&v, "linux", "x86").is_none());
+        assert!(pick_asset_for(&v, "macos", "x86").is_none());
     }
 }

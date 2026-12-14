@@ -73,7 +73,15 @@ pub fn default_downloads_dir() -> PathBuf {
             return c.clone();
         }
     }
-    candidates.into_iter().next().unwrap_or_else(|| PathBuf::from(".").join("TachiPi").join("downloads"))
+    candidates.into_iter().next().unwrap_or_else(|| {
+        // Last resort: under the home dir, NOT the process CWD — "." here
+        // landed in different places per OS/launch method (shortcut
+        // Start-in on Windows, "/" from LaunchServices on macOS, session
+        // cwd on Linux) when neither Documents nor HOME resolved.
+        dirs::home_dir()
+            .map(|h| h.join("TachiPi").join("downloads"))
+            .unwrap_or_else(|| PathBuf::from(".").join("TachiPi").join("downloads"))
+    })
 }
 
 impl AppState {

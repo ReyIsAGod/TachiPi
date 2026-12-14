@@ -31,7 +31,15 @@ pub fn write_in(dir: &Path, url: &str, bytes: &[u8]) {
     let f = file_in(dir, url);
     let part = f.with_extension("part");
     if fs::write(&part, bytes).is_ok() {
-        let _ = fs::rename(&part, &f);
+        if fs::rename(&part, &f).is_err() {
+            // Windows: rename-over fails while the previous cover is open
+            // (the loopback image server reading it this instant) and the
+            // write used to be silently dropped, leaving a stale cover
+            // plus an orphaned .part. Remove + retry once; POSIX rename
+            // replaces atomically and never reaches this branch.
+            let _ = fs::remove_file(&f);
+            let _ = fs::rename(&part, &f);
+        }
     }
 }
 

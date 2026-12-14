@@ -543,6 +543,13 @@ pub struct PlayerDto {
     pub frac: f32,
     pub installed: bool,
     pub log_path: String,
+    /// Human-readable source of the player binaries for this platform.
+    pub source: String,
+    /// Platform-specific install hint when not installed.
+    pub install_hint: String,
+    /// Whether this OS/arch has a pinned mpv the in-app Install button can
+    /// download (Windows/macOS, plus Linux x86_64/aarch64).
+    pub can_install: bool,
 }
 
 impl PlayerDto {
@@ -553,7 +560,20 @@ impl PlayerDto {
             PlayerStatus::Ready => ("ready".to_string(), String::new(), 0.0),
             PlayerStatus::Failed(e) => ("failed".to_string(), e, 0.0),
         };
-        Self { state, message, frac, installed: mgr.installed(), log_path: mgr.log_path().to_string_lossy().to_string() }
+        let os = std::env::consts::OS;
+        let installed = mgr.installed();
+        let can_install = crate::player::has_pinned_mpv(os, std::env::consts::ARCH);
+        let source = crate::player::player_source_hint().to_string();
+        // The Install button downloads the pinned mpv + ffmpeg bundle on
+        // every supported platform (exactly like Windows always did), so
+        // no system-binary hint is needed when it can install. Only
+        // platforms without a pinned build point at the package manager.
+        let install_hint = if installed || can_install {
+            String::new()
+        } else {
+            crate::player::system_binary_hint(os, "mpv")
+        };
+        Self { state, message, frac, installed, log_path: mgr.log_path().to_string_lossy().to_string(), source, install_hint, can_install }
     }
 }
 

@@ -35,6 +35,9 @@ desktop.ini
 /todo.md
 /Todo.md
 
+# Local default extension-repo reference (never upload)
+/Extensions.txt
+
 # Local planning docs (never upload)
 /lightnovel.md
 /anime.md

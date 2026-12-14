@@ -1,4 +1,4 @@
-"use strict";
+﻿"use strict";
 /* TachiPi frontend — vanilla JS over Tauri commands. No framework, no bundler. */
 
 const $ = (s, r = document) => r.querySelector(s);
@@ -92,20 +92,31 @@ function normalizeKeyName(key) {
   if (key === "Esc") return "escape";
   return String(key || "").toLowerCase();
 }
+const IS_MAC = /Mac/.test((typeof navigator !== "undefined" && navigator.userAgent) || "");
+// macOS: Cmd is the Ctrl-equivalent chord everywhere else, so the Ctrl
+// defaults (Ctrl+F/B/L/H) must fire on Cmd+F/B/L/H out of the box, and a
+// Cmd-rebound bind must keep working. Normalized at capture/compare
+// time only (meta -> ctrl when meta is the sole primary modifier);
+// stored/serialized binds keep their shape.
+function normBindMods(b) {
+  if (!b) return b;
+  return IS_MAC && b.meta && !b.ctrl ? { ...b, ctrl: true, meta: false } : b;
+}
 function bindingFromEvent(e) {
   const key = normalizeKeyName(e.key);
   if (!key || ["control", "shift", "alt", "meta", "capslock", "numlock", "scrolllock"].includes(key)) return null;
-  return { key, ctrl: !!e.ctrlKey, alt: !!e.altKey, meta: !!e.metaKey };
+  return normBindMods({ key, ctrl: !!e.ctrlKey, alt: !!e.altKey, meta: !!e.metaKey });
 }
 function bindingEqual(a, b) {
   if (!a || !b) return false;
+  a = normBindMods(a); b = normBindMods(b);
   return a.key === b.key && !!a.ctrl === !!b.ctrl && !!a.alt === !!b.alt && !!a.meta === !!b.meta;
 }
 function formatBinding(b) {
   if (!b || !b.key) return "(none)";
   const names = { arrowleft: "←", arrowright: "→", arrowup: "↑", arrowdown: "↓", escape: "Esc", space: "Space", pageup: "PgUp", pagedown: "PgDn", home: "Home", end: "End", delete: "Del", backspace: "Backspace", tab: "Tab", enter: "Enter" };
   const parts = [];
-  if (b.ctrl) parts.push("Ctrl");
+  if (b.ctrl) parts.push(IS_MAC ? "⌘" : "Ctrl");
   if (b.alt) parts.push("Alt");
   if (b.meta) parts.push("⌘");
   parts.push(names[b.key] || (b.key.length === 1 ? b.key.toUpperCase() : b.key));
@@ -117,7 +128,14 @@ const KEYBIND_RESERVED_LABELS = {
   "ctrl+alt+delete": "Task Manager / security screen", "meta+l": "Lock screen",
   "ctrl+alt+t": "Terminal", "alt+space": "Window menu",
 };
+// macOS-reserved chords (Cmd+Q/W/H/Tab/Space are taken by the OS there;
+// without these a mac user could bind them thinking they are free).
+if (IS_MAC) Object.assign(KEYBIND_RESERVED_LABELS, {
+  "meta+q": "Quit app", "meta+w": "Close window", "meta+h": "Hide app",
+  "meta+tab": "Switch apps", "meta+space": "Spotlight",
+});
 function bindingComboId(b) {
+  b = normBindMods(b);
   return `${b.ctrl ? "ctrl+" : ""}${b.alt ? "alt+" : ""}${b.meta ? "meta+" : ""}${b.key}`;
 }
 function keybindConflict(candidate, actionId) {
@@ -126,7 +144,11 @@ function keybindConflict(candidate, actionId) {
     if (a.id === actionId) continue;
     if (bindingEqual(candidate, keybinds[a.id])) return a.label;
   }
-  const label = KEYBIND_RESERVED_LABELS[bindingComboId(candidate)];
+  // Check both the normalized combo (Cmd→Ctrl on macOS, so Cmd+W hits
+  // the ctrl+w entry) and the raw one (so Cmd+Tab/Space hit the
+  // macOS-specific entries that normalization would otherwise mask).
+  const rawId = `${candidate.ctrl ? "ctrl+" : ""}${candidate.alt ? "alt+" : ""}${candidate.meta ? "meta+" : ""}${candidate.key}`;
+  const label = KEYBIND_RESERVED_LABELS[bindingComboId(candidate)] || KEYBIND_RESERVED_LABELS[rawId];
   return label ? `reserved (${label})` : null;
 }
 function sanitizeKeybinds(raw) {
@@ -136,7 +158,7 @@ function sanitizeKeybinds(raw) {
     const v = raw[a.id];
     if (v === null) { out[a.id] = null; continue; }
     if (v && typeof v.key === "string" && v.key) {
-      const b = { key: normalizeKeyName(v.key), ctrl: !!v.ctrl, alt: !!v.alt, meta: !!v.meta };
+      const b = normBindMods({ key: normalizeKeyName(v.key), ctrl: !!v.ctrl, alt: !!v.alt, meta: !!v.meta });
       out[a.id] = KEYBIND_ACTIONS.some((x) => x.id !== a.id && bindingEqual(b, x.id in out ? out[x.id] : DEFAULT_KEYBINDS[x.id])) ? DEFAULT_KEYBINDS[a.id] : b;
     } else if (v && typeof v.key === "string") {
       out[a.id] = { key: "", ctrl: false, alt: false, meta: false };
@@ -3482,6 +3504,11 @@ function hidePlayerThumb(clearNative = true) {
   setPlayerPopupCutout(null);
   if (clearNative) invoke("player_thumbnail", { secs: 0, clear: true }).catch(() => {});
 }
+// Thumb previews work on every platform: the backend clips a hole out of
+// the native video window for the popup (Windows HWND region / Linux X11
+// shape) or minimizes the standalone player window around it (macOS /
+// Linux without X11) — see player_overlay_cutout in commands.rs. The
+// frontend just positions the popup; no platform gate needed.
 function showPlayerThumb(secs, clientX, anchorEl) {
   const rd = S.reader;
   if (!rd || rd.kind !== "anime" || !anchorEl) return;
@@ -4577,13 +4604,38 @@ function engSettingsHtml(en) {
     <div class="field"><label>APKs folder</label><span class="code">${esc(en.apksDir || "")}</span></div>
     <div class="field"><label>Log file</label><span class="code">${esc(en.logPath || "")}</span></div>`;
 }
+
 function playerSettingsHtml(pl) {
   const st = { notInstalled: "Not installed", installing: pl.message || "Installing…", ready: "Installed", failed: pl.message || "Failed" }[pl.state] || pl.state || "—";
   const color = pl.state === "ready" ? "var(--good)" : pl.state === "failed" ? "var(--bad)" : pl.state === "installing" ? "var(--warn)" : "var(--muted)";
+  const source = pl.source || "pinned mpv + ffmpeg, downloaded in-app";
+  const hint = pl.installHint || "";
+  const ua = (typeof navigator !== "undefined" && navigator.userAgent) || "";
+  const isLinux = ua.includes("Linux");
+  const isMac = ua.includes("Mac");
+  // canInstall comes from the backend (has_pinned_mpv): Windows, macOS and
+  // Linux x86_64/aarch64 all download the pinned mpv + ffmpeg bundle
+  // in-app, so every supported platform gets the same Install button.
+  // (Fallback when the payload lacks the flag: show the button — the
+  // backend is the authority and always sends it.)
+  const canInstall = pl.canInstall !== undefined ? !!pl.canInstall : true;
+  let btnHtml = "";
+  if (!pl.installed && pl.state !== "installing") {
+    if (canInstall) {
+      // Download sizes differ by payload (mpv zip + BtbN ffmpeg zip on
+      // Windows; mpv bundle/AppImage + ffmpeg on macOS/Linux).
+      const size = isMac ? "75" : isLinux ? "95" : "240";
+      btnHtml = `<button class="btn primary small" id="set-player-install">${icon("download")} Install player (about ${size} MB)</button>`
+        + (hint ? ` <span class="faint small">${esc(hint)}</span>` : "");
+    } else {
+      btnHtml = `<span class="faint small">${esc(hint || "mpv/ffmpeg not found - install with your package manager")}</span>`;
+    }
+  }
   return `<div class="field"><label>Player</label><span style="color:${color}">${esc(st)}</span>
       ${pl.state === "installing" ? `<div class="progress" style="flex:1;max-width:300px"><div style="width:${Math.round((pl.frac || 0) * 100)}%\"></div></div>` : ""}</div>
+    <div class="field"><label>Source</label><span class="faint small code">${esc(source)}</span></div>
     <div class="field"><label></label>
-      ${!pl.installed && pl.state !== "installing" ? `<button class="btn primary small" id="set-player-install">${icon("download")} Install player (about 240 MB)</button>` : ""}
+      ${btnHtml}
       ${pl.state === "installing" ? `<span class="faint small">Downloading mpv + ffmpeg…</span>` : ""}
     </div>
     <div class="field"><label>Log file</label><span class="code">${esc(pl.logPath || "")}</span></div>`;
@@ -5374,8 +5426,8 @@ function bindSettingsTail(root, set) {
 
 /* ---- file pickers (backend rfd) ---- */
 async function pickFolder(start = "") { return invoke("pick_folder", { start }); }
-async function pickFile(filters) { return invoke("pick_file", { filters }); }
-async function saveFile(defaultName, filters) { return invoke("save_file", { defaultName, filters }); }
+async function pickFile(filters, start) { return invoke("pick_file", { filters, start: start != null ? start : ((S.settings && S.settings.dlDir) || "") }); }
+async function saveFile(defaultName, filters, start) { return invoke("save_file", { defaultName, filters, start: start != null ? start : ((S.settings && S.settings.dlDir) || "") }); }
 
 
 /* ---- boot ---- */
@@ -5526,6 +5578,9 @@ async function boot() {
     if (rd.kind === "anime") {
       // Player keys: Space/K play-pause, arrows seek, M mute/volume, F fullscreen.
       // Escape toggles fullscreen off first (handled below via the generic Escape).
+      // Modified chords are not player keys (Cmd/Ctrl+F/K/arrows must not
+      // trigger pause/seek/fullscreen — on macOS those are app/OS chords).
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       const seekBy = (d) => invoke("player_seek", { secs: Math.max(0, (Number(rd.playerState?.timePos || 0) || 0) + d) }).catch(() => {});
       if (e.key === " " || e.key.toLowerCase() === "k") { e.preventDefault(); invoke("player_pause").catch(() => {}); return; }
       if (e.key.toLowerCase() === "f") { e.preventDefault(); togglePlayerFullscreen(rd); return; }
@@ -5599,6 +5654,15 @@ async function boot() {
     const rd = S.reader;
     if (rd && rd.kind === "anime") togglePlayerFullscreen(rd);
   });
+  // Standalone player window (macOS, and Linux without X11 embedding):
+  // dragging the app window fires no resize, so without this the separate
+  // mpv window would be stranded where the app used to be. Re-report the
+  // stage rect on move. Embedded platforms (Windows child HWND / Linux
+  // X11 child window) follow the parent natively and need neither this
+  // nor the extra layout traffic, so this stays Mac/Linux-only.
+  if (/Mac|Linux/.test(navigator.userAgent || "")) {
+    try { await win()?.onMoved(() => { if ($("#player-host")) syncPlayerLayout(); }); } catch {}
+  }
   // Thumbfast render (Todo.md): PNG data URL for the hovered seekbar point.
   await listen("player-thumb", (data) => {
     if (!data || !data.png || _plThumbSecs == null) return;

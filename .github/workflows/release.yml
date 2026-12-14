@@ -7,7 +7,7 @@ name: Release
 #   2. Push a version tag (e.g. v0.3.0) whose number matches Cargo.toml: builds
 #      on native Windows/Linux/macOS runners and publishes one release.
 #
-# Multi-platform release: Windows x64, Linux x64, macOS arm64 and x64.
+# Multi-platform release: Windows x64, Linux x64, Linux ARM64, macOS arm64 and x64.
 # Every leg builds and smokes the Tauri binary on its native runner before
 # packaging; publish only runs after those checks pass.
 #
@@ -139,6 +139,7 @@ jobs:
           $all = @(
             @{ label = 'Windows x64'; runner = 'windows-latest'; target = 'x86_64-pc-windows-msvc'; test_target = 'x86_64-pc-windows-msvc'; archive_name = 'windows-x64.zip'; binary_name = 'tachipi.exe'; shell = 'pwsh' },
             @{ label = 'Linux x64'; runner = 'ubuntu-latest'; target = 'x86_64-unknown-linux-gnu'; test_target = 'x86_64-unknown-linux-gnu'; archive_name = 'linux-x64.tar.gz'; binary_name = 'tachipi'; shell = 'bash' },
+            @{ label = 'Linux ARM64'; runner = 'ubuntu-24.04-arm'; target = 'aarch64-unknown-linux-gnu'; test_target = 'aarch64-unknown-linux-gnu'; archive_name = 'linux-arm64.tar.gz'; binary_name = 'tachipi'; shell = 'bash' },
             @{ label = 'macOS arm64'; runner = 'macos-latest'; target = 'aarch64-apple-darwin'; test_target = 'aarch64-apple-darwin'; archive_name = 'macos-arm64.tar.gz'; binary_name = 'tachipi'; shell = 'bash' },
             @{ label = 'macOS x64'; runner = 'macos-latest'; target = 'x86_64-apple-darwin'; test_target = 'aarch64-apple-darwin'; archive_name = 'macos-x64.tar.gz'; binary_name = 'tachipi'; shell = 'bash' }
           )
@@ -294,14 +295,16 @@ jobs:
         env:
           ARCHIVE_NAME: ${{ matrix.archive_name }}
           BINARY_NAME: ${{ matrix.binary_name }}
+          TARGET_TRIPLE: ${{ matrix.target }}
         run: |
           set -euo pipefail
           version="$VERSION"
+          label="${ARCHIVE_NAME%.tar.gz}"
           stage="dist/stage-linux"
-          portable="dist/TachiPi-$version-linux-x64"
+          portable="dist/TachiPi-$version-$label"
           rm -rf "$stage" "$portable"
           mkdir -p "$stage/usr/bin" "$stage/usr/share/applications" "$stage/usr/share/icons/hicolor/512x512/apps" "$stage/usr/share/doc/tachipi" "$portable"
-          cp "src-tauri/target/x86_64-unknown-linux-gnu/release/$BINARY_NAME" "$stage/usr/bin/tachipi"
+          cp "src-tauri/target/$TARGET_TRIPLE/release/$BINARY_NAME" "$stage/usr/bin/tachipi"
           cp packaging/linux/tachipi.desktop "$stage/usr/share/applications/tachipi.desktop"
           cp src-tauri/icons/icon-512.png "$stage/usr/share/icons/hicolor/512x512/apps/tachipi.png"
           cp README.md "$stage/usr/share/doc/tachipi/README.md"
@@ -309,21 +312,22 @@ jobs:
           cp packaging/linux/tachipi.desktop "$portable/tachipi.desktop"
           cp src-tauri/icons/icon-512.png "$portable/tachipi.png"
           cp README.md "$portable/README.md"
-          tar -czf "TachiPi-$version-$ARCHIVE_NAME" -C dist "TachiPi-$version-linux-x64"
+          tar -czf "TachiPi-$version-$ARCHIVE_NAME" -C dist "TachiPi-$version-$label"
 
           debroot="dist/debroot"
           rm -rf "$debroot"
           mkdir -p "$debroot/DEBIAN" "$debroot/usr/bin" "$debroot/usr/share/applications" "$debroot/usr/share/icons/hicolor/512x512/apps" "$debroot/usr/share/doc/tachipi" "$debroot/usr/share/debconf"
-          cp "src-tauri/target/x86_64-unknown-linux-gnu/release/$BINARY_NAME" "$debroot/usr/bin/tachipi"
+          cp "src-tauri/target/$TARGET_TRIPLE/release/$BINARY_NAME" "$debroot/usr/bin/tachipi"
           cp packaging/linux/tachipi.desktop "$debroot/usr/share/applications/tachipi.desktop"
           cp src-tauri/icons/icon-512.png "$debroot/usr/share/icons/hicolor/512x512/apps/tachipi.png"
           cp README.md "$debroot/usr/share/doc/tachipi/README.md"
           cp packaging/linux/templates "$debroot/usr/share/debconf/templates"
-          sed -e "s/__VERSION__/$version/g" -e "s/__ARCH__/amd64/g" packaging/linux/control > "$debroot/DEBIAN/control"
+          case "$label" in *arm64) deb_arch=arm64 ;; *) deb_arch=amd64 ;; esac
+          sed -e "s/__VERSION__/$version/g" -e "s/__ARCH__/$deb_arch/g" packaging/linux/control > "$debroot/DEBIAN/control"
           cp packaging/linux/postinst "$debroot/DEBIAN/postinst"
           chmod 755 "$debroot/DEBIAN/postinst"
-          dpkg-deb --build --root-owner-group "$debroot" "TachiPi-$version-linux-x64.deb"
-          sha256sum "TachiPi-$version-$ARCHIVE_NAME" "TachiPi-$version-linux-x64.deb"
+          dpkg-deb --build --root-owner-group "$debroot" "TachiPi-$version-$label.deb"
+          sha256sum "TachiPi-$version-$ARCHIVE_NAME" "TachiPi-$version-$label.deb"
 
       - name: Package macOS app bundle (signed DMG + tarball)
         if: runner.os == 'macOS'
@@ -380,7 +384,7 @@ jobs:
           path: |
             TachiPi-*-${{ matrix.archive_name }}
             TachiPi-*-windows-x64-setup.exe
-            TachiPi-*-linux-x64.deb
+            TachiPi-*-linux-*.deb
             TachiPi-*-macos-*.dmg
           if-no-files-found: error
 

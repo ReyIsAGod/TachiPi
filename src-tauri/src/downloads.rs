@@ -51,16 +51,31 @@ pub fn valid_filename(s: &str) -> String {
         return "(invalid)".into();
     }
     let mut out = String::new();
-    let mut units = 0;
+    let (mut units, mut bytes) = (0usize, 0usize);
     for c in name.chars() {
-        units += c.len_utf16();
-        if units > 240 {
+        // Cap BOTH measures: Windows components max out at 255 UTF-16
+        // units, Linux NAME_MAX is 255 BYTES — a 240-unit CJK/emoji name
+        // is ~960 bytes and failed ENAMETOOLONG on Linux while working
+        // on Windows (240 bytes of headroom for suffixes on both).
+        let (u, b) = (c.len_utf16(), c.len_utf8());
+        if units + u > 240 || bytes + b > 240 {
             break;
         }
+        units += u;
+        bytes += b;
         let bad = (c as u32) < 0x20 || matches!(c, '"' | '*' | '/' | ':' | '<' | '>' | '?' | '\\' | '|' | '\u{7f}');
         out.push(if bad { '_' } else { c });
     }
-    out
+    // Windows reserved device names (CON/PRN/AUX/NUL/COM1-9/LPT1-9, stem
+    // before any extension) cannot be created there at all, while
+    // Linux/macOS accept them — an underscore prefix makes the same
+    // title work identically on every OS.
+    let stem = out.split('.').next().unwrap_or(&out).to_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9" | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9") {
+        format!("_{out}")
+    } else {
+        out
+    }
 }
 
 pub fn chapter_dir_name(scanlator: &str, name: &str, include_blank: bool) -> String {
@@ -80,7 +95,10 @@ pub fn valid_chapter_names(scanlator: &str, name: &str) -> Vec<String> {
 }
 
 pub fn manga_dir(root: &Path, source_dir: &str, title: &str) -> PathBuf {
-    root.join(source_dir).join(valid_filename(title))
+    // Both components sanitized: source_dir is extension-supplied
+    // ("Name (LANG)"), and an unsanitized '/' nested a level deeper on
+    // every OS while '\' nested only on Windows.
+    root.join(valid_filename(source_dir)).join(valid_filename(title))
 }
 
 pub fn ensure_root(root: &Path) -> Result<()> {
@@ -90,6 +108,62 @@ pub fn ensure_root(root: &Path) -> Result<()> {
         std::fs::File::create(nm)?;
     }
     Ok(())
+}
+
+/// Move `tmp` into place at `dest`, replacing any previous copy.
+/// Retries briefly: on Windows a just-finished chapter being previewed
+/// (our own image server) or AV-scanned holds handles that make the
+/// remove/rename fail transiently with "Access is denied" — POSIX
+/// unlink semantics have no such race, so the retry is a no-op there.
+fn replace_dir(tmp: &Path, dest: &Path) -> Result<()> {
+    let mut last_err: Option<std::io::Error> = None;
+    for attempt in 0..6 {
+        let res = (|| -> std::io::Result<()> {
+            if dest.exists() {
+                std::fs::remove_dir_all(dest)?;
+            }
+            std::fs::rename(tmp, dest)
+        })();
+        match res {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 5 {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+            }
+        }
+    }
+    Err(anyhow!(
+        "could not move the finished download into place: {}",
+        last_err.map(|e| e.to_string()).as_deref().unwrap_or("unknown error")
+    ))
+}
+
+/// File twin of `replace_dir` (e.g. the .cbz rename over an existing one).
+fn replace_file(tmp: &Path, dest: &Path) -> Result<()> {
+    let mut last_err: Option<std::io::Error> = None;
+    for attempt in 0..6 {
+        let res = (|| -> std::io::Result<()> {
+            if dest.exists() {
+                std::fs::remove_file(dest)?;
+            }
+            std::fs::rename(tmp, dest)
+        })();
+        match res {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 5 {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+            }
+        }
+    }
+    Err(anyhow!(
+        "could not move the finished download into place: {}",
+        last_err.map(|e| e.to_string()).as_deref().unwrap_or("unknown error")
+    ))
 }
 
 fn listing(mdir: &Path) -> Vec<String> {
@@ -282,10 +356,7 @@ pub fn download_text_chapter(html: &str, mdir: &Path, dirname: &str, prog: &Prog
     std::fs::rename(&part, tmp.join(TEXT_FILE))?;
     prog.done.store(1, AO::SeqCst);
     let dest = mdir.join(dirname);
-    if dest.exists() {
-        std::fs::remove_dir_all(&dest)?;
-    }
-    std::fs::rename(&tmp, &dest)?;
+    replace_dir(&tmp, &dest)?;
     Ok(())
 }
 
@@ -379,12 +450,13 @@ impl EpisodeCodecMode {
 /// instead of only surfacing the last attempt's error in the UI.
 fn episode_log(msg: &str) {
     use std::io::Write as _;
-    if let Some(root) = dirs::data_dir() {
-        let dir = root.join("TachiPi");
-        let _ = std::fs::create_dir_all(&dir);
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("player.log")) {
-            let _ = writeln!(f, "[tachipi-download] {msg}");
-        }
+    // Same resolver (incl. the "." fallback) as db/covers/player: one
+    // definition of the data dir everywhere, instead of silently
+    // dropping the log when dirs::data_dir() is None here only.
+    let dir = crate::db::data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("player.log")) {
+        let _ = writeln!(f, "[tachipi-download] {msg}");
     }
 }
 
@@ -641,10 +713,7 @@ pub fn download_episode(ffmpeg: &Path, video: &crate::source::VideoEntry, mdir: 
     // and previously left every download subtitle-less.
     let _ = download_subtitle_sidecars(video, &tmp);
     let dest = mdir.join(dirname);
-    if dest.exists() {
-        std::fs::remove_dir_all(&dest)?;
-    }
-    std::fs::rename(&tmp, &dest)?;
+    replace_dir(&tmp, &dest)?;
     Ok(())
 }
 
@@ -906,14 +975,11 @@ pub fn download_chapter(src: &dyn Source, mkey: &str, ckey: &str, mdir: &Path, d
             }
             zw.finish()?;
         }
-        std::fs::rename(&zip_tmp, mdir.join(format!("{dirname}.cbz")))?;
+        replace_file(&zip_tmp, &mdir.join(format!("{dirname}.cbz")))?;
         std::fs::remove_dir_all(&tmp)?;
     } else {
         let dest = mdir.join(dirname);
-        if dest.exists() {
-            std::fs::remove_dir_all(&dest)?;
-        }
-        std::fs::rename(&tmp, &dest)?;
+        replace_dir(&tmp, &dest)?;
     }
     Ok(())
 }
@@ -931,6 +997,18 @@ mod tests {
         assert_eq!(chapter_dir_name("Group", "Ch.1: Start", false), "Group_Ch.1_ Start");
         assert_eq!(chapter_dir_name("", "Ch.1", false), "Ch.1");
         assert_eq!(chapter_dir_name("", "Ch.1", true), "_Ch.1");
+        // Windows reserved device names get an underscore prefix (they
+        // cannot be created on Windows; identical result everywhere).
+        assert_eq!(valid_filename("CON"), "_CON");
+        assert_eq!(valid_filename("con.txt"), "_con.txt");
+        assert_eq!(valid_filename("COM1"), "_COM1");
+        assert_eq!(valid_filename("Console"), "Console");
+        // Byte cap: 100 CJK chars = 100 UTF-16 units but 300 bytes —
+        // truncated to fit 240 bytes (80 chars), not 240 units.
+        let long = "\u{6f22}".repeat(100);
+        let v = valid_filename(&long);
+        assert!(v.len() <= 240 && v.len() >= 237, "byte-capped length {}", v.len());
+        assert_eq!(v.chars().count(), 80);
     }
 
     #[test]

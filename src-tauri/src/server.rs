@@ -131,13 +131,21 @@ fn find_java(install: &Path) -> Option<PathBuf> {
     walk(&install.join("jre"), name, 6)
 }
 
+/// Does this download URL point at a .zip (query/fragment ignored)?
+/// The one format test all three managed-download installers share, so a
+/// dev-override URL is routed to the same extractor on every platform.
+pub(crate) fn url_is_zip(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    path.to_lowercase().ends_with(".zip")
+}
+
 pub fn asset_suffix() -> Result<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("windows", "x86_64") => Ok("windows-x64.zip"),
         ("linux", "x86_64") => Ok("linux-x64.tar.gz"),
         ("macos", "aarch64") => Ok("macOS-arm64.tar.gz"),
         ("macos", "x86_64") => Ok("macOS-x64.tar.gz"),
-        (o, a) => Err(anyhow!("there is no bundled Suwayomi build for {o}/{a}; run your own server and choose \"My own server\" in Settings")),
+        (o, a) => Err(anyhow!("there is no downloadable Suwayomi build for {o}/{a}; run your own server and choose \"My own server\" in Settings")),
     }
 }
 
@@ -232,6 +240,15 @@ impl ServerManager {
         v.push(PathBuf::from("/etc/tachipi").join(INSTALLER_FLAG));
         #[cfg(target_os = "macos")]
         v.push(PathBuf::from("/Library/Application Support/TachiPi").join(INSTALLER_FLAG));
+        // The Windows installer drops the flag under %LOCALAPPDATA% (not
+        // the Roaming dir dirs::data_dir() resolves to) — without this
+        // candidate the first-launch setup request was never seen there.
+        #[cfg(windows)]
+        if let Ok(la) = std::env::var("LOCALAPPDATA") {
+            if !la.is_empty() {
+                v.push(PathBuf::from(la).join("TachiPi").join(INSTALLER_FLAG));
+            }
+        }
         v
     }
 
@@ -426,56 +443,160 @@ impl ServerManager {
 /// Terminate whatever process listens on `port` â€” but only when its exe
 /// lives under our install dir (never kill an unrelated program that merely
 /// shares the port). Best-effort: any failure is silent; the caller's
-/// bounded wait-until-quiet then decides whether to proceed.
-fn kill_port_listener(port: u16, install_dir: &Path) {
-    let install_needle = install_dir.to_string_lossy().replace('\\', "/").to_lowercase();
-    let pid_of = |needle: &str| -> Option<String> {
-        // netstat lists the listener pid; the needle only matches our tree.
-        let out = Command::new("netstat")
-            .args(["-ano", "-p", "tcp"])
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            if !line.contains(&format!(":{port} ")) && !line.contains(&format!(":{port}\t")) {
-                continue;
-            }
-            if !line.to_uppercase().contains("LISTENING") {
-                continue;
-            }
-            let pid = line.split_whitespace().last()?.to_string();
-            // Confirm the exe is ours before killing anything.
-            let q = Command::new("powershell")
-                .args([
-                    "-NoProfile",
-                    "-Command",
-                    &format!("(Get-CimInstance Win32_Process -Filter \"ProcessId={pid}\" -ErrorAction SilentlyContinue).ExecutablePath"),
-                ])
-                .output()
-                .ok()?;
-            let exe = String::from_utf8_lossy(&q.stdout).trim().replace('\\', "/").to_lowercase();
-            if exe.starts_with(&needle) {
-                return Some(pid);
-            }
-        }
-        None
-    };
+/// bounded wait-until-quiet then decides whether to proceed. Shared with
+/// the LN host manager (same verified-kill contract, its own port/dir).
+pub(crate) fn kill_port_listener(port: u16, install_dir: &Path) {
     // Only ever kill a process verified to run from our install dir. If the
     // listener's exe cannot be confirmed as ours, do nothing â€” the caller's
     // bounded wait then fails the update loudly instead of touching anything.
     #[cfg(windows)]
-    if let Some(pid) = pid_of(&install_needle) {
-        let _ = Command::new("taskkill").args(["/PID", &pid, "/T", "/F"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    {
+        let needle = install_dir.to_string_lossy().replace('\\', "/").to_lowercase();
+        if let Some(pid) = windows_pid_of(&needle, port) {
+            let _ = hidden_command("taskkill").args(["/PID", &pid, "/T", "/F"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        }
     }
     #[cfg(unix)]
     {
-        let _ = pid_of;
-        let _ = Command::new("sh")
-            .args(["-c", &format!("command -v fuser >/dev/null && fuser -k {port}/tcp 2>/dev/null; true")])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let needle = install_dir.to_string_lossy().to_string();
+        let needle_lower = needle.to_lowercase();
+        for pid in unix_listening_pids(port) {
+            let Some(exe) = unix_exe_path(&pid) else { continue };
+            if !exe.starts_with(&needle) && !exe.to_lowercase().starts_with(&needle_lower) {
+                continue;
+            }
+            // Tree kill like taskkill /T: the listener plus its descendants,
+            // TERM first, then KILL whatever is still alive.
+            let mut targets = vec![pid.clone()];
+            targets.extend(unix_descendants(&pid));
+            for t in &targets {
+                let _ = Command::new("kill").args(["-TERM", t]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            for t in &targets {
+                let alive = Command::new("kill").args(["-0", t]).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
+                if alive {
+                    let _ = Command::new("kill").args(["-KILL", t]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+                }
+            }
+        }
     }
+}
+
+#[cfg(windows)]
+fn hidden_command(prog: &str) -> Command {
+    use std::os::windows::process::CommandExt;
+    let mut c = Command::new(prog);
+    c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    c
+}
+
+#[cfg(windows)]
+fn windows_pid_of(needle: &str, port: u16) -> Option<String> {
+    // netstat lists the listener pid; the needle only matches our tree.
+    let out = hidden_command("netstat").args(["-ano", "-p", "tcp"]).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if !line.contains(&format!(":{port} ")) && !line.contains(&format!(":{port}\t")) {
+            continue;
+        }
+        if !line.to_uppercase().contains("LISTENING") {
+            continue;
+        }
+        let pid = line.split_whitespace().last()?.to_string();
+        // Confirm the exe is ours before killing anything.
+        let q = hidden_command("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!("(Get-CimInstance Win32_Process -Filter \"ProcessId={pid}\" -ErrorAction SilentlyContinue).ExecutablePath"),
+            ])
+            .output()
+            .ok()?;
+        let exe = String::from_utf8_lossy(&q.stdout).trim().replace('\\', "/").to_lowercase();
+        if exe.starts_with(needle) {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+/// PIDs listening on `port`: `lsof` (stock on macOS, common on Linux),
+/// falling back to `ss` (iproute2, Linux).
+#[cfg(unix)]
+fn unix_listening_pids(port: u16) -> Vec<String> {
+    fn push(pids: &mut Vec<String>, p: String) {
+        if !p.is_empty() && !pids.contains(&p) {
+            pids.push(p);
+        }
+    }
+    let mut pids: Vec<String> = Vec::new();
+    if let Ok(out) = Command::new("lsof").args(["-tiTCP", "-sTCP:LISTEN", &format!("tcp:{port}")]).output() {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                push(&mut pids, line.trim().to_string());
+            }
+        }
+    }
+    if pids.is_empty() {
+        if let Ok(out) = Command::new("ss").args(["-tlnp", &format!("sport = :{port}")]).output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            // Skip fragment 0 (everything before the first "pid=").
+            for part in text.split("pid=").skip(1) {
+                let num: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if !num.is_empty() {
+                    push(&mut pids, num);
+                }
+            }
+        }
+    }
+    pids
+}
+
+/// Executable path of `pid`: /proc on Linux, the txt segment via lsof on
+/// macOS (there is no /proc there).
+#[cfg(unix)]
+fn unix_exe_path(pid: &str) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_link(format!("/proc/{pid}/exe")).ok().map(|p| p.to_string_lossy().to_string())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let out = Command::new("lsof").args(["-a", "-p", pid, "-d", "txt", "-Fn"]).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            if let Some(p) = line.strip_prefix('n') {
+                if !p.is_empty() {
+                    return Some(p.to_string());
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Descendant pids of `pid` (BFS via `pgrep -P`; procps on Linux, stock
+/// pgrep on macOS). Best-effort: no pgrep â‡’ no descendants.
+#[cfg(unix)]
+fn unix_descendants(pid: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut queue = vec![pid.to_string()];
+    while let Some(cur) = queue.pop() {
+        if let Ok(o) = Command::new("pgrep").args(["-P", &cur]).output() {
+            for line in String::from_utf8_lossy(&o.stdout).lines() {
+                let c = line.trim().to_string();
+                if !c.is_empty() && c != pid && !out.contains(&c) {
+                    out.push(c.clone());
+                    queue.push(c);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn installed_version_at(install: &Path) -> Option<String> {
@@ -514,6 +635,15 @@ fn spawn_server(install: &Path, data: &Path, log: &Path) -> Result<Child> {
         let so = install.join("bin").join("catch_abort.so");
         if so.exists() {
             cmd.env("LD_PRELOAD", so);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Same crash-guard preload as Linux, macOS spelling (the bundle
+        // ships the .dylib when it ships the guard at all; absent = no-op).
+        let dylib = install.join("bin").join("catch_abort.dylib");
+        if dylib.exists() {
+            cmd.env("DYLD_INSERT_LIBRARIES", dylib);
         }
     }
     #[cfg(windows)]
@@ -646,10 +776,18 @@ fn do_install(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
     if local_dev_suwayomi() {
         return do_install_local_dev(root, status);
     }
-    let suffix = asset_suffix()?;
+    // The dev override is consulted FIRST: on a platform with no pinned
+    // asset (e.g. linux/aarch64) a TACHIPI_SUWAYOMI_URL build must still be
+    // installable — asset_suffix() erroring first made the override's
+    // error-message remedy unreachable there.
     let dev_override = std::env::var_os("TACHIPI_SUWAYOMI_URL").is_some();
-    let url = std::env::var("TACHIPI_SUWAYOMI_URL")
-        .unwrap_or_else(|_| format!("https://github.com/{RELEASE_REPO}/releases/download/{VERSION}/Suwayomi-Server-{ASSET_VERSION}-{suffix}"));
+    let url = match std::env::var("TACHIPI_SUWAYOMI_URL") {
+        Ok(u) => u,
+        Err(_) => {
+            let suffix = asset_suffix()?;
+            format!("https://github.com/{RELEASE_REPO}/releases/download/{VERSION}/Suwayomi-Server-{ASSET_VERSION}-{suffix}")
+        }
+    };
     if !dev_override && pinned_sha256_for(std::env::consts::OS, std::env::consts::ARCH).is_none() {
         return Err(anyhow!(
             "there is no pinned TachiPi-fork server artifact for {}/{arch} yet (release {VERSION}); \
@@ -710,7 +848,7 @@ fn do_install(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
     // unpack into a temp folder, then move the single top-level folder into place (80% - 100%)
     fs::create_dir_all(&tmp)?;
     set(status, Status::Installing { msg: "Unpackingâ€¦".into(), frac: 0.8 });
-    if url.ends_with(".zip") {
+    if url_is_zip(&url) {
         let mut ar = zip::ZipArchive::new(File::open(&archive)?)?;
         let n = ar.len();
         for i in 0..n {
@@ -763,6 +901,14 @@ fn do_install(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
     let _ = fs::remove_file(&archive);
     fs::write(install.join(".version"), VERSION)?;
     let _ = fs::remove_dir_all(&old_install);
+    // Archive modes are not always preserved (zip without unix_mode
+    // entries, dev-override URLs): make the launcher executable anyway,
+    // the same post-install rescue sync.rs applies to its engine binary.
+    #[cfg(unix)]
+    if let Some(java) = find_java(&install) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&java, fs::Permissions::from_mode(0o755));
+    }
     Ok(())
 }
 

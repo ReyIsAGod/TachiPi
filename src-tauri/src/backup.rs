@@ -281,7 +281,13 @@ pub fn restore_rest(db: &Db, t: &Value, id_map: &HashMap<i64, i64>) {
     if let Some(rows) = t["settings"].as_array() {
         for r in rows {
             let k = s(r, "k");
-            if !k.is_empty() {
+            // dl_dir is an absolute path in the BACKUP MACHINE's OS syntax
+            // (e.g. C:\Users\... from Windows): restoring it verbatim on
+            // Linux/macOS pointed downloads at a nonsense path (and vice
+            // versa). Keep this machine's own downloads folder instead —
+            // the user can repoint it in Settings after a cross-machine
+            // restore, exactly as after a fresh install.
+            if !k.is_empty() && k != "dl_dir" {
                 db.set_setting(&k, &s(r, "v"));
             }
         }

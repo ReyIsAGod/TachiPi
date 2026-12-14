@@ -95,6 +95,22 @@ pub fn asset_name(os: &str, arch: &str) -> Option<String> {
     Some(format!("syncthing-{platform}-{VERSION}.{ext}"))
 }
 
+/// Pinned SHA-256 of each `asset_name` archive, from the official signed
+/// `sha256sum.txt.asc` of [`VERSION`] — the same verify-before-unpack
+/// contract the Suwayomi/LN installers already had. A
+/// `TACHIPI_SYNCTHING_URL` override skips the pin (dev builds differ).
+fn asset_sha256(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
+        ("windows", "x86_64") => Some("b1d231de3656f3f0160f0cac88c6652da8e568827971a7b418b2c07de3184315"),
+        ("windows", "aarch64") => Some("d33583e0184a0fbbd0756985f8c521fb488c0a3edacebc0b54ae1e9d0a3e7647"),
+        ("linux", "x86_64") => Some("7482a95771c7ac7adf1b59dd1c471ca11ab54387c35557a209d09a7b363dcda4"),
+        ("linux", "aarch64") => Some("b318c3e4952685cc339587a5039a704e5f6c74fe39dd734b5623306f83ae4a36"),
+        ("macos", "x86_64") => Some("dbeed9ad6030fa4c1fbc8dd4871dd212711846346193e3ba8ff639575f60962f"),
+        ("macos", "aarch64") => Some("03b1a6e64ee32d953d3f4739e6e5134eb8ad6595045a55c1961427e47f3b73c4"),
+        _ => None,
+    }
+}
+
 fn exe_name() -> &'static str {
     if cfg!(windows) { "syncthing.exe" } else { "syncthing" }
 }
@@ -250,6 +266,15 @@ impl SyncManager {
         v.push(PathBuf::from("/etc/tachipi").join(INSTALLER_FLAG));
         #[cfg(target_os = "macos")]
         v.push(PathBuf::from("/Library/Application Support/TachiPi").join(INSTALLER_FLAG));
+        // The Windows installer drops the flag under %LOCALAPPDATA% (not
+        // the Roaming dir dirs::data_dir() resolves to) — without this
+        // candidate the first-launch setup request was never seen there.
+        #[cfg(windows)]
+        if let Ok(la) = std::env::var("LOCALAPPDATA") {
+            if !la.is_empty() {
+                v.push(PathBuf::from(la).join("TachiPi").join(INSTALLER_FLAG));
+            }
+        }
         v
     }
 
@@ -276,7 +301,9 @@ impl SyncManager {
             match do_install_sync(&root, &status) {
                 Ok(()) => set(&status, Status::Stopped),
                 Err(e) => {
-                    let _ = fs::remove_dir_all(root.join("syncthing-bin"));
+                    // do_install_sync swaps only after download+verify+
+                    // layout succeed, so a failure leaves any previous
+                    // install intact; clean only scratch artifacts.
                     let _ = fs::remove_dir_all(root.join("syncthing-extract-tmp"));
                     let _ = fs::remove_file(root.join("syncthing-download.part"));
                     set(&status, Status::Failed(format!("Install failed: {e}")));
@@ -788,25 +815,46 @@ fn ensure_config(exe: &Path, home: &Path, meta: &Path, dl_folder: &Path, share_f
     Ok(())
 }
 fn do_install_sync(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
-    let Some(asset) = asset_name(std::env::consts::OS, std::env::consts::ARCH) else {
-        return Err(anyhow!(
-            "there is no Syncthing build for {}/{}. Run Syncthing yourself and point both devices at the downloads folder.",
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        ));
+    // Override first (like the Suwayomi installer): a dev URL must work
+    // even on a platform with no pinned asset.
+    let override_url = std::env::var("TACHIPI_SYNCTHING_URL").ok();
+    let url = match &override_url {
+        Some(u) => u.clone(),
+        None => {
+            let Some(asset) = asset_name(std::env::consts::OS, std::env::consts::ARCH) else {
+                return Err(anyhow!(
+                    "there is no Syncthing build for {}/{}. Run Syncthing yourself and point both devices at the downloads folder.",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                ));
+            };
+            format!("https://github.com/syncthing/syncthing/releases/download/{VERSION}/{asset}")
+        }
     };
-    let url = std::env::var("TACHIPI_SYNCTHING_URL")
-        .unwrap_or_else(|_| format!("https://github.com/syncthing/syncthing/releases/download/{VERSION}/{asset}"));
+    let want_sha = if override_url.is_some() {
+        None
+    } else {
+        asset_sha256(std::env::consts::OS, std::env::consts::ARCH)
+    };
     fs::create_dir_all(root)?;
     let archive = root.join("syncthing-download.part");
     let tmp = root.join("syncthing-extract-tmp");
     let install = root.join("syncthing-bin");
+    let old_install = root.join("syncthing-bin-old");
     let _ = fs::remove_dir_all(&tmp);
-    let _ = fs::remove_dir_all(&install);
+    let _ = fs::remove_dir_all(&old_install);
+    // NOTE: the live install dir is deliberately NOT removed up front
+    // (the Suwayomi pattern): it is swapped only after download + SHA
+    // check + layout verification succeed, so any failure — and a
+    // running engine locking its own exe on Windows — leaves the
+    // previous working install intact instead of stranding a partial
+    // one. The upfront deletion used to silently no-op under a running
+    // engine on Windows and then fail the rename with a raw OS error.
 
     let client = reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(30)).timeout(None).user_agent("TachiPi/0.1").build()?;
     let mut resp = client.get(&url).send()?.error_for_status()?;
     let total = resp.content_length().unwrap_or(0);
+    let mut hasher = crate::sha256::Sha256Stream::new();
     {
         let mut f = File::create(&archive)?;
         let mut buf = vec![0u8; 256 * 1024];
@@ -817,6 +865,9 @@ fn do_install_sync(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
                 break;
             }
             f.write_all(&buf[..n])?;
+            if want_sha.is_some() {
+                hasher.update(&buf[..n]);
+            }
             done += n as u64;
             if last.elapsed() > Duration::from_millis(250) {
                 last = Instant::now();
@@ -828,10 +879,16 @@ fn do_install_sync(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
             return Err(anyhow!("download was cut short"));
         }
     }
+    if let Some(want) = want_sha {
+        let got = hasher.finish_hex();
+        if got != want {
+            return Err(anyhow!("downloaded Syncthing archive failed its SHA-256 check (expected {want}, got {got}) — please try again"));
+        }
+    }
 
     fs::create_dir_all(&tmp)?;
     set(status, Status::Installing { msg: "Unpacking…".into(), frac: 0.8 });
-    if url.contains(".zip") {
+    if crate::server::url_is_zip(&url) {
         let mut ar = zip::ZipArchive::new(File::open(&archive)?)?;
         let n = ar.len();
         for i in 0..n {
@@ -863,7 +920,52 @@ fn do_install_sync(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
     }
     let mut dirs: Vec<PathBuf> = fs::read_dir(&tmp)?.flatten().map(|e| e.path()).collect();
     let top = if dirs.len() == 1 && dirs[0].is_dir() { dirs.remove(0) } else { tmp.clone() };
-    fs::rename(&top, &install)?;
+    // Verify the new package layout BEFORE touching the live install
+    // (the old code renamed first and checked after, so a bad-layout
+    // package briefly became the install).
+    if find_exe(&top).is_none() {
+        return Err(anyhow!("the downloaded package has an unexpected layout"));
+    }
+    // Stop a running engine before swapping files under it: ask nicely
+    // via the OLD binary's CLI shutdown, then the shared verified
+    // port-kill (kills only a listener whose exe lives in our install
+    // dir), then wait (bounded) for the GUI port to go quiet. On
+    // Windows a still-running engine would lock syncthing.exe and fail
+    // the rename; on unix the swap would succeed but orphan the engine.
+    {
+        let home = root.join("syncthing-home");
+        if let Some(old_exe) = find_exe(&install) {
+            let mut cmd = Command::new(&old_exe);
+            cmd.args(["-H"]).arg(&home).args(["cli", "operations", "shutdown"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            let _ = cmd.status();
+        }
+        crate::server::kill_port_listener(GUI_PORT, &install);
+        let base = format!("http://127.0.0.1:{GUI_PORT}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while rest_up(&base, &home) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        if rest_up(&base, &home) {
+            return Err(anyhow!("the running sync engine did not stop — stop syncing and try again"));
+        }
+    }
+    // Swap: old install aside, new install in, old deleted. A rename
+    // failure restores the old install best-effort (Suwayomi pattern).
+    let had_old = install.exists();
+    if had_old {
+        fs::rename(&install, &old_install)?;
+    }
+    if let Err(e) = fs::rename(&top, &install) {
+        if had_old {
+            let _ = fs::rename(&old_install, &install);
+        }
+        return Err(anyhow!("installing the downloaded sync engine failed: {e}"));
+    }
     let _ = fs::remove_dir_all(&tmp);
     let _ = fs::remove_file(&archive);
     #[cfg(unix)]
@@ -871,9 +973,7 @@ fn do_install_sync(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&exe, fs::Permissions::from_mode(0o755));
     }
-    if find_exe(&install).is_none() {
-        return Err(anyhow!("the downloaded package has an unexpected layout"));
-    }
+    let _ = fs::remove_dir_all(&old_install);
     Ok(())
 }
 // ---- config.xml helpers (scoped string surgery; see module notes) ----
@@ -1076,7 +1176,10 @@ fn device_block(id: &str, name: &str, is_self: bool) -> String {
 /// shared with every id in `remotes` (plus this device). Existing folder
 /// settings and other folders are preserved untouched.
 fn ensure_folder_xml(xml: &str, folder_id: &str, label: &str, self_id: &str, folder: &Path, remotes: &[String]) -> String {
-    let path_str = folder.to_string_lossy().to_string();
+    // Forward slashes in config.xml on every OS (the .stignore treatment):
+    // Windows accepts them in paths, and the XML stays identical in shape
+    // regardless of which OS generated it.
+    let path_str = folder.to_string_lossy().replace('\\', "/");
     let mut ids: Vec<String> = vec![self_id.to_string()];
     for r in remotes {
         let r = r.trim();
@@ -1184,7 +1287,7 @@ mod tests {
         let remote = "AAAAAAA-BBBBBBB-CCCCCCC-DDDDDDD-EEEEEEE-FFFFFFF-GGGGGGG-HHHHHHH";
         let out = ensure_folder_xml(&xml, FOLDER_ID, FOLDER_LABEL, "SELFID-SELFID-SELFID-SELFID-SELFID-SELFID-SELFID-SELFID", folder, &[remote.to_string()]);
         assert_eq!(out.matches(FOLDER_ID).count(), 1, "folder inserted exactly once");
-        assert!(out.contains(&format!("path=\"{}\"", xml_escape(&folder.to_string_lossy()))));
+        assert!(out.contains(&format!("path=\"{}\"", xml_escape(&folder.to_string_lossy().replace('\\', "/")))));
         assert!(out.contains(remote), "remote gets a config-level device entry");
         let refs = folder_device_ids(&out, FOLDER_ID);
         assert_eq!(refs.len(), 2, "folder shared with self + remote, got {refs:?}");
@@ -1197,7 +1300,7 @@ mod tests {
         // path repointed
         let other = Path::new(r"D:\elsewhere\downloads");
         let out3 = ensure_folder_xml(&out2, FOLDER_ID, FOLDER_LABEL, "SELFID-SELFID-SELFID-SELFID-SELFID-SELFID-SELFID-SELFID", other, &[remote.to_string()]);
-        assert!(out3.contains(&format!("path=\"{}\"", xml_escape(&other.to_string_lossy()))));
+        assert!(out3.contains(&format!("path=\"{}\"", xml_escape(&other.to_string_lossy().replace('\\', "/")))));
     }
     #[test]
     fn validate_device_ids() {
@@ -1215,6 +1318,12 @@ mod tests {
         assert_eq!(asset_name("linux", "x86_64").as_deref(), Some("syncthing-linux-amd64-v2.2.0.tar.gz"));
         assert_eq!(asset_name("macos", "aarch64").as_deref(), Some("syncthing-macos-arm64-v2.2.0.zip"));
         assert!(asset_name("freebsd", "x86_64").is_none());
+        // Every downloadable asset has a pinned digest (same tuples).
+        for (os, arch) in [("windows", "x86_64"), ("windows", "aarch64"), ("linux", "x86_64"), ("linux", "aarch64"), ("macos", "x86_64"), ("macos", "aarch64")] {
+            assert!(asset_sha256(os, arch).map(|s| s.len() == 64).unwrap_or(false), "{os}/{arch}");
+            assert!(asset_name(os, arch).is_some(), "{os}/{arch}");
+        }
+        assert!(asset_sha256("freebsd", "x86_64").is_none());
     }
 
     #[test]

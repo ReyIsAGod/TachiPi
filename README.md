@@ -1,24 +1,20 @@
-<p align="center">
-  <img src="src-tauri/icons/app-icon.png" alt="TachiPi icon" width="128" />
-</p>
+\<p align="center"\> \<img src="src-tauri/icons/app-icon.png" alt="TachiPi icon" width="128" /\> \</p\>
 
 # TachiPi
 
-[![Latest release](https://img.shields.io/github/v/release/ReyIsAGod/TachiPi)](https://github.com/ReyIsAGod/TachiPi/releases/latest)
-[![License: MPL 2.0](https://img.shields.io/badge/License-MPL%202.0-brightgreen.svg)](LICENSE)
-[![CI](https://github.com/ReyIsAGod/TachiPi/actions/workflows/ci.yml/badge.svg)](https://github.com/ReyIsAGod/TachiPi/actions/workflows/ci.yml)
+[Latest release](https://github.com/ReyIsAGod/TachiPi/releases/latest) [License: MPL 2.0](LICENSE) [CI](https://github.com/ReyIsAGod/TachiPi/actions/workflows/ci.yml)
 
-A native desktop manga, light-novel and anime reader written in Rust for **Windows, Linux and macOS**, modelled on [TachiyomiJ2K](https://github.com/Jays2Kings/tachiyomiJ2K). UI: Tauri 2 (web frontend in `ui/` — vanilla HTML/CSS/JS, no bundler) over the same Rust core. Storage: SQLite. The sidebar is **collapsible** (expanded ↔ icon rail; toggle button or `Ctrl+B`, remembered across restarts).
+A native desktop manga, light-novel reader and anime player written in Rust for **Windows, Linux and macOS**, modelled on [TachiyomiJ2K](https://github.com/Jays2Kings/tachiyomiJ2K). UI: Tauri 2 (web frontend in `ui/` — vanilla HTML/CSS/JS, no bundler) over the same Rust core. Storage: SQLite.
 
 ## Download
 
 Grab the latest installers from the [**v3.14.0 release**](https://github.com/ReyIsAGod/TachiPi/releases/tag/v3.14.0) (or the [releases page](https://github.com/ReyIsAGod/TachiPi/releases) for all versions):
 
 - **Windows x64:** `TachiPi-3.14.0-windows-x64-setup.exe` (installer, with the optional first-launch Suwayomi setup) or the portable `TachiPi-3.14.0-windows-x64.zip`
-- **Linux x64:** `TachiPi-3.14.0-linux-x64.deb` or the portable `TachiPi-3.14.0-linux-x64.tar.gz`
+- **Linux:** `TachiPi-3.14.0-linux-x64.deb` / `TachiPi-3.14.0-linux-arm64.deb` (and the portable `.tar.gz` archives)
 - **macOS:** `TachiPi-3.14.0-macos-arm64.dmg` (Apple silicon) or `TachiPi-3.14.0-macos-x64.dmg` (Intel) — drag `TachiPi.app` to `/Applications` (the `.tar.gz` archives contain the same app, ad-hoc signed but not notarized)
 
-> **Platform support note:** the app builds and runs on all three platforms. Embedded anime playback (mpv) and episode-download transcoding (ffmpeg) currently ship a pinned player bundle for **Windows x64 only**; on Linux/macOS those two features report “not available on this platform” while everything else (library, reader, chapters, light novels, extensions, sync, backups) works as normal.
+> **Platform support note:** the app builds and runs on all three platforms, and anime playback works everywhere. Every platform downloads a pinned mpv + ffmpeg bundle in-app (Windows/macOS: official mpv builds; Linux: pinned mpv AppImage — no distro package needed), and a system `mpv`/`ffmpeg` on `PATH` is also detected as a fallback everywhere. Windows embeds mpv in a child window; Linux embeds mpv in a child X11 window the same way (the app uses the X11/XWayland backend when XWayland is available, so embedding also works inside Wayland sessions — set `TACHIPI_DISABLE_X11_EMBED=1` to stay on native Wayland with a standalone player window); macOS runs mpv in its own borderless window precisely over the video stage (mpv's macOS build has no embedding API). Managed downloads (Suwayomi, Syncthing, Node) are SHA-256-pinned and verified on every platform.
 
 Builds are unsigned (macOS builds are ad-hoc signed): Windows SmartScreen will warn — use “More info → Run anyway”. On macOS, Gatekeeper may require right-click → Open the first time, or remove quarantine manually:
 
@@ -30,12 +26,12 @@ On Linux, the portable tarball needs WebKitGTK 4.1 (`libwebkit2gtk-4.1-0`) at ru
 
 ## Features
 
-- **Library** – cover grid, unread badges (raised above the cover's top-right corner), a **field search** (title by default, or author/tags via the dropdown at the right of the search box), TachiyomiJ2K sorting (Title / Last read / Latest chapter / Unread / Total chapters / Date added / Date fetched, each ascending or descending and remembered, plus **Drag \& drop** manual ordering — drag covers in the Library grid to set your own order, saved per series), a pill-shaped **Unread only** toggle, an "Update library" button, a circular **continue-reading** button on covers with unread chapters (borderless, filled with the theme background), and **categories** (shelves): filter by shelf via the shelf **dropdown** (the built-in shelf is "Default comics"), and manage shelves (create / rename / reorder / delete) from Settings → **Advanced**, or any series page. Deleting a shelf moves its series back to "Default comics" — nothing leaves the library.
+- **Library** – cover grid, unread badges, a **field search**, sorting (Title / Last read / Latest chapter / Unread / Total chapters / Date added / Date fetched, each ascending or descending, plus **Drag \& drop** manual ordering — drag covers in the Library grid to set your own order), an **Unread only** toggle, an "Update library" button, **continue-reading** button on covers with unread chapters, and **categories** (shelves): filter by shelf via the shelf **dropdown**, and manage shelves (create / rename / reorder / delete) from Settings → **Advanced**, or any series page. Deleting a shelf moves its series back to "Default comics" — nothing leaves the library.
 - **History** – recently read series.
-- **Manga page** – details, add/remove from library, category picker, a sticky Back button that stays visible while scrolling, chapter list, read/unread marks, chapter **bookmarks** (🔖 toggle per chapter, plus a pill-shaped "Bookmarked only" filter), Resume button, **Migrate…** (move the series to another source, carrying library membership, category, read progress, bookmarks, reader settings and tracker links over), clickable authors/tags (search the library, or run the regular all-source Global Search).
-- **Reader** – paged with two pages side by side shown as one seamless spread (LTR/RTL; one page per turn; wide double-page spreads are shown alone; click zones + arrow keys/space) and webtoon (continuous scroll) modes, prefetching, per-page progress saved, auto-advance to next/previous chapter. The toolbar keeps Back at the left and centres Previous chapter | “Title — Chapter · page” | Next chapter; in RTL the chapter arrows mirror (left = next chapter). Press **B** (or the toolbar button) to bookmark the current chapter.
+- **Manga page** – details, add/remove from library, category picker, chapter list, read/unread marks, chapter **bookmarks** (🔖 toggle per chapter, plus a "Bookmarked only" filter), Resume button, **Migrate…** (move the series to another source, carrying library membership, category, read progress, bookmarks, reader settings and tracker links over), clickable authors/tags (search the library, or run the regular all-source Global Search).
+- **Reader** – paged with two pages side by side shown as one seamless spread (LTR/RTL; one page per turn; wide double-page spreads are shown alone; click zones + arrow keys/space) and webtoon (continuous scroll) modes, prefetching, per-page progress saved, auto-advance to next/previous chapter. Press **B** (or the toolbar button) to bookmark the current chapter.
 - **Downloads** – per-chapter, bulk (next 1/5/10 unread, all unread, all) and queue screen with progress, pause/resume, cancel, retry. Downloaded chapters read offline. **Auto-download**: enable it in Settings → Downloads; during "Update library", chapters first seen since the last update are queued for every library series — exclude a series by unchecking Auto-download on its page. Turning it on never downloads the existing backlog (optional "unread only").
-- **Browse** – Sources (Popular / Latest / Search, paginated; series already in your library carry an "✓ In library" badge on their cover), **global search** across every installed source at once, and Extensions (install / update / uninstall), plus **extension repository management** right there (list / add by URL / remove / refresh) — the same widget also lives in Settings.
+- **Browse** – Sources (Popular / Latest / Search, paginated; series already in your library carry an "✓ In library" badge on their cover), **global search** across every installed source at once, and Extensions (install / update / uninstall).
 - **Recents** – grouped cover-card grid: new chapters since the last library update, continue-reading, and recently added series. Each card shows its chapter and date directly below its cover/title.
 - **Stats** – library totals (series, chapters read/total, unread, bookmarks, downloaded chapters on disk, categories, tracker links).
 - **Sidebar** – the main entries lead the list; **Settings** and the **theme toggle** are icons-only buttons pinned to the bottom (expanded: theme left, Settings right; collapsed rail: theme above Settings), with the extension-server status ("Extensions ready"…) below them. Settings → **Sidebar** reorders the sidebar entries by **drag \& drop** (grip handle on the left) and shows/hides each one (Settings always stays, so hidden entries can be re-enabled); the choice is remembered across restarts.
@@ -117,13 +113,7 @@ node --experimental-websocket tools/smoke-ui.cjs   # headless UI smoke test (sys
 tools/live_test.sh     # optional: real Suwayomi tests (download ~330 MB, need network)
 ```
 
-The Rust build is expected to be warning-free (`cargo check --all-targets`).
-A dead-code audit removed the unused sync/store helpers (`chapter_rel`,
-`ScopeInfo`, `canonical_manga_id_from_canon`, `stores_to_remove`), the
-unreachable `get_server_status`/`get_sync_status` and tracker
-search/link/unlink commands (the UI uses `app_meta` + status events, and
-`tracker_whoami` for token checks), and the now-unused tracker `search`
-helper. Please keep it that way — if the compiler warns, the code is dead.
+The Rust build is expected to be warning-free (`cargo check --all-targets`). A dead-code audit removed the unused sync/store helpers (`chapter_rel`, `ScopeInfo`, `canonical_manga_id_from_canon`, `stores_to_remove`), the unreachable `get_server_status`/`get_sync_status` and tracker search/link/unlink commands (the UI uses `app_meta` + status events, and `tracker_whoami` for token checks), and the now-unused tracker `search` helper. Please keep it that way — if the compiler warns, the code is dead.
 
 ## License
 

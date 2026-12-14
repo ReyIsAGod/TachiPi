@@ -85,3 +85,25 @@ mp.register_event("file-loaded", function()
     -- Defer one tick so playlist/global headers are populated.
     mp.add_timeout(0, apply_headers)
 end)
+
+-- Keyboard parity off Windows: when the mpv window itself holds keyboard
+-- focus (macOS standalone player window, or a focus-follows-mouse X11
+-- session), key presses never reach the webview, so the frontend's player
+-- keys (Space/K pause, arrows seek/volume, F fullscreen) are mirrored
+-- here. On Windows the webview keeps focus and handles keys itself, and
+-- the embedded host only forwards clicks — hence the platform gate keeps
+-- Windows behavior exactly as it was. A key goes to exactly one of
+-- webview/mpv depending on focus, so this can never double-toggle.
+if mp.get_property("platform") ~= "windows" then
+    local function volume_by(delta)
+        local v = tonumber(mp.get_property("volume")) or 100
+        mp.commandv("set_property", "volume", tostring(math.max(0, math.min(130, v + delta))))
+    end
+    mp.add_forced_key_binding("SPACE", "tachipi-key-pause", function() mp.commandv("cycle", "pause") end)
+    mp.add_forced_key_binding("k", "tachipi-key-pause-k", function() mp.commandv("cycle", "pause") end)
+    mp.add_forced_key_binding("f", "tachipi-key-fs", function() mp.commandv("script-message", "tachipi-fs") end)
+    mp.add_forced_key_binding("LEFT", "tachipi-key-seek-back", function() mp.commandv("seek", "-10", "relative") end)
+    mp.add_forced_key_binding("RIGHT", "tachipi-key-seek-fwd", function() mp.commandv("seek", "10", "relative") end)
+    mp.add_forced_key_binding("UP", "tachipi-key-vol-up", function() volume_by(10) end)
+    mp.add_forced_key_binding("DOWN", "tachipi-key-vol-down", function() volume_by(-10) end)
+end
