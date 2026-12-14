@@ -1704,7 +1704,31 @@ pub async fn sync_remove_device(state: State<'_, Arc<S>>, device_id: String) -> 
 pub const DEFAULT_LN_REPO: &str = "https://raw.githubusercontent.com/LNReader/lnreader-plugins/plugins/v3.0.0/.dist/plugins.min.json";
 
 fn ln_http() -> Result<reqwest::blocking::Client> {
-    Ok(reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(60)).user_agent("TachiPi/0.1").build()?)
+    // One shared client (connection pooling reused across repo fetches)
+    // instead of rebuilding TLS state per call; 20s is ample for the
+    // small index files and bounds how long one dead repo artifact can
+    // stall a list (fetches now run in parallel regardless).
+    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c.clone());
+    }
+    let c = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(20)).user_agent("TachiPi/0.1").build()?;
+    let _ = CLIENT.set(c.clone());
+    Ok(c)
+}
+
+/// Fetch every repo index CONCURRENTLY: each fetch is a network
+/// round-trip, so serially N repos cost N latencies (and one dead repo
+/// stalled the whole list for its full timeout). Results come back in
+/// exact input order, so merge/dedupe behaviour is unchanged; a failed
+/// repo becomes None (callers skip it, and the fetch fns already fall
+/// back to their DB cache on error). Repo counts are user-scale
+/// (a handful), so one scoped thread per repo is fine.
+fn fetch_parallel<T: Send>(urls: &[String], fetch: impl Fn(&str) -> Result<T> + Sync) -> Vec<Option<T>> {
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = urls.iter().map(|u| scope.spawn(|| fetch(u).ok())).collect();
+        handles.into_iter().map(|h| h.join().unwrap_or(None)).collect()
+    })
 }
 
 #[derive(serde::Deserialize, serde::Serialize, Clone, Default)]
@@ -1730,15 +1754,18 @@ struct LnIndexItem {
     custom_css: Option<String>,
 }
 
-fn ln_fetch_index(db: &Db, url: &str) -> Result<Vec<LnIndexItem>> {
+fn ln_fetch_index(url: &str) -> Result<Vec<LnIndexItem>> {
+    // Self-contained (own DB connection for the cache): callable from
+    // the parallel fetch threads, which can't share the caller's
+    // mutex-guarded Db connection.
     match ln_http()?.get(url).send().and_then(|r| r.error_for_status()).and_then(|r| r.json::<Vec<LnIndexItem>>()) {
         Ok(items) => {
-            if let Ok(json) = serde_json::to_string(&items) {
+            if let (Ok(db), Ok(json)) = (Db::open_existing(), serde_json::to_string(&items)) {
                 db.set_ln_repo_cache(url, &json);
             }
             Ok(items)
         }
-        Err(e) => match db.ln_repo_cached(url) {
+        Err(e) => match Db::open_existing().ok().and_then(|db| db.ln_repo_cached(url)) {
             Some(json) => Ok(serde_json::from_str(&json).unwrap_or_default()),
             None => Err(e.into()),
         },
@@ -1859,8 +1886,10 @@ pub async fn ln_list_available_plugins(state: State<'_, Arc<S>>) -> CmdResult<Ve
         // LATEST version is displayed — older duplicates are filtered
         // out below, before sorting.
         let repos: Vec<String> = db.ln_repositories().into_iter().filter(|(_, e)| *e).map(|(u, _)| u).collect();
-        for url in repos.iter().rev() {
-            let Ok(items) = ln_fetch_index(&db, url) else { continue };
+        let rev_repos: Vec<String> = repos.iter().rev().cloned().collect();
+        let fetched = fetch_parallel(&rev_repos, ln_fetch_index);
+        for (url, items) in rev_repos.iter().zip(fetched.iter()) {
+            let Some(items) = items else { continue };
             for it in items {
                 if it.id.trim().is_empty() {
                     continue;
@@ -1963,7 +1992,7 @@ fn ln_install_plugin_blocking(state: &AppState, plugin_id: &str, repo_url: Optio
         if !repo_url.is_empty() && *url != repo_url {
             continue;
         }
-        if let Ok(items) = ln_fetch_index(&db, url) {
+        if let Ok(items) = ln_fetch_index(url) {
             if let Some(it) = items.into_iter().find(|i| i.id == plugin_id) {
                 found = Some(it);
                 repo_url = url.clone();

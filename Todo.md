@@ -2,13 +2,9 @@ Complete each of the following tasks one by one and cross off each completed one
 
 
 
-* \[x] Extensions use lazy loading so theyre slow. add a loading state for it
-* \[x] Library entries taking too long to load. it should be cached and be instant
-* \[x] not all episodes show run time, only opened ones do
-* \[ ] tbate shows downloading episode and 
-* \[x] settings tab slow (was downloading an anime, check if that affects it)
-* \[x] i dont like how light novel settings are arranged in reader defaults, its one on top of another, it should be one after the other. the text like "font size" should be above the input box. make the whole thing fit in 1 line
-* \[x] remove any dead code these changes have created (if any)
-* \[x] Once done test the app. If tests pass, commit changes without any comment unless I explicitly say so, do not push or merge
-* \[x] Run the app
+* \[ ] Extensions tab in browse use lazy loading for each group(comic, light novel, anime) so theyre slow. add a loading state for it
+* \[ ] One piece takes too long to load its series page(could be caused by all the downloads) find exactly why and fix it
+* \[ ] not all episodes show run time, only once opened ones do
+* \[ ] remove any dead code these changes have created (if any)
+* \[ ] Run a debug build of the app. no need to wait, just run it.
 
