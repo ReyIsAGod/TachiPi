@@ -18,6 +18,7 @@ use tauri::AppHandle;
 pub struct DlJob {
     pub id: u64,
     pub chapter_id: i64,
+    pub manga_id: i64,
     pub manga_title: String,
     pub chapter_name: String,
     pub src: Arc<dyn Source>,
@@ -439,6 +440,7 @@ fn job_json(state: &AppState, j: &DlJob) -> serde_json::Value {
     serde_json::json!({
         "id": j.id,
         "chapterId": j.chapter_id,
+        "mangaId": j.manga_id,
         "mangaTitle": j.manga_title,
         "chapterName": j.chapter_name,
         "state": j.state,
@@ -802,6 +804,7 @@ pub fn queue_chapter_rows(state: &AppState, m: &db::Manga, chs: Vec<db::Chapter>
             q.push(DlJob {
                 id,
                 chapter_id: c.id,
+                manga_id: m.id,
                 manga_title: m.title.clone(),
                 chapter_name: c.name.clone(),
                 src: src.clone(),

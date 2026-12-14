@@ -30,6 +30,7 @@ impl Db {
               CREATE TABLE IF NOT EXISTS anime_repo_cache(url TEXT PRIMARY KEY, json TEXT, fetched_at INTEGER DEFAULT 0);
               CREATE TABLE IF NOT EXISTS anime_extensions(pkg TEXT PRIMARY KEY, name TEXT, lang TEXT, version TEXT, code INTEGER DEFAULT 0, apk TEXT, nsfw INTEGER DEFAULT 0, repo_url TEXT, sources_json TEXT, installed_at INTEGER DEFAULT 0);
              CREATE TABLE IF NOT EXISTS sync_ts(kind TEXT NOT NULL, entity TEXT NOT NULL, field TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY(kind,entity,field));
+             CREATE TABLE IF NOT EXISTS recents_dismissed(manga_id INTEGER NOT NULL, item_when INTEGER NOT NULL, PRIMARY KEY(manga_id, item_when));
              CREATE TABLE IF NOT EXISTS sync_tombs(kind TEXT NOT NULL, entity TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY(kind,entity));",
         )
         .unwrap();
@@ -292,6 +293,7 @@ impl Db {
                id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, sort_order INTEGER DEFAULT 0);
              CREATE TABLE IF NOT EXISTS user_stores(url TEXT PRIMARY KEY, added_at INTEGER DEFAULT 0);
              CREATE TABLE IF NOT EXISTS sync_ts(kind TEXT NOT NULL, entity TEXT NOT NULL, field TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY(kind,entity,field));
+             CREATE TABLE IF NOT EXISTS recents_dismissed(manga_id INTEGER NOT NULL, item_when INTEGER NOT NULL, PRIMARY KEY(manga_id, item_when));
              CREATE TABLE IF NOT EXISTS sync_tombs(kind TEXT NOT NULL, entity TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY(kind,entity));",
         )?;
         // `CREATE TABLE IF NOT EXISTS` won't add columns to a chapter table created by an
@@ -1641,7 +1643,27 @@ impl Db {
               AND c.id=(SELECT id FROM chapter c2 WHERE c2.manga_id=m.id ORDER BY c2.read_at DESC LIMIT 1)
               ORDER BY c.read_at DESC LIMIT 50", "continue", false, &mut out);
         out.sort_by(|a, b| b.when.cmp(&a.when));
+        // Entries the user dismissed from Recents stay gone until the
+        // series has newer activity (a later `when` is a different row).
+        let dismissed = self.dismissed_recents();
+        if !dismissed.is_empty() {
+            out.retain(|r| !dismissed.contains(&(r.manga_id, r.when)));
+        }
         out
+    }
+
+    /// User-dismissed Recents entries, keyed by the entry's own timestamp:
+    /// dismissing hides that exact entry; a newer event for the same
+    /// series (new chapter/read after `item_when`) shows again.
+    pub fn dismiss_recent(&self, manga_id: i64, item_when: i64) {
+        let _ = self.0.execute("INSERT OR IGNORE INTO recents_dismissed(manga_id,item_when) VALUES(?,?)", params![manga_id, item_when]);
+    }
+
+    fn dismissed_recents(&self) -> HashSet<(i64, i64)> {
+        let Ok(mut st) = self.0.prepare("SELECT manga_id,item_when FROM recents_dismissed") else { return HashSet::new() };
+        st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+            .map(|it| it.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
     }
 
     pub fn history(&self) -> Vec<HistoryRow> {
@@ -1653,9 +1675,17 @@ impl Db {
             Ok(s) => s,
             Err(_) => return vec![],
         };
-        st.query_map([], |r| Ok(HistoryRow { manga_id: r.get(0)?, title: r.get(1)?, cover: r.get(2)?, chapter: r.get(3)?, read_at: r.get(4)? }))
+        let mut rows: Vec<HistoryRow> = st
+            .query_map([], |r| Ok(HistoryRow { manga_id: r.get(0)?, title: r.get(1)?, cover: r.get(2)?, chapter: r.get(3)?, read_at: r.get(4)? }))
             .map(|it| it.filter_map(|x| x.ok()).collect())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // Same dismissals as Recents (a dismissed read event stays gone
+        // from both until the series is read again).
+        let dismissed = self.dismissed_recents();
+        if !dismissed.is_empty() {
+            rows.retain(|r| !dismissed.contains(&(r.manga_id, r.read_at)));
+        }
+        rows
     }
 
     // ---------- categories ----------

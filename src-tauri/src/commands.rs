@@ -238,11 +238,22 @@ pub fn novel_defaults(db: &Db) -> NovelReaderDto {
 pub fn chapter_dtos(state: &AppState, manga_id: i64, downloaded: &HashSet<i64>) -> Vec<ChapterDto> {
     let db = state.db();
     let chs = db.chapters(manga_id);
+    // Page counts for downloaded manga chapters (shown next to the
+    // chapter number): image entries on disk / in the .cbz. Text/video
+    // downloads yield 0 here and stay hidden (episodes show duration).
+    let mdir = db.manga(manga_id).and_then(|m| state.manga_dl_dir(&m));
     let queue = state.dl_queue.lock().unwrap();
     chs.iter()
         .map(|c| {
             let mut d = ChapterDto::from(c);
             d.downloaded = downloaded.contains(&c.id);
+            if d.downloaded {
+                if let Some(mdir) = &mdir {
+                    if let Some(p) = downloads::find_chapter(mdir, &c.scanlator, &c.name) {
+                        d.page_count = downloads::local_pages(&p).map(|v| v.len() as i64).unwrap_or(0);
+                    }
+                }
+            }
             if let Some(j) = queue.iter().find(|j| j.chapter_id == c.id) {
                 match j.state.as_str() {
                     "failed" => d.queued = Some("failed".into()),
@@ -1197,6 +1208,18 @@ pub async fn get_recents(state: State<'_, Arc<S>>) -> CmdResult<Vec<RecentDto>> 
 pub async fn get_history(state: State<'_, Arc<S>>) -> CmdResult<Vec<HistoryDto>> {
     let st = state.inner().clone();
     run_blocking(move || Ok(st.db().history().iter().map(HistoryDto::from).collect())).await
+}
+
+/// Dismiss one Recents entry (the card's × button): hides that exact
+/// entry (keyed by its timestamp) until the series has newer activity.
+#[tauri::command]
+pub async fn recents_dismiss(state: State<'_, Arc<S>>, manga_id: i64, when: i64) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        st.db().dismiss_recent(manga_id, when);
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]

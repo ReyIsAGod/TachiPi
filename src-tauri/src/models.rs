@@ -155,6 +155,9 @@ pub struct ChapterDto {
     /// Anime watched position (seconds) / runtime; 0 = unknown.
     pub progress_secs: i64,
     pub duration_secs: i64,
+    /// Downloaded manga chapter page count (images on disk / in the
+    /// .cbz); 0 = unknown (not downloaded, or text/video chapter).
+    pub page_count: i64,
     /// Aniyomi filler-episode mark.
     pub filler: bool,
     /// Aniyomi episode preview thumbnail URL; "" = none.
@@ -180,6 +183,7 @@ impl From<&Chapter> for ChapterDto {
             progress: None,
             progress_secs: c.progress_secs,
             duration_secs: c.duration_secs,
+            page_count: 0,
             filler: c.filler,
             preview_url: c.preview_url.clone(),
         }

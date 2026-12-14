@@ -150,6 +150,7 @@ pub fn run() {
             commands::player_overlay_cutout,
             commands::get_recents,
             commands::get_history,
+            commands::recents_dismiss,
             commands::get_stats,
             commands::get_hidden,
             commands::hidden_status,

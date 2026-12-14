@@ -403,6 +403,10 @@ select option { background: var(--bg-2); color: var(--text); }
   border-radius: 50%; display: flex; align-items: center; justify-content: center;
   background: var(--bg); color: var(--text); border: none;
   box-shadow: 0 2px 8px rgba(0,0,0,.35); transition: transform .12s ease, filter .15s; }
+.card-dismiss { position: absolute; top: 6px; right: 6px; z-index: 3; width: 28px; height: 28px; display: grid; place-items: center; border-radius: 999px; border: 1px solid var(--border); background: var(--panel); color: var(--text); opacity: 0; transition: opacity .15s; cursor: pointer; }
+.card:hover .card-dismiss, .card-dismiss:focus-visible { opacity: .95; }
+.card-dismiss:hover { background: var(--panel-2); }
+.card-dismiss .ic { width: 15px; height: 15px; }
 .continue-btn:hover { transform: scale(1.1); filter: brightness(.92); }
 .continue-btn:active { transform: scale(.96); }
 .continue-btn .ic { width: 18px; height: 18px; }
@@ -441,6 +445,10 @@ img.cover-broken { display: none !important; }
 .row-main { flex: 1; min-width: 0; }
 .row-title { font-weight: 600; font-size: 14px; cursor: pointer; }
 .src-row { cursor: pointer; }
+.novel-fields { flex-wrap: wrap; }
+.novel-field { display: inline-flex; align-items: center; gap: 8px; }
+.dl-row-open { cursor: pointer; }
+.dl-row-open:hover { background: var(--panel); }
 .src-row:hover { background: var(--panel); }
 .row-title:hover { color: var(--accent-2); }
 .row-sub { color: var(--muted); font-size: 12.5px; margin-top: 2px; }

@@ -51,7 +51,6 @@ const fmtDate = (ts) => {
    implied by an uppercase char, so it is not stored). Empty key = unbound.
    `null` chapter binds mean "advance automatically at the chapter edge". */
 const KEYBIND_ACTIONS = [
-  { id: "search", label: "Search", hint: "Focus the current screen's search field. Unbound by default: pressing / already focuses search (rebind here only if you want a second key)." },
   { id: "toggleSidebar", label: "Toggle sidebar", hint: "Collapse / expand the sidebar (or the icon rail)." },
   { id: "tabLibrary", label: "Go to Library", hint: "Switch to the Library tab." },
   { id: "tabRecents", label: "Go to Recents", hint: "Switch to the Recents tab." },
@@ -68,11 +67,9 @@ const KEYBIND_ACTIONS = [
 ];
 const KEYBIND_TAB_ORDER = ["library", "recents", "browse", "downloads", "stats"];
 const DEFAULT_KEYBINDS = {
-  // Search has NO default chord bind: pressing "/" focuses search
-  // (hardcoded directional alias in the keydown handler, like Space for
-  // page turns) — one default key only, not two. Users may still bind a
-  // second key explicitly in Settings.
-  search: null,
+  // No search bind at all: "/" is the only search key (hardcoded in the
+  // keydown handler, like Space for page turns) — intentionally not
+  // listed in Settings keybinds.
   toggleSidebar: { key: "b", ctrl: true, alt: false, meta: false },
   tabLibrary: { key: "1", ctrl: false, alt: false, meta: false },
   tabRecents: { key: "2", ctrl: false, alt: false, meta: false },
@@ -510,8 +507,10 @@ function icon(name, opts = {}) {
   return `<svg class="${opts.cls || "ic"}" viewBox="0 0 24 24" preserveAspectRatio="xMidYMid meet" aria-hidden="true">${paths}</svg>`;
 }
 const bookPlaceholder = (cls = "ic ic-faint") => icon("book", { cls });
-function loadingBlockHtml(label = "Loading…") {
-  return `<div class="loading-block"><span class="spinner lg"></span><div class="bars"><div class="bar"></div><div class="bar"></div><div class="bar"></div></div><span>${esc(label)}</span></div>`;
+function loadingBlockHtml() {
+  // One loading UI everywhere: the spinner only (no shimmer bars/label —
+  // pages used to show the block AND an inline spinner at once).
+  return `<div class="loading-block"><span class="spinner lg"></span></div>`;
 }
 function thumbFallbackHtml() {
   return `<div class="thumb thumb-fallback">${bookPlaceholder("ic")}</div>`;
@@ -1198,7 +1197,8 @@ function cardHtml(m, opts = {}) {
     ${m.unread > 0 ? `<span class="badge unread">${m.unread}</span>` : ""}
     <div class="cover-wrap">${coverImg(m.cover, m.title)}
       ${opts.inLibrary ? `<span class="badge lib">${icon("checkCircle")} In library</span>` : ""}
-      ${opts.continueReading && m.unread > 0 ? `<button class="continue-btn" type="button" data-continue="${id}" title="Continue reading — opens the oldest unread chapter" aria-label="Continue reading ${esc(m.title)}">${icon("menuBook")}</button>` : ""}
+      ${opts.continueReading && m.unread > 0 ? `<button class="continue-btn" type="button" data-continue="${id}" title="Continue reading - opens the oldest unread chapter" aria-label="Continue reading ${esc(m.title)}">${icon("menuBook")}</button>` : ""}
+      ${opts.dismissWhen != null ? `<button type="button" class="card-dismiss" data-dismiss="${id}" data-dismiss-when="${opts.dismissWhen}" title="Remove from Recents" aria-label="Remove ${esc(m.title)} from Recents">${icon("close")}</button>` : ""}
     </div>
     <div class="card-title">${esc(m.title)}</div>
     ${opts.sub ? `<div class="card-sub">${esc(opts.sub)}</div>` : ""}
@@ -1208,6 +1208,19 @@ function bindCards(root, items, onOpen, opts = {}) {
   root.querySelectorAll(".card").forEach((el) => {
     const id = +el.dataset.id;
     const item = items.find((x) => (x.id ?? x.mangaId) === id);
+    // Dismiss (Recents only): removes just this entry (backend-keyed by
+    // its timestamp), never opens the card. Like Continue below, its
+    // press must not arm the card's open/drag handlers.
+    const dismissBtn = el.querySelector("[data-dismiss]");
+    if (dismissBtn) {
+      dismissBtn.addEventListener("mousedown", (e) => { e.stopPropagation(); e.preventDefault(); });
+      dismissBtn.addEventListener("mouseup", (e) => { e.stopPropagation(); });
+      dismissBtn.addEventListener("click", async (e) => {
+        e.stopPropagation(); e.preventDefault();
+        try { await invoke("recents_dismiss", { mangaId: +dismissBtn.dataset.dismiss, when: +dismissBtn.dataset.dismissWhen }); } catch {}
+        el.remove();
+      });
+    }
     // Continue-reading button: its own action, never the card's. Stop the
     // press from arming a card open/drag (mouse handlers below + HTML5 drag
     // in manual-sort mode) and handle the click (incl. keyboard Enter) here.
@@ -1621,7 +1634,7 @@ async function openCategoriesModal() {
 
 async function renderRecents() {
   const root = $("#view-recents");
-  root.innerHTML = `<div class="view-head"><h1>Recents</h1><div class="spacer"></div><span class="spin-row"><span class="spinner"></span> Loading…</span></div>`;
+  root.innerHTML = `<div class="view-head"><h1>Recents</h1><div class="spacer"></div><span class="spin-row"><span class="spinner"></span> </span></div>`;
   S.recents = (await invoke("get_recents")) || [];
   // History merged in: recently-read series join the same cover-grid UI
   // as a fourth section (the old History tab's list rows are gone).
@@ -1629,7 +1642,7 @@ async function renderRecents() {
   const readItems = S.history.map((h) => ({ ...h, label: h.chapter, when: h.readAt }));
   const sections = [["new", `${icon("newReleases")} New chapters`], ["continue", `${icon("play")} Continue reading`], ["added", `${icon("libraryBooks")} Recently added`]];
   const readSection = readItems.length
-    ? `<div class="section-title">${icon("history")} Recently read</div><div class="grid">${readItems.map((r) => cardHtml(r, { sub: `${r.label} · ${fmtDate(r.when)}` })).join("")}</div>`
+    ? `<div class="section-title">${icon("history")} Recently read</div><div class="grid">${readItems.map((r) => cardHtml(r, { sub: `${r.label} · ${fmtDate(r.when)}`, dismissWhen: r.when })).join("")}</div>`
     : "";
   root.innerHTML = `<div class="view-head"><h1>Recents</h1></div>
     ${S.recents.length === 0 && readItems.length === 0
@@ -1637,14 +1650,14 @@ async function renderRecents() {
       : sections.map(([kind, label]) => {
           const items = S.recents.filter((r) => r.kind === kind);
           if (!items.length) return "";
-          return `<div class="section-title">${label}</div><div class="grid">${items.map((r) => cardHtml(r, { sub: `${r.label} · ${fmtDate(r.when)}` })).join("")}</div>`;
+          return `<div class="section-title">${label}</div><div class="grid">${items.map((r) => cardHtml(r, { sub: `${r.label} · ${fmtDate(r.when)}`, dismissWhen: r.when })).join("")}</div>`;
         }).join("") + readSection}`;
   bindCards(root, [...S.recents, ...readItems], (r) => openManga(r.mangaId ?? r.id));
 }
 
 async function renderStats() {
   const root = $("#view-stats");
-  root.innerHTML = `<div class="view-head"><h1>Stats</h1><div class="spacer"></div><span class="spin-row"><span class="spinner"></span> Loading…</span></div>`;
+  root.innerHTML = `<div class="view-head"><h1>Stats</h1><div class="spacer"></div><span class="spin-row"><span class="spinner"></span> </span></div>`;
   const s = (await invoke("get_stats")) || {};
   S.stats = s;
   const pct = s.chaptersTotal > 0 ? Math.round((s.chaptersRead / s.chaptersTotal) * 100) : 0;
@@ -1853,12 +1866,12 @@ function sourcesHtml(list, langs, allSources) {
   return `<div class="toolbar">
       <input type="search" id="src-filter" placeholder="Filter sources…" value="${esc(S.sourceFilter)}" style="width:230px">
       ${selectBtnHtml("src-lang", [["*", "All languages"], ...langs.map((l) => [l, langLabel(l)])], canonicalLang(S.srcLang) === "english" ? "english" : S.srcLang, { title: "Source language", ariaLabel: "Source language" })}
-      ${S.sourcesLoading ? `<span class="spinner"></span>` : ""}
+      ${S.sourcesLoading && S.sources.length ? `<span class="spinner"></span>` : ""}
     </div>
-    ${needsAnime ? `<div class="banner warn"><div class="grow"><strong>Anime sources installed — the running server predates anime support.</strong><div class="subtitle">Your manga/light-novel sources below work as normal, and your installed anime extensions are listed too (tagged “needs server”). The currently running Suwayomi build can serve manga but has no AnimeSource host, so anime can't browse or play yet. Update the managed server to the pinned fork build (Settings → Extension server → Update server; your data is kept) and anime starts working automatically.</div></div></div>` : ""}
+    ${needsAnime ? `<div class="banner warn"><div class="grow"><strong>Anime sources installed - the running server predates anime support.</strong><div class="subtitle">Your manga/light-novel sources below work as normal, and your installed anime extensions are listed too (tagged “needs server”). The currently running Suwayomi build can serve manga but has no AnimeSource host, so anime can't browse or play yet. Update the managed server to the pinned fork build (Settings → Extension server → Update server; your data is kept) and anime starts working automatically.</div></div></div>` : ""}
     ${S.sources.length <= 1 && !S.sourcesLoading && S.server?.state === "running"
       ? `<div class="banner warn"><div class="grow">No extensions installed yet — open the <strong>Extensions</strong> tab and install some.</div></div>` : ""}
-    ${groupsHtml || `<p class="faint" style="padding:14px">No sources match.</p>`}`;
+    ${groupsHtml || (S.sourcesLoading ? loadingBlockHtml() : `<p class="faint" style="padding:14px">No sources match.</p>`)}`;
 }
 function bindSources(root) {
   $("#src-filter", root).oninput = debounce((e) => { S.sourceFilter = e.target.value; renderBrowse(); }, 180);
@@ -1956,7 +1969,7 @@ function renderListing() {
       </div>
       <input type="search" id="listing-q" placeholder="Search…" value="${esc(S.browseQuery)}" style="width:220px">
       <button class="btn small" id="listing-go" aria-label="Search">${icon("search")}</button>
-      ${S.browseLoading ? `<span class="spinner"></span>` : ""}
+      ${S.browseLoading && S.browseResults.length ? `<span class="spinner"></span>` : ""}
     </div>
     <div id="listing-body"></div>`;
   $("#listing-back", root).onclick = () => {
@@ -2075,12 +2088,12 @@ function extensionsHtml() {
     const collapsed = S.extCollapsed.has(id);
     const loaded = !!(S.extLoaded && S.extLoaded[id]) || items.length > 0;
     const loading = id === "comics" ? S.extsLoading : id === "novels" ? S.lnPluginsLoading : S.animeExtsLoading;
-    const countTxt = !loaded ? (loading ? "loading…" : "") : `(${items.length})`;
+    const countTxt = !loaded ? "" : `(${items.length})`;
     return `<div class="ext-group" data-ext-group="${esc(id)}">
     <button class="ext-group-head section-title ${collapsed ? "collapsed" : ""}" data-ext-toggle="${esc(id)}" aria-expanded="${collapsed ? "false" : "true"}" style="margin-top:18px;width:100%">
       <span class="chev">${icon("arrowDropDown")}</span><span>${label}</span> <span class="faint small">${esc(countTxt)}</span>
     </button>
-    ${collapsed ? "" : `<div class="list">${loading && !items.length ? `<p class="faint" style="padding:14px">Loading…</p>` : rowsHtml}</div>`}</div>`;
+    ${collapsed ? "" : `<div class="list">${loading && !items.length ? "" : rowsHtml}</div>`}</div>`;
   };
   const comicItems = S.exts.filter((e) => showEnAll(e.lang) && matchF(e)).sort((a, b) => a.name.localeCompare(b.name));
   const novelItems = (S.lnPlugins || []).filter((e) => showEnAll(e.lang) && matchF(e)).sort((a, b) => a.name.localeCompare(b.name));
@@ -2283,7 +2296,7 @@ function downloadsBodyHtml() {
   return d.jobs.length === 0
     ? `<div class="empty"><div class="big">⬇</div><h3>No active downloads</h3><p>Queue chapters from a series page.</p></div>`
     : `<div class="list">${d.jobs.map((j) => `
-        <div class="row" data-dl-row="${j.id}">
+        <div class="row${j.mangaId ? " dl-row-open" : ""}" data-dl-row="${j.id}"${j.mangaId ? ` data-dl-manga="${j.mangaId}"` : ""} title="${j.mangaId ? "Open series page" : ""}">
           <div class="row-main">
             <strong>${esc(j.mangaTitle)}</strong>
             <div class="row-sub">${esc(j.chapterName)}</div>
@@ -2305,6 +2318,12 @@ function downloadsBodyHtml() {
 function bindDownloadsBody(scope) {
   const root = scope || $("#view-downloads");
   if (!root) return;
+  // Whole-row click opens the series page (buttons keep their actions).
+  root.querySelectorAll("[data-dl-manga]").forEach((row) =>
+    row.addEventListener("click", (e) => {
+      if (e.target.closest("button")) return;
+      openManga(+row.dataset.dlManga);
+    }));
   root.querySelectorAll("[data-dl-cancel]").forEach((b) => b.onclick = async () => { await invoke("cancel_download", { id: +b.dataset.dlCancel }); refreshDownloads(); });
   root.querySelectorAll("[data-dl-retry]").forEach((b) => b.onclick = async () => { await invoke("retry_download", { id: +b.dataset.dlRetry }); refreshDownloads(); });
   root.querySelectorAll("[data-dl-pause]").forEach((b) => b.onclick = async () => { await invoke("pause_download", { id: +b.dataset.dlPause }); refreshDownloads(); });
@@ -2893,6 +2912,7 @@ function renderChapterList() {
       <button class="icon-btn ${c.bookmark ? "on" : ""}" data-bm="${c.id}" title="${c.bookmark ? "Bookmarked — click to remove" : "Bookmark this chapter"}">${icon("bookmark", { outline: !c.bookmark })}</button>
       <div class="row-main">
         <span class="row-title">${esc(c.name)}</span>
+        ${c.durationSecs > 0 ? `<span class="faint"> · ${fmtSecs(c.durationSecs)}</span>` : c.pageCount > 0 ? `<span class="faint"> · ${c.pageCount} ${c.pageCount === 1 ? "page" : "pages"}</span>` : ""}
         ${c.filler ? ` <span class="tag warn" title="Filler episode (Aniyomi)">FILLER</span>` : ""}
         ${c.scanlator ? `<span class="faint"> · ${esc(c.scanlator)}</span>` : ""}
         ${c.lastPage > 0 && !c.read ? `<span class="faint"> · page ${c.lastPage + 1}</span>` : ""}
@@ -4322,7 +4342,7 @@ function scrollToSettingsSection(root, id) {
 }
 async function renderSettings() {
   const root = $("#view-settings");
-  root.innerHTML = `<div class="view-head"><h1>Settings</h1><div class="spacer"></div><span class="spin-row"><span class="spinner"></span> Loading…</span></div>`;
+  root.innerHTML = `<div class="view-head"><h1>Settings</h1><div class="spacer"></div><span class="spin-row"><span class="spinner"></span> </span></div>`;
   // Settings always opens at the top — and the nav highlight must agree with
   // the view (stale S.settingsSection from last visit would point elsewhere).
   S.settingsSection = "";
@@ -4473,9 +4493,11 @@ function settingsTailHtml(s) {
       </div>
       <div class="section-title" style="margin-top:18px">${icon("menuBook")} Light novels</div>
       <p class="hint">Novel text defaults (per-series overrides live in the reader).</p>
-      <div class="field"><label>Font size</label><input type="number" id="set-novel-font" min="14" max="28" value="${esc(s.novelFontSize || 0)}" style="max-width:110px"><span class="faint small">0 = app default (19)</span></div>
-      <div class="field"><label>Line height</label><input type="number" id="set-novel-lh" min="1" max="2.5" step="0.05" value="${esc(s.novelLineHeight || 0)}" style="max-width:110px"><span class="faint small">0 = app default (1.75)</span></div>
-      <div class="field"><label>Text width</label><input type="number" id="set-novel-width" min="480" max="1000" step="20" value="${esc(s.novelWidth || 0)}" style="max-width:110px"><span class="faint small">px; 0 = app default (720)</span></div>
+      <div class="field novel-fields">
+        <span class="novel-field"><label>Font size</label><input type="number" id="set-novel-font" min="14" max="28" value="${esc(s.novelFontSize || 0)}" style="max-width:90px"><span class="faint small">0 = default (19)</span></span>
+        <span class="novel-field"><label>Line height</label><input type="number" id="set-novel-lh" min="1" max="2.5" step="0.05" value="${esc(s.novelLineHeight || 0)}" style="max-width:90px"><span class="faint small">0 = default (1.75)</span></span>
+        <span class="novel-field"><label>Text width</label><input type="number" id="set-novel-width" min="480" max="1000" step="20" value="${esc(s.novelWidth || 0)}" style="max-width:110px"><span class="faint small">px; 0 = default (720)</span></span>
+      </div>
       <div class="section-title" style="margin-top:18px">${icon("play")} Anime</div>
       <div class="field"><label>Episode audio</label>
         <span class="seg" id="set-audiopref">${[["sub", "Sub"], ["dub", "Dub"], ["auto", "Auto"]].map(([v, l2]) => `<button class="btn small${(s.animeAudioPref || S.engine?.audioPref || "sub") === v ? " active" : ""}" data-playerpref="${v}">${l2}</button>`).join("")}</span>
@@ -4737,25 +4759,35 @@ function animeReposHtml() {
       <button class="btn small primary" id="anime-repo-add">Add</button></div>
     <p class="faint small" style="margin-top:6px">No repository is added by default - add an index URL above. Only ticked (enabled) repositories serve extensions in Browse → Extensions. Community APKs are third-party code — install per-extension from Browse → Extensions.</p>`;
 }
-function bindAnimeButtons(root) {
+function bindAnimeRepoButtons(root) {
+  // Repo add/remove/toggle refreshes ONLY the repos host in Settings
+  // (never the whole Settings page — that reset scroll/focus/inputs).
+  const refresh = async () => {
+    await loadAnimeRepos(); await loadAnimeExts();
+    if (S.tab === "browse") renderBrowse();
+    else {
+      const host = $("#set-anime-repos", root);
+      if (host) { host.innerHTML = animeReposHtml(); bindAnimeRepoButtons(root); }
+    }
+  };
   root.querySelectorAll("[data-anime-repo-del]").forEach((b) => b.addEventListener("click", async () => {
     try { await invoke("anime_remove_repository", { url: b.dataset.animeRepoDel }); toast("Repository removed"); } catch (e) { toast(String(e), { err: true }); }
-    await loadAnimeRepos(); await loadAnimeExts();
-    if (S.tab === "browse") renderBrowse(); else if (S.tab === "settings") renderSettings();
+    await refresh();
   }));
   root.querySelectorAll("[data-anime-repo-enabled]").forEach((c) => c.addEventListener("change", async () => {
     try { await invoke("anime_set_repository_enabled", { url: c.dataset.animeRepoEnabled, enabled: c.checked }); }
     catch (e) { toast(String(e), { err: true }); c.checked = !c.checked; return; }
-    await loadAnimeRepos(); await loadAnimeExts();
-    if (S.tab === "browse") renderBrowse(); else if (S.tab === "settings") renderSettings();
+    await refresh();
   }));
   $("#anime-repo-add", root)?.addEventListener("click", async () => {
     const url = $("#anime-repo-url", root)?.value.trim();
     if (!url) return;
     try { await invoke("anime_add_repository", { url }); toast("Repository added"); } catch (e) { toast(String(e), { err: true }); }
-    await loadAnimeRepos(); await loadAnimeExts();
-    if (S.tab === "browse") renderBrowse(); else if (S.tab === "settings") renderSettings();
+    await refresh();
   });
+}
+function bindAnimeButtons(root) {
+  bindAnimeRepoButtons(root);
   root.querySelectorAll("[data-anime]").forEach((b) => b.addEventListener("click", async () => {
     const action = b.dataset.anime, pkg = b.dataset.pkg;
     const busyKey = extBusyKey(pkg, b.dataset.repo);
@@ -4782,6 +4814,35 @@ function bindAnimeButtons(root) {
     await loadAnimeExts(); await loadSources(true); renderBrowse();
   }));
 }
+function bindLnRepoButtons(root) {
+  // Repo add/remove refreshes ONLY the repos host in Settings (never the
+  // whole Settings page — that reset scroll/focus/inputs). The enabled
+  // toggle needs no refresh in Settings (the checkbox already shows the
+  // new state); in Browse it re-renders like before.
+  const refresh = async () => {
+    await loadLnRepos(); await loadLnPlugins();
+    if (S.tab === "browse") renderBrowse();
+    else {
+      const host = $("#set-ln-repos", root);
+      if (host) { host.innerHTML = lnReposHtml(); bindLnRepoButtons(root); }
+    }
+  };
+  root.querySelectorAll("[data-ln-repo-del]").forEach((b) => b.addEventListener("click", async () => {
+    try { await invoke("ln_remove_repository", { url: b.dataset.lnRepoDel }); toast("Repository removed"); } catch (e) { toast(String(e), { err: true }); }
+    await refresh();
+  }));
+  root.querySelectorAll("[data-ln-repo-enabled]").forEach((c) => c.addEventListener("change", async () => {
+    await invoke("ln_set_repository_enabled", { url: c.dataset.lnRepoEnabled, enabled: c.checked }).catch(() => {});
+    await loadLnPlugins();
+    if (S.tab === "browse") renderBrowse();
+  }));
+  $("#ln-repo-add", root)?.addEventListener("click", async () => {
+    const url = $("#ln-repo-url", root)?.value.trim();
+    if (!url) return;
+    try { await invoke("ln_add_repository", { url }); toast("Repository added"); } catch (e) { toast(String(e), { err: true }); }
+    await refresh();
+  });
+}
 function bindLnButtons(root) {
   $("#set-ln-install", root)?.addEventListener("click", async () => { await invoke("ln_server_install"); toast("Setting up the light-novel server…"); });
   $("#ln-setup", root)?.addEventListener("click", async () => { await invoke("ln_server_install"); toast("Setting up the light-novel server…"); });
@@ -4803,23 +4864,7 @@ function bindLnButtons(root) {
   $("#set-novel-font", root)?.addEventListener("change", (e) => invoke("set_setting", { key: "novel_font_size", value: e.target.value }).catch(() => {}));
   $("#set-novel-lh", root)?.addEventListener("change", (e) => invoke("set_setting", { key: "novel_line_height", value: e.target.value }).catch(() => {}));
   $("#set-novel-width", root)?.addEventListener("change", (e) => invoke("set_setting", { key: "novel_width", value: e.target.value }).catch(() => {}));
-  root.querySelectorAll("[data-ln-repo-del]").forEach((b) => b.addEventListener("click", async () => {
-    try { await invoke("ln_remove_repository", { url: b.dataset.lnRepoDel }); toast("Repository removed"); } catch (e) { toast(String(e), { err: true }); }
-    await loadLnRepos(); await loadLnPlugins();
-    if (S.tab === "browse") renderBrowse(); else if (S.tab === "settings") renderSettings();
-  }));
-  root.querySelectorAll("[data-ln-repo-enabled]").forEach((c) => c.addEventListener("change", async () => {
-    await invoke("ln_set_repository_enabled", { url: c.dataset.lnRepoEnabled, enabled: c.checked }).catch(() => {});
-    await loadLnPlugins();
-    if (S.tab === "browse") renderBrowse();
-  }));
-  $("#ln-repo-add", root)?.addEventListener("click", async () => {
-    const url = $("#ln-repo-url", root)?.value.trim();
-    if (!url) return;
-    try { await invoke("ln_add_repository", { url }); toast("Repository added"); } catch (e) { toast(String(e), { err: true }); }
-    await loadLnRepos(); await loadLnPlugins();
-    if (S.tab === "browse") renderBrowse(); else if (S.tab === "settings") renderSettings();
-  });
+  bindLnRepoButtons(root);
   root.querySelectorAll("[data-ln]").forEach((b) => b.addEventListener("click", async () => {
     const action = b.dataset.ln, pid = b.dataset.pid;
     const busyKey = extBusyKey(pid, b.dataset.repo);
@@ -5510,12 +5555,7 @@ async function boot() {
       setCollapsed(!S.collapsed);
       return;
     }
-    if (!S.reader && keybindMatches(e, "search")) {
-      e.preventDefault();
-      focusSearch();
-      return;
-    }
-    // "/" opens the current screen's search (Todo.md). Never while typing,
+    // "/" is the ONLY search key (no keybind entry for search). Never while typing,
     // with modifiers, in a modal/menu, or inside the reader.
     if (!S.reader && e.key === "/" && !e.ctrlKey && !e.altKey && !e.metaKey
       && !isTypingTarget(e) && !document.querySelector("#modal-backdrop")) {
