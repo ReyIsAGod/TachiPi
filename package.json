@@ -1,7 +1,7 @@
 {
   "name": "tachipi",
   "private": true,
-  "version": "3.14.0",
+  "version": "3.14.1",
   "description": "TachiPi Tauri frontend (vanilla HTML/CSS/JS, no bundler)",
   "license": "MPL-2.0",
   "scripts": {
