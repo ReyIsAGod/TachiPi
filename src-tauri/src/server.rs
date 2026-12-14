@@ -174,7 +174,7 @@ impl<R: Read> Read for CountingReader<R> {
         if self.last.elapsed() > Duration::from_millis(250) {
             self.last = Instant::now();
             let f = if self.total > 0 { self.count as f32 / self.total as f32 } else { 0.0 };
-            set(&self.status, Status::Installing { msg: "Unpackingâ€¦".into(), frac: 0.8 + 0.2 * f });
+            set(&self.status, Status::Installing { msg: "Unpacking…".into(), frac: 0.8 + 0.2 * f });
         }
         Ok(n)
     }
@@ -295,14 +295,14 @@ impl ServerManager {
 
     fn install_inner(&self, restart_after: bool) -> Result<()> {
         // Busy must be loud: a silent return here is what made "Update
-        // server" look dead â€” the frontend only ever saw the success toast.
+        // server" look dead — the frontend only ever saw the success toast.
         if matches!(self.status(), Status::Installing { .. } | Status::Starting) {
-            return Err(anyhow!("the extension server is already busy (installing or starting) â€” try again in a moment"));
+            return Err(anyhow!("the extension server is already busy (installing or starting) — try again in a moment"));
         }
         if !restart_after && matches!(self.status(), Status::Running) {
-            return Err(anyhow!("the extension server is already running â€” stop it first, or use Update server"));
+            return Err(anyhow!("the extension server is already running — stop it first, or use Update server"));
         }
-        set(&self.status, Status::Installing { msg: "Preparingâ€¦".into(), frac: 0.0 });
+        set(&self.status, Status::Installing { msg: "Preparing…".into(), frac: 0.0 });
         let (status, root) = (self.status.clone(), self.root.clone());
         let mgr = self.clone_handle();
         let base = self.base_url();
@@ -311,12 +311,12 @@ impl ServerManager {
             // hold its files open (Windows: rename/delete then fails with
             // "Access is denied" and can strand a half-deleted install).
             // Wait, bounded, for the port to go quiet first. stop() runs HERE,
-            // on this dedicated thread â€” never on the caller's thread: stop
+            // on this dedicated thread — never on the caller's thread: stop
             // (and the wait below) use reqwest::blocking, and creating then
             // dropping a blocking client inside a Tokio async context panics
             // ("Cannot drop a runtime in a context where blocking is not
             // allowed"), which used to kill the update command before it
-            // ever set Installing â€” the click appeared to do nothing.
+            // ever set Installing — the click appeared to do nothing.
             if restart_after {
                 mgr.stop();
                 let deadline = Instant::now() + Duration::from_secs(20);
@@ -324,7 +324,7 @@ impl ServerManager {
                     std::thread::sleep(Duration::from_millis(500));
                 }
                 if is_up(&base) {
-                    set(&status, Status::Failed("Install failed: the running server did not stop â€” close it and try again".into()));
+                    set(&status, Status::Failed("Install failed: the running server did not stop — close it and try again".into()));
                     return;
                 }
             }
@@ -376,7 +376,7 @@ impl ServerManager {
                 // Attach case: another already-running server owns the port.
                 // MUST flip Starting -> Running here; previously a variant of
                 // this path left the cached status on Starting forever while
-                // the server served fine (Settings showed "Startingâ€¦").
+                // the server served fine (Settings showed "Starting…").
                 set(&status, Status::Running);
                 return;
             }
@@ -428,7 +428,7 @@ impl ServerManager {
         // HTTP probe guarding this: is_up builds a reqwest::blocking client,
         // and dropping one on a Tokio async worker panics (see install_inner).
         // kill_port_listener verifies the listener's exe lives under our
-        // install dir itself, so calling it unconditionally is safe â€” when
+        // install dir itself, so calling it unconditionally is safe — when
         // nothing is listening it simply finds no pid and does nothing.
         if !killed_owned {
             kill_port_listener(PORT, &self.install_dir());
@@ -440,14 +440,14 @@ impl ServerManager {
     }
 }
 
-/// Terminate whatever process listens on `port` â€” but only when its exe
+/// Terminate whatever process listens on `port` — but only when its exe
 /// lives under our install dir (never kill an unrelated program that merely
 /// shares the port). Best-effort: any failure is silent; the caller's
 /// bounded wait-until-quiet then decides whether to proceed. Shared with
 /// the LN host manager (same verified-kill contract, its own port/dir).
 pub(crate) fn kill_port_listener(port: u16, install_dir: &Path) {
     // Only ever kill a process verified to run from our install dir. If the
-    // listener's exe cannot be confirmed as ours, do nothing â€” the caller's
+    // listener's exe cannot be confirmed as ours, do nothing — the caller's
     // bounded wait then fails the update loudly instead of touching anything.
     #[cfg(windows)]
     {
@@ -580,7 +580,7 @@ fn unix_exe_path(pid: &str) -> Option<String> {
 }
 
 /// Descendant pids of `pid` (BFS via `pgrep -P`; procps on Linux, stock
-/// pgrep on macOS). Best-effort: no pgrep â‡’ no descendants.
+/// pgrep on macOS). Best-effort: no pgrep ⇒ no descendants.
 #[cfg(unix)]
 fn unix_descendants(pid: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -705,9 +705,9 @@ fn do_install_local_dev(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> 
     let _ = fs::remove_dir_all(&tmp);
     let _ = fs::remove_dir_all(&old_install);
     fs::create_dir_all(top.join("bin"))?;
-    set(status, Status::Installing { msg: format!("Staging local server {} â€¦", jar.display()), frac: 0.4 });
+    set(status, Status::Installing { msg: format!("Staging local server {} …", jar.display()), frac: 0.4 });
     fs::copy(&jar, top.join("bin").join("Suwayomi-Server.jar"))?;
-    set(status, Status::Installing { msg: "Staging local JRE â€¦".into(), frac: 0.6 });
+    set(status, Status::Installing { msg: "Staging local JRE …".into(), frac: 0.6 });
     copy_tree(&jre, &top.join("jre"), status)?;
     if find_java(&top).is_none() || !top.join("bin").join("Suwayomi-Server.jar").exists() {
         return Err(anyhow!("the local Suwayomi build has an unexpected layout (jar: {})", jar.display()));
@@ -761,7 +761,7 @@ fn copy_tree(src: &Path, dst: &Path, status: &Arc<Mutex<Status>>) -> Result<()> 
                 fs::copy(&p, dst.join(&rel))?;
                 count += 1;
                 if count % 100 == 0 && total > 0 {
-                    set(status, Status::Installing { msg: "Staging local JRE â€¦".into(), frac: 0.6 + 0.35 * (count as f32 / total as f32) });
+                    set(status, Status::Installing { msg: "Staging local JRE …".into(), frac: 0.6 + 0.35 * (count as f32 / total as f32) });
                 }
             }
         }
@@ -831,7 +831,7 @@ fn do_install(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
             if last.elapsed() > Duration::from_millis(250) {
                 last = Instant::now();
                 let frac = if total > 0 { done as f32 / total as f32 * 0.8 } else { 0.0 };
-                set(status, Status::Installing { msg: format!("Downloadingâ€¦ {} / {} MB", done >> 20, total >> 20), frac });
+                set(status, Status::Installing { msg: format!("Downloading… {} / {} MB", done >> 20, total >> 20), frac });
             }
         }
         if total > 0 && done < total {
@@ -841,13 +841,13 @@ fn do_install(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
     if let Some(want) = want_sha {
         let got = hasher.finish_hex();
         if got != want {
-            return Err(anyhow!("downloaded Suwayomi archive failed its SHA-256 check (expected {want}, got {got}) â€” please try again"));
+            return Err(anyhow!("downloaded Suwayomi archive failed its SHA-256 check (expected {want}, got {got}) — please try again"));
         }
     }
 
     // unpack into a temp folder, then move the single top-level folder into place (80% - 100%)
     fs::create_dir_all(&tmp)?;
-    set(status, Status::Installing { msg: "Unpackingâ€¦".into(), frac: 0.8 });
+    set(status, Status::Installing { msg: "Unpacking…".into(), frac: 0.8 });
     if url_is_zip(&url) {
         let mut ar = zip::ZipArchive::new(File::open(&archive)?)?;
         let n = ar.len();
@@ -869,7 +869,7 @@ fn do_install(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
                 }
             }
             if i % 100 == 0 {
-                set(status, Status::Installing { msg: "Unpackingâ€¦".into(), frac: 0.8 + 0.2 * (i as f32 / n as f32) });
+                set(status, Status::Installing { msg: "Unpacking…".into(), frac: 0.8 + 0.2 * (i as f32 / n as f32) });
             }
         }
     } else {

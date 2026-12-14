@@ -472,10 +472,10 @@ impl Db {
     }
 
     // ---------- user-added extension repositories ----------
-    // TachiPi ships with the Keiyoushi repository as its default (ensured by
-    // the startup reconcile, not stored here). Repositories the user adds by
-    // hand are remembered here so they persist across server restarts and
-    // server-data resets.
+    // No repository is added by default: this table only ever holds
+    // repositories the user added by hand in Settings, remembered here
+    // so they persist across server restarts and server-data resets
+    // (the startup reconcile re-adds missing ones to the server).
 
     pub fn user_stores(&self) -> Vec<String> {
         let Ok(mut st) = self.0.prepare("SELECT url FROM user_stores ORDER BY added_at ASC, url ASC") else {
@@ -1484,18 +1484,6 @@ impl Db {
             let _ = self.0.execute(
                 "INSERT INTO anime_repositories(url,enabled,added_at) VALUES(?,1,?) ON CONFLICT(url) DO NOTHING",
                 params![u, now()],
-            );
-        }
-    }
-
-    /// Catalog seeding: insert with an explicit enabled flag and added_at
-    /// (catalog order), never overriding an existing row's enabled state.
-    pub fn add_anime_repository_catalog(&self, url: &str, enabled: bool, added_at: i64) {
-        let u = url.trim();
-        if !u.is_empty() {
-            let _ = self.0.execute(
-                "INSERT INTO anime_repositories(url,enabled,added_at) VALUES(?,?,?) ON CONFLICT(url) DO NOTHING",
-                params![u, enabled as i64, added_at],
             );
         }
     }

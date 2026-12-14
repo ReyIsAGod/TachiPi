@@ -893,11 +893,10 @@ pub fn push_tracker_progress(state: &Arc<AppState>, manga_id: i64) {
 
 /// Reconciles the managed server's extension repositories on startup:
 /// re-adds repositories the user installed by hand that are missing
-/// (server-data reset, fresh server install), and ensures the default
-/// Keiyoushi repository is present. Best effort: failures surface via the
-/// next status poll. (Keiyoushi is never removed here — users who want it
-/// gone can remove it in Browse → Extensions; it returns next launch,
-/// which is what "default" means.)
+/// (server-data reset, fresh server install). TachiPi adds NO repository
+/// by default — a fresh install has no stores until the user adds one
+/// in Settings → Extension servers, and removing one there sticks.
+/// Best effort: failures surface via the next status poll.
 pub fn reconcile_user_stores(state: &AppState) {
     if !state.manage_server.load(AO::SeqCst) {
         return;
@@ -908,7 +907,7 @@ pub fn reconcile_user_stores(state: &AppState) {
         Ok(v) => v,
         Err(_) => return,
     };
-    for url in suwayomi::default_stores_to_add(&user_added, &present) {
+    for url in suwayomi::stores_to_add(&user_added, &present) {
         let _ = suwayomi::add_store(&base, &url);
     }
     migrate_anime_extensions(state, &base);

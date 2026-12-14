@@ -1737,12 +1737,10 @@ fn ln_semver_newer(a: &str, b: &str) -> bool {
     false
 }
 
-fn ln_ensure_default_repo(db: &Db) {
-    if db.ln_repositories().is_empty() && db.setting("ln_default_repo_done").is_none() {
-        db.add_ln_repository(DEFAULT_LN_REPO);
-        db.set_setting("ln_default_repo_done", "1");
-    }
-}
+// No default LN repository: ln_repositories starts empty and only grows
+// when the user adds a URL in Settings. (DEFAULT_LN_REPO above survives
+// purely as the well-known URL recognized for badging a user-added
+// official repo.)
 
 #[tauri::command]
 pub async fn ln_server_install(state: State<'_, Arc<S>>) -> CmdResult<()> {
@@ -1784,7 +1782,6 @@ pub async fn ln_list_repositories(state: State<'_, Arc<S>>) -> CmdResult<Vec<LnR
     let st = state.inner().clone();
     run_blocking(move || {
         let db = st.db();
-        ln_ensure_default_repo(&db);
         Ok(db.ln_repositories().into_iter().map(|(url, enabled)| LnRepoDto { url, enabled }).collect())
     })
     .await
@@ -1827,7 +1824,6 @@ pub async fn ln_list_available_plugins(state: State<'_, Arc<S>>) -> CmdResult<Ve
     let st = state.inner().clone();
     run_blocking(move || {
         let db = st.db();
-        ln_ensure_default_repo(&db);
         // Max installed version per id (duplicate rows from a previous
         // multi-repo install must not mask a newer build).
         let mut installed: HashMap<String, String> = HashMap::new();
@@ -2021,24 +2017,17 @@ pub async fn ln_uninstall_plugin(state: State<'_, Arc<S>>, plugin_id: String) ->
 
 pub const DEFAULT_ANIME_REPO: &str = "https://raw.githubusercontent.com/aniyomiorg/aniyomi-extensions/repo/index.min.json";
 
-/// Built-in anime extension-repository catalog (plug-and-play): every index
-/// below is seeded into `anime_repositories` on first run so it is *present*
-/// in Settings → Extension servers, but only rows the user ticks (`enabled`)
-/// actually serve extensions in Browse → Extensions — listing and install
-/// both filter on `enabled`, and installed APKs still surface when their repo
-/// is disabled. Counts/dates were verified live against each index on
-/// 2026-12-12 (see plan.md §4); re-verify before trusting them again.
-///
-/// Fresh installs enable the official repo plus
-/// Salmanbappi (flipped 2026-12-12 after P0 GO + fork Live gate: Gogoanime
-/// popular→videos). All other community catalogs stay disabled until
-/// verified the same way — ticking one is the explicit opt-in. Existing
-/// installs keep their rows/toggles untouched. Seeding is
-/// one-time (`anime_catalog_v1_done`); `ON CONFLICT DO NOTHING` means
-/// re-seeding never flips a user's saved toggles. Dead ends are deliberately
-/// absent: Secozzi (manga "switch to Animiru" placeholder), Kohi-den
-/// (archived, no published index), Keiyoushi (manga-only placeholders).
-/// Tuple: (display name, index URL, one-line note, enabled on fresh installs).
+/// Known anime extension repositories, kept as reference metadata ONLY:
+/// nothing here is seeded or added by default. A repository exists in
+/// the app only after the user adds its index URL in Settings
+/// (anime_repositories rows are all user-added now); when a user-added
+/// URL matches a catalog entry, its name/note are shown via
+/// anime_catalog_meta. Enabled rows serve extensions in Browse ->
+/// Extensions (listing/install filter on enabled); installed APKs still
+/// surface when their repo is disabled. Counts/dates were verified live
+/// against each index on 2026-12-12; re-verify before trusting them.
+/// Tuple: (display name, index URL, one-line note, legacy fresh-install
+/// enabled flag — retained for the data only, no longer applied).
 pub const ANIME_REPO_CATALOG: &[(&str, &str, &str, bool)] = &[
     (
         "Official Aniyomi",
@@ -2196,25 +2185,6 @@ fn anime_catalog_meta(url: &str) -> Option<(&'static str, &'static str)> {
         .map(|(n, _, note, _)| (*n, *note))
 }
 
-/// Seed the built-in catalog once. Fresh installs (no repositories yet and no
-/// prior default-seed flag) get the catalog with the official repo enabled
-/// and everything else present-but-disabled. Existing installs keep their
-/// saved rows and toggles untouched — the catalog arrives disabled-only so
-/// nothing starts serving extensions (or breaks signature continuity) until
-/// the user ticks it. Idempotent and safe to call on every list/fetch.
-fn anime_ensure_catalog_repos(db: &Db) {
-    if db.setting("anime_catalog_v1_done").is_some() {
-        return;
-    }
-    let fresh = db.anime_repositories().is_empty() && db.setting("anime_default_repo_done").is_none();
-    // Tiny increasing added_at values (1, 2, …) so catalog order (the tuple
-    // order above) survives the repositories query's ORDER BY added_at and
-    // built-ins always list ahead of any user-added repository.
-    for (i, (_, url, _, fresh_enabled)) in ANIME_REPO_CATALOG.iter().enumerate() {
-        db.add_anime_repository_catalog(url, fresh && *fresh_enabled, i as i64 + 1);
-    }
-    db.set_setting("anime_catalog_v1_done", "1");
-}
 
 fn anime_ext_dir() -> PathBuf {
     crate::db::data_dir().join("anime-extensions")
@@ -2225,16 +2195,19 @@ pub async fn anime_list_repositories(state: State<'_, Arc<S>>) -> CmdResult<Vec<
     let st = state.inner().clone();
     run_blocking(move || {
         let db = st.db();
-        anime_ensure_catalog_repos(&db);
         Ok(db
             .anime_repositories()
             .into_iter()
             .map(|(url, enabled)| {
-                let (name, note, builtin) = match anime_catalog_meta(&url) {
-                    Some((n, note)) => (n.to_string(), note.to_string(), true),
-                    None => ("Custom repository".to_string(), String::new(), false),
+                // Every row is user-added now (nothing is seeded), so
+                // `builtin` is always false: known catalog URLs the user
+                // added themselves still get their display name/note via
+                // the catalog metadata, and can be removed freely.
+                let (name, note) = match anime_catalog_meta(&url) {
+                    Some((n, note)) => (n.to_string(), note.to_string()),
+                    None => ("Custom repository".to_string(), String::new()),
                 };
-                AnimeRepoDto { url, enabled, name, note, builtin }
+                AnimeRepoDto { url, enabled, name, note, builtin: false }
             })
             .collect())
     })
@@ -2290,7 +2263,6 @@ pub async fn anime_list_available_extensions(state: State<'_, Arc<S>>) -> CmdRes
     let st = state.inner().clone();
     run_blocking(move || {
         let db = st.db();
-        anime_ensure_catalog_repos(&db);
         let installed_rows = db.anime_extensions();
         let installed: HashMap<String, i64> = installed_rows.iter().map(|(pkg, _n, _l, _v, code, _a, _ns, _r, _s)| (pkg.clone(), *code)).collect();
         // F4 reconcile: when an anime-capable fork answers, pkgs it reports
@@ -2472,7 +2444,6 @@ fn anime_install_extension_inner(state: &AppState, pkg: &str, is_update: bool, r
         anyhow::bail!("the anime engine (extension server) is not running — start it first (Settings → Extension servers), then install");
     }
     let db = state.db();
-    anime_ensure_catalog_repos(&db);
     // Duplicate packages (same pkg in several enabled repos): resolve
     // against the clicked row's repo first, then the highest version
     // code — never just the first repo that lists the package.
@@ -3918,39 +3889,18 @@ mod tests {
         assert_eq!(out.iter().find(|e| e.id == "p1").unwrap().version, "1.10");
     }
 
-    /// Plug-and-play catalog: fresh installs get every built-in present with
-    /// only the official repo enabled; re-seeding never flips saved toggles
-    /// or rows the user already had (custom repos / disabled official).
     #[test]
-    fn anime_catalog_seeds_present_but_disabled() {
+    fn anime_catalog_meta_labels_known_urls_only() {
+        // No catalog seeding anymore: the metadata lookup only labels
+        // URLs the user added themselves, and the repository list
+        // starts empty on a fresh install.
         let db = Db::open_in_memory_for_test();
-        anime_ensure_catalog_repos(&db);
-        let repos = db.anime_repositories();
-        assert_eq!(repos.len(), ANIME_REPO_CATALOG.len());
-        // Fresh install: exactly the tuple-flagged catalogs are enabled
-        // (official + Salmanbappi, flipped after P0 GO + fork Live gate).
-        for (url, enabled) in &repos {
-            let want = ANIME_REPO_CATALOG.iter().find(|(_, u, _, _)| u == url).map(|t| t.3).unwrap_or(false);
-            assert_eq!(*enabled, want, "fresh-install enabled state for {url}");
-        }
-        assert!(repos.iter().find(|(u, _)| u == DEFAULT_ANIME_REPO).unwrap().1);
-        assert!(repos.iter().find(|(u, _)| u.contains("salmanbappi")).unwrap().1);
-        // Catalog order survives (added_at encoded in the seed).
-        assert_eq!(repos[0].0, ANIME_REPO_CATALOG[0].1);
-        assert_eq!(repos[1].0, ANIME_REPO_CATALOG[1].1);
-        // User disables the official repo, adds a custom one, re-seeds:
-        // both must be preserved verbatim (no resurrect, no flip).
-        db.set_anime_repository_enabled(DEFAULT_ANIME_REPO, false);
-        db.add_anime_repository("https://example.com/custom/index.min.json");
-        anime_ensure_catalog_repos(&db);
-        let repos = db.anime_repositories();
-        assert_eq!(repos.len(), ANIME_REPO_CATALOG.len() + 1);
-        assert!(!repos.iter().find(|(u, _)| u == DEFAULT_ANIME_REPO).unwrap().1);
-        assert!(repos.iter().find(|(u, _)| u.contains("example.com")).unwrap().1);
-        // Metadata lookup distinguishes catalog rows from custom ones.
+        assert!(db.anime_repositories().is_empty());
         assert!(anime_catalog_meta(DEFAULT_ANIME_REPO).is_some());
         assert!(anime_catalog_meta("https://example.com/custom/index.min.json").is_none());
+        assert!(ANIME_REPO_CATALOG.iter().all(|(_, u, _, _)| anime_catalog_meta(u).is_some()));
     }
+
 }
 
 

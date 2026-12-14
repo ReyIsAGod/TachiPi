@@ -65,9 +65,9 @@ fn gql_client() -> &'static reqwest::blocking::Client {
 
 /// Map a raw JVM/GraphQL server error to a user-readable message. The fork
 /// surfaces extension-load failures verbatim ("Exception while fetching
-/// data (/updateExtension) : Unsupported anime extension generation 13.0 â€¦",
+/// data (/updateExtension) : Unsupported anime extension generation 13.0 …",
 /// "Bad type on operand stack", "androidx/preference/PreferenceCategory",
-/// "No such host is known (anichan.net)") â€” each is really "this extension /
+/// "No such host is known (anichan.net)") — each is really "this extension /
 /// this source site can't run here", which we now say plainly (keeping the
 /// host/package detail). Unknown errors pass through untouched.
 pub fn friendly_server_error(msg: &str) -> String {
@@ -83,27 +83,27 @@ pub fn friendly_server_error(msg: &str) -> String {
             .map(|r| r.trim().trim_matches('\"').split("only").next().unwrap_or("").trim())
             .filter(|s| !s.is_empty())
             .unwrap_or("14 and 16");
-        return format!("This extension targets an unsupported Aniyomi format (generation {gen}) â€” the extension server supports extensions-lib {supported} only, so it can't be installed. Look for a newer build of this extension in the repository.");
+        return format!("This extension targets an unsupported Aniyomi format (generation {gen}) — the extension server supports extensions-lib {supported} only, so it can't be installed. Look for a newer build of this extension in the repository.");
     }
     if low.contains("bad type on operand stack") {
-        return "This extension is incompatible with the extension server (its code uses instructions the server's loader rejects). It can't be installed on this server build â€” try a newer version of the extension, or update the extension server in Settings â†’ Extension server.".into();
+        return "This extension is incompatible with the extension server (its code uses instructions the server's loader rejects). It can't be installed on this server build — try a newer version of the extension, or update the extension server in Settings → Extension server.".into();
     }
     if low.contains("androidx/preference") || low.contains("preferencecategory") {
-        return "This extension needs AndroidX Preference classes that the extension server doesn't provide, so it can't be installed here. Try a newer version of the extension, or update the extension server in Settings â†’ Extension server.".into();
+        return "This extension needs AndroidX Preference classes that the extension server doesn't provide, so it can't be installed here. Try a newer version of the extension, or update the extension server in Settings → Extension server.".into();
     }
     if let Some(host) = msg.split("No such host is known (").nth(1).and_then(|r| r.split(')').next()) {
-        return format!("The source's site ({}) couldn't be reached â€” it may be down or its domain no longer resolves. Try again later, or pick a different source.", clean(host));
+        return format!("The source's site ({}) couldn't be reached — it may be down or its domain no longer resolves. Try again later, or pick a different source.", clean(host));
     }
     if low.contains("no such host") {
-        return "The source's site couldn't be reached (domain not found) â€” it may be down. Try again later, or pick a different source.".into();
+        return "The source's site couldn't be reached (domain not found) — it may be down. Try again later, or pick a different source.".into();
     }
     if low.contains("lateinit") {
         // The extension crashed on an uninitialized `url` field while
         // building its episode/anime list ("lateinit property url has not
         // been initialized" from /fetchAnimeAndEpisodes). The server-side
-        // extension is broken for this series â€” say so plainly instead of
+        // extension is broken for this series — say so plainly instead of
         // surfacing the raw Kotlin/UninitializedPropertyAccessException.
-        return "This source couldn't load this anime â€” one of its episodes has no playable URL yet (the extension returned it without one). Try another episode or a different source.".into();
+        return "This source couldn't load this anime — one of its episodes has no playable URL yet (the extension returned it without one). Try another episode or a different source.".into();
     }
     msg.to_string()
 }
@@ -172,7 +172,7 @@ fn parse_ext(e: &Value) -> ExtInfo {
 /// Does this server build's Extension type carry store fields
 /// (`storeIndexUrl` / `extensionStore`)? Older builds reject unknown
 /// fields, so probe once via introspection and fall back to the plain
-/// field set (repo info then comes back empty â€” labeling only).
+/// field set (repo info then comes back empty — labeling only).
 fn ext_repo_fields_supported(base: &str) -> bool {
     use std::sync::OnceLock;
     static OK: OnceLock<bool> = OnceLock::new();
@@ -339,7 +339,7 @@ pub fn remove_store(base: &str, url: &str) -> Result<()> {
 }
 
 /// Canonical key for comparing store URLs: Suwayomi rewrites a legacy
-/// `â€¦/index.min.json` index URL to its `â€¦/repo.json` form, so the two spellings
+/// `…/index.min.json` index URL to its `…/repo.json` form, so the two spellings
 /// of the same repository must compare equal (case / trailing slash aside).
 pub fn canonical_store_url(url: &str) -> String {
     let u = url.trim().trim_end_matches('/').to_lowercase();
@@ -363,34 +363,13 @@ pub fn canonical_store_url(url: &str) -> String {
     }
 }
 
-/// The Keiyoushi extension repository â€” TachiPi's default store (restored
-/// in 1.2.5+; it was briefly un-defaulted in 1.2.3). This is the URL
-/// Keiyoushi currently publishes (the old `extensions-source/repo/â€¦` URLs
-/// 404); Suwayomi also accepts its `index.min.json`/`repo.json` spellings
-/// and normalizes them to this form.
-pub const KEIYOUSHI_STORE_URL: &str = "https://github.com/keiyoushi/extensions/raw/repo/index.pb";
-
-/// Is this store the Keiyoushi repository (in any of its published forms:
-/// raw.githubusercontent.com/keiyoushi/â€¦, keiyoushi.github.ioâ€¦, â€¦/repo.json)?
-pub fn is_keiyoushi_store(url: &str) -> bool {
-    let u = url.trim().to_lowercase();
-    u.split('/').any(|seg| seg == "keiyoushi" || seg.starts_with("keiyoushi."))
-}
-
-// Note: as of 1.2.5 the store reconcile never removes stores â€” Keiyoushi is
-// the default store and is kept in whatever spelling the server already has,
-// so there is deliberately no `stores_to_remove` helper.
-
-/// Repositories that should be (re-)added to the server: the user's own
-/// missing stores, plus the default Keiyoushi store whenever it is absent
-/// (fresh install, server-data reset, or a spelling Suwayomi rewrote).
-pub fn default_stores_to_add(user_added: &[String], present: &[StoreInfo]) -> Vec<String> {
-    let mut out = stores_to_add(user_added, present);
-    if !present.iter().any(|s| is_keiyoushi_store(&s.url)) && !out.iter().any(|u| is_keiyoushi_store(u)) {
-        out.push(KEIYOUSHI_STORE_URL.to_string());
-    }
-    out
-}
+// Note: the store reconcile never removes stores either - a repository
+// only ever appears when the user adds it (Settings > Extension
+// servers), and re-adding a user store the server lost is handled by
+// stores_to_add below. There is deliberately no default store and no
+// stores_to_remove helper.
+// (default_stores_to_add removed: no repository is added by default;
+// the startup reconcile only re-adds stores the user added themselves.)
 
 /// User-added repositories missing from the server (e.g. after a server-data
 /// reset): these are re-added so a repository the user installed persists.
@@ -460,9 +439,9 @@ impl Source for Suwayomi {
         // Exact-title hit from a search: gives a live key/cover for a series whose stored
         // Suwayomi id was deleted server-side. Comparison goes through valid_filename so a
         // downloads folder name ("Solo Leveling_ Ragnarok") matches the real title
-        // ("Solo Leveling: Ragnarok") â€” illegal filename chars became '_' on disk.
+        // ("Solo Leveling: Ragnarok") — illegal filename chars became '_' on disk.
         // Some sources don't return the series for its full exact title (or even long
-        // prefixes of it), so fall back to each significant title word, longest first â€”
+        // prefixes of it), so fall back to each significant title word, longest first —
         // the exact-title requirement keeps it from picking a spin-off sharing a word.
         let want = crate::downloads::valid_filename(title.trim()).to_lowercase();
         let exact = |items: Vec<MangaEntry>| {
@@ -613,7 +592,10 @@ mod tests {
 
     #[test]
     fn keiyoushi_detection_and_reconcile() {
-        // Every published Keiyoushi spelling is detectedâ€¦
+        // Every published Keiyoushi spelling canonicalizes to one repository
+        // (dedup recognition only - with no default store, a user-added
+        // Keiyoushi in any spelling is recognized as already present).
+        let canon = canonical_store_url("https://github.com/keiyoushi/extensions/raw/repo/index.pb");
         for u in [
             "https://raw.githubusercontent.com/keiyoushi/extensions-source/repo/index.min.json",
             "https://raw.githubusercontent.com/keiyoushi/extensions-source/repo/repo.json",
@@ -622,22 +604,21 @@ mod tests {
             "https://github.com/keiyoushi/extensions/raw/repo/index.pb",
             "https://raw.githubusercontent.com/keiyoushi/extensions/repo/index.pb",
         ] {
-            assert!(is_keiyoushi_store(u), "should detect: {u}");
+            assert_eq!(canonical_store_url(u), canon, "should canonicalize: {u}");
         }
-        // â€¦and unrelated repositories are left alone.
+        // ...and unrelated repositories do not collide with it.
         for u in [
             "https://raw.githubusercontent.com/someone-else/repo/index.min.json",
             "https://example.com/extensions/index.min.json",
             "https://notkeiyoushi.example.com/index.min.json",
         ] {
-            assert!(!is_keiyoushi_store(u), "should not detect: {u}");
+            assert_ne!(canonical_store_url(u), canon, "should not canonicalize to Keiyoushi: {u}");
         }
         assert_eq!(
             canonical_store_url("https://raw.githubusercontent.com/keiyoushi/extensions-source/repo/index.min.json"),
             canonical_store_url("https://RAW.githubusercontent.com/keiyoushi/extensions-source/repo/repo.json/")
         );
         // Every published Keiyoushi host/path/index-file spelling is one repository.
-        let canon = canonical_store_url(KEIYOUSHI_STORE_URL);
         for u in [
             "https://github.com/keiyoushi/extensions/raw/repo/index.pb",
             "https://github.com/keiyoushi/extensions/raw/repo/index.min.json",
@@ -656,11 +637,11 @@ mod tests {
         // Missing user repositories are scheduled to be re-added; present ones are not.
         assert_eq!(stores_to_add(&["https://example.com/mine/index.min.json".into(), "https://example.com/gone/index.min.json".into()], &present), vec!["https://example.com/gone/index.min.json".to_string()]);
         assert!(stores_to_add(&["https://raw.githubusercontent.com/keiyoushi/extensions-source/repo/index.min.json".into()], &present).is_empty());
-        // Default-store reconcile: Keiyoushi present (any spelling) â†’ no add;
-        // absent â†’ the canonical default URL is scheduled, after user stores.
-        assert!(default_stores_to_add(&[], &present).is_empty());
+        // No default store anymore: with nothing user-added, nothing is
+        // scheduled — even when Keiyoushi is absent from the server.
+        assert!(stores_to_add(&[], &present).is_empty());
         let no_keiyoushi = vec![present[1].clone()];
-        assert_eq!(default_stores_to_add(&["https://example.com/gone/index.min.json".into()], &no_keiyoushi), vec!["https://example.com/gone/index.min.json".to_string(), KEIYOUSHI_STORE_URL.to_string()]);
+        assert_eq!(stores_to_add(&["https://example.com/gone/index.min.json".into()], &no_keiyoushi), vec!["https://example.com/gone/index.min.json".to_string()]);
     }
 
 }

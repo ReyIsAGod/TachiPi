@@ -35,8 +35,8 @@ Name: "{autodesktop}\TachiPi"; Filename: "{app}\TachiPi.exe"; Tasks: desktopicon
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Shortcuts:"; Flags: unchecked
 Name: "startmenuicon"; Description: "Create a Start menu shortcut"; GroupDescription: "Shortcuts:"
-Name: "suwayomi"; Description: "Set up Suwayomi-Server on first launch (downloads ~330 MB with its Java runtime; enables Tachiyomi extensions)"; GroupDescription: "Extension server (optional):"; Flags: unchecked
-Name: "syncthing"; Description: "Enable built-in device sync on first launch (downloads the ~15 MB Syncthing engine; syncs the downloads folder with Android)"; GroupDescription: "Sync (optional):"; Flags: unchecked
+Name: "suwayomi"; Description: "Set up Suwayomi-Server on first launch (downloads Suwayomi-Server with its Java runtime on first launch; enables Tachiyomi extensions)"; GroupDescription: "Extension server (optional):"; Flags: unchecked
+Name: "syncthing"; Description: "Enable built-in device sync on first launch (downloads the Syncthing engine on first launch; syncs the downloads folder with Android)"; GroupDescription: "Sync (optional):"; Flags: unchecked
 
 [UninstallDelete]
 ; User data (library, downloads folder choice) lives outside the install dir and is kept.

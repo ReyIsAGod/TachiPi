@@ -39,7 +39,7 @@ const MPV_LINUX_ASSET_X64: &str = "mpv-v0.42.0-anylinux-x86_64.AppImage";
 const MPV_LINUX_ASSET_ARM64: &str = "mpv-v0.42.0-anylinux-aarch64.AppImage";
 const MPV_SHA_LINUX_X64: &str = "837b501955a2717e58cdf1575b2e488badd0935f35abcfd98607d6b33df0cf36";
 const MPV_SHA_LINUX_ARM64: &str = "8092eab51eac974ca9adf3754123e746f113521780021e02163037da6dd8b1dd";
-/// Pinned ffmpeg (BtbN `latest` tag build; rolling â€” SHA verified at install).
+/// Pinned ffmpeg (BtbN `latest` tag build; rolling — SHA verified at install).
 pub const FFMPEG_SHA_WIN64: &str = "57a5e49acc6388a2316baeef5ff964c9145e917c71cdc652802b2dec0038f5f0";
 pub const FFMPEG_ASSET_WIN64: &str = "ffmpeg-master-latest-win64-gpl.zip";
 /// Pinned Linux ffmpeg (same BtbN `latest` builds as Windows, .tar.xz).
@@ -95,7 +95,7 @@ fn ffmpeg_kind_for_url(url: &str) -> FfmpegKind {
         FfmpegKind::Zip
     }
 }
-// NOTE: uosc (the in-mpv proximity UI) was removed in round 13 â€” it
+// NOTE: uosc (the in-mpv proximity UI) was removed in round 13 — it
 // showed on pause but its mouse zones never received input over the
 // embedded child HWND, and it kept popping up as a nuisance in both
 // windowed and fullscreen. The app's own HTML chrome (windowed bar +
@@ -107,7 +107,7 @@ fn ffmpeg_kind_for_url(url: &str) -> FfmpegKind {
 // relay). Thumbfast spawns its own thumbnailer mpv subprocess; the
 // bridge forwards the stream's HTTP headers to it so header-gated CDNs
 // still produce previews. The HTML seekbar hover asks for a thumbnail
-// over IPC and renders the returned PNG â€” no in-mpv UI is involved.
+// over IPC and renders the returned PNG — no in-mpv UI is involved.
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
@@ -151,14 +151,14 @@ pub struct PlayerManager {
     /// mpv's IPC pipe is single-instance and its per-client thread services
     /// a connection reliably only until the first pause; after that, writes
     /// on the long-lived duplex connection block forever (pipe buffer full,
-    /// mpv stopped reading that client) â€” pause permanently wedged every
+    /// mpv stopped reading that client) — pause permanently wedged every
     /// control, and unpausing was impossible. A FRESH short-lived
     /// connection per command works instantly even after pause (17 ms
     /// reply). So: the observer keeps one long-lived connection purely for
     /// draining property events, and EVERY command (`command()`) opens a
     /// fresh duplex connection, writes, reads the reply, closes. Replies
     /// are per-connection in mpv, which is exactly why the fresh
-    /// connection must read its own reply â€” and it does.
+    /// connection must read its own reply — and it does.
     ipc_writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
     /// Playback session counter, bumped on every open/stop. Observers from
     /// a previous episode must not emit (or save progress) once a new
@@ -257,7 +257,7 @@ impl PlayerManager {
         }
     }
 
-    /// `<root>/player/scripts/` â€” where the bundled Thumbfast + bridge
+    /// `<root>/player/scripts/` — where the bundled Thumbfast + bridge
     /// scripts live (written at player install, refreshed from the
     /// embedded copies at spawn when stale).
     pub fn scripts_dir(&self) -> PathBuf {
@@ -267,7 +267,7 @@ impl PlayerManager {
     /// Ensure the Thumbfast + bridge scripts exist in the player dir,
     /// refreshed from the embedded copies when their content differs.
     /// Returns the script paths to pass as `--script=` (empty when the
-    /// embedded copies are unavailable â€” playback then runs scriptless,
+    /// embedded copies are unavailable — playback then runs scriptless,
     /// exactly as before).
     pub fn ensure_scripts(&self) -> Vec<PathBuf> {
         const THUMBFAST_LUA: &str = include_str!("../resources/thumbfast.lua");
@@ -322,7 +322,7 @@ impl PlayerManager {
         if matches!(self.status(), Status::Installing { .. }) {
             return;
         }
-        set(&self.status, Status::Installing { msg: "Preparingâ€¦".into(), frac: 0.0 });
+        set(&self.status, Status::Installing { msg: "Preparing…".into(), frac: 0.0 });
         let (status, root) = (self.status.clone(), self.root.clone());
         std::thread::spawn(move || match do_install(&root, &status) {
             Ok(()) => set(&status, Status::Ready),
@@ -334,7 +334,7 @@ impl PlayerManager {
     }
 
     /// Kill the mpv child only. The embedded host window SURVIVES so the
-    /// next `open()` (episode switch) reuses it â€” `open()` calls this first,
+    /// next `open()` (episode switch) reuses it — `open()` calls this first,
     /// and destroying the host there raced the caller-side UI-thread
     /// creation that feeds `--wid` (mpv then found a dead HWND and opened
     /// its own window).
@@ -345,7 +345,7 @@ impl PlayerManager {
         // shutting it down promptly unblocks the observer read loop.
         *self.ipc_writer.lock().unwrap() = None;
         // Clear the pipe name too: a stale name made the next command()
-        // open a dead pipe ("player IPC connect failed: â€¦ os error 2")
+        // open a dead pipe ("player IPC connect failed: … os error 2")
         // instead of reporting "player is not running".
         let old_ipc = std::mem::take(&mut *self.ipc_name.lock().unwrap());
         if let Some(mut c) = self.child.lock().unwrap().take() {
@@ -397,7 +397,7 @@ impl PlayerManager {
     }
 
     /// Current embedded-video host HWND (0 = none). Read-only: unlike
-    /// `ensure_video_host`, this never creates a window â€” `open()` calls it
+    /// `ensure_video_host`, this never creates a window — `open()` calls it
     /// from a blocking-pool thread, and a window created there belongs to a
     /// thread with no message loop, so mpv renders to a surface that never
     /// paints (the "mpv opens its own window" bug). Creation happens on the
@@ -725,7 +725,7 @@ fn download(url: &str, dest: &Path, status: &Arc<Mutex<Status>>, lo: f32, hi: f3
         if last.elapsed() > Duration::from_millis(250) {
             last = Instant::now();
             let frac = if total > 0 { lo + (hi - lo) * (done as f32 / total as f32) } else { lo };
-            set(status, Status::Installing { msg: format!("Downloadingâ€¦ {} / {} MB", done >> 20, total >> 20), frac });
+            set(status, Status::Installing { msg: format!("Downloading… {} / {} MB", done >> 20, total >> 20), frac });
         }
     }
     if total > 0 && done < total {
@@ -917,7 +917,7 @@ fn do_install(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
     }
     stage_player_scripts(&install);
     let _ = fs::remove_dir_all(&tmp);
-    set(status, Status::Installing { msg: "Almost doneâ€¦".into(), frac: 1.0 });
+    set(status, Status::Installing { msg: "Almost done…".into(), frac: 1.0 });
     Ok(())
 }
 
@@ -1133,16 +1133,16 @@ fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
 
 impl PlayerManager {
     /// Spawn mpv embedded in `parent_hwnd` (Windows) or as its own window.
-    /// `mpv_args` are extension-supplied (Aniyomi `Video.mpvArgs`) â€” callers
+    /// `mpv_args` are extension-supplied (Aniyomi `Video.mpvArgs`) — callers
     /// must pass them through `source::filter_mpv_args` first. `sub_tracks` /
     /// `audio_tracks` are external track URLs added on load.
     pub fn open(&self, url: &str, headers: &[(String, String)], mpv_args: &[(String, String)], sub_tracks: &[String], audio_tracks: &[String], start_secs: f64, parent_hwnd: Option<isize>, bounds: Option<(i32, i32, i32, i32)>) -> Result<()> {
-        let bin = self.mpv_binary().ok_or_else(|| anyhow!("mpv player is not installed â€” install it from Settings â†’ Anime"))?;
+        let bin = self.mpv_binary().ok_or_else(|| anyhow!("mpv player is not installed — install it from Settings → Anime"))?;
         // Kill the previous mpv but KEEP the host window (see stop_child).
         self.stop_child();
         // Fresh session + fresh pipe name per spawn (Todo.md: after an
         // Esc-killed fullscreen session the next open sat on "Starting
-        // playerâ€¦" forever). A wedged previous mpv could still own the
+        // player…" forever). A wedged previous mpv could still own the
         // old pipe name, and the old observer could still hold its read
         // half; a unique name + cleared writer guarantees the new duplex
         // connects to THIS instance.
@@ -1160,7 +1160,7 @@ impl PlayerManager {
         let log = File::create(self.log_path()).ok().or_else(|| File::create(if cfg!(windows) { "nul" } else { "/dev/null" }).ok());
         // Clean up any uosc bundle left by a pre-round-13 install, then
         // spawn bare: --no-config + --osc=no below means mpv loads NO UI
-        // scripts of its own â€” the app's HTML chrome (windowed bar +
+        // scripts of its own — the app's HTML chrome (windowed bar +
         // fullscreen bar) is the only player UI, in both modes.
         self.remove_stale_uosc();
         let mut cmd = Command::new(&bin);
@@ -1268,7 +1268,7 @@ impl PlayerManager {
             }
         }
         // NOTE: --sub-add is NOT a valid mpv option (it's an IPC command);
-        // passing it made mpv exit fatally before rendering anything â€”
+        // passing it made mpv exit fatally before rendering anything —
         // every episode with subtitle tracks (streamed or downloaded)
         // failed to play. The CLI list options are --sub-files-append /
         // --audio-files-append. A bogus track URL then fails soft (track
@@ -1289,7 +1289,7 @@ impl PlayerManager {
         cmd.arg(url);
         cmd.stdin(Stdio::null());
         if let Some(mut f) = log {
-            // Embedding outcome into the same log mpv writes to â€” makes a
+            // Embedding outcome into the same log mpv writes to — makes a
             // silent standalone fallback diagnosable after the fact.
             let _ = writeln!(f, "[tachipi] mpv embedded={} parent_hwnd={} host={}", embedded, host_hwnd, self.video_hwnd.lock().unwrap());
             let err = f.try_clone().unwrap_or_else(|_| File::create(if cfg!(windows) { "nul" } else { "/dev/null" }).unwrap());
@@ -1346,7 +1346,7 @@ impl PlayerManager {
         // Drain the reply (best-effort, short): mpv replies with one JSON
         // line per command. Reading it also proves liveness and frees
         // mpv's writer. Bounded: read at most one line, and only while
-        // data is already available-ish â€” a blocking read here is fine
+        // data is already available-ish — a blocking read here is fine
         // because every mpv command replies; if it never does, the
         // session is dead anyway and the caller surfaces an error via
         // the next command. Use a short manual poll via read() retries.
@@ -1385,7 +1385,7 @@ impl PlayerManager {
         Ok(())
     }
 
-    /// (Removed: commands no longer share the observer's connection â€”
+    /// (Removed: commands no longer share the observer's connection —
     /// see ipc_writer docs. Kept the lock field serialising fresh
     /// per-command connections.)
 
@@ -1426,7 +1426,7 @@ impl PlayerManager {
     }
 
     /// Toggle mpv's own fullscreen. With embedded (`--wid`) playback this
-    /// asks mpv to fullscreen the *host child window* â€” which the desktop
+    /// asks mpv to fullscreen the *host child window* — which the desktop
     /// compositor cannot do for a child, so it is a no-op visually; the
     /// frontend instead fullscreens the Tauri window and re-layouts the
     /// host (see `player_toggle_fullscreen`). This IPC toggle covers the
@@ -1542,7 +1542,7 @@ fn ipc_address_unique() -> String {
     }
 }
 
-// (ipc_address removed: per-spawn unique names supersede the fixed one â€”
+// (ipc_address removed: per-spawn unique names supersede the fixed one —
 // see ipc_address_unique.)
 
 /// Open a duplex IPC connection (read+write, synchronous), read half with
@@ -1571,10 +1571,10 @@ fn connect_ipc_duplex(ipc: &str) -> Result<(Box<dyn Read + Send>, Box<dyn Write 
 /// Observe mpv properties on a worker thread; `on_event` receives raw IPC
 /// event objects (already filtered to events/property changes).
 /// Keeps ONE long-lived connection purely for draining events; commands go
-/// through `command()`'s fresh connections (see ipc_writer docs â€” proven
+/// through `command()`'s fresh connections (see ipc_writer docs — proven
 /// necessary: the long-lived connection wedges after the first pause).
 /// Subscriptions are issued on THIS connection (mpv ties them to the
-/// subscribing connection â€” a closed fresh connection would take its
+/// subscribing connection — a closed fresh connection would take its
 /// subscription with it); only the observer writes on it, so it never
 /// wedges the way command traffic did.
 pub fn spawn_observer<F>(mgr: std::sync::Weak<PlayerManager>, mut on_event: F)
@@ -1584,7 +1584,7 @@ where
     std::thread::spawn(move || {
         let Some(mgr) = mgr.upgrade() else { return };
         // Session captured at spawn: once a new episode opens (or playback
-        // stops) this observer must go silent â€” otherwise a late
+        // stops) this observer must go silent — otherwise a late
         // time-pos/eof from the OLD episode seeks/saves the NEW one.
         let session = mgr.session();
         let alive = |m: &PlayerManager| !m.stop_requested.load(Ordering::SeqCst) && m.session() == session;
@@ -1683,7 +1683,7 @@ unsafe extern "system" fn host_window_proc(hwnd: windows::Win32::Foundation::HWN
     // mpv renders into a child window it creates inside this host (--wid).
     // Pure DefWindowProc on the host swallows clicks aimed at the video
     // surface, so forward pointer/keyboard messages to mpv's child window
-    // when one exists. Child lookup is by walking GW_CHILD â€” cheap enough
+    // when one exists. Child lookup is by walking GW_CHILD — cheap enough
     // at input-event rates.
     const FORWARD: &[u32] = &[
         WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP,
@@ -1717,7 +1717,7 @@ fn register_video_host_class() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{RegisterClassW, WNDCLASSW};
     use windows::core::PCWSTR;
     // Register ONCE per process: a second RegisterClassW for the same name
-    // fails (ERROR_CLASS_ALREADY_EXISTS) â€” previously that silently flipped
+    // fails (ERROR_CLASS_ALREADY_EXISTS) — previously that silently flipped
     // every later open() to the standalone-window fallback.
     static ONCE: std::sync::Once = std::sync::Once::new();
     static OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1749,7 +1749,7 @@ fn ensure_video_host_impl(mgr: &PlayerManager, parent_hwnd: isize) -> isize {
     let mut slot = mgr.video_hwnd.lock().unwrap();
     if *slot != 0 {
         // Revalidate: a destroyed/stale handle (host destroyed cross-thread
-        // by stop_process, or parent recreated) must not be handed to mpv â€”
+        // by stop_process, or parent recreated) must not be handed to mpv —
         // it would fail to render there and open its own window instead.
         use windows::Win32::UI::WindowsAndMessaging::{GetParent, IsWindow, SetParent};
         let existing = HWND(*slot as *mut core::ffi::c_void);
@@ -1804,7 +1804,7 @@ fn layout_video_host_impl(slot: &Arc<Mutex<isize>>, parent_hwnd: isize, bounds: 
     unsafe {
         // Zero bounds (reader closed, or #player-host not laid out yet) must
         // HIDE the native child. Previously this returned early leaving the
-        // host visible at its last rect â€” with the old full-window initial
+        // host visible at its last rect — with the old full-window initial
         // rect that painted a black box over the entire app.
         if w <= 0 || h <= 0 {
             let _ = ShowWindow(hwnd, SW_HIDE);

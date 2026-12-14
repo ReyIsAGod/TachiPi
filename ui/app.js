@@ -51,11 +51,10 @@ const fmtDate = (ts) => {
    implied by an uppercase char, so it is not stored). Empty key = unbound.
    `null` chapter binds mean "advance automatically at the chapter edge". */
 const KEYBIND_ACTIONS = [
-  { id: "search", label: "Search", hint: "Focus the current screen's search — or open Global Search from Browse. Press again while a search field is focused to clear it." },
+  { id: "search", label: "Search", hint: "Focus the current screen's search field. Unbound by default: pressing / already focuses search (rebind here only if you want a second key)." },
   { id: "toggleSidebar", label: "Toggle sidebar", hint: "Collapse / expand the sidebar (or the icon rail)." },
   { id: "tabLibrary", label: "Go to Library", hint: "Switch to the Library tab." },
   { id: "tabRecents", label: "Go to Recents", hint: "Switch to the Recents tab." },
-  { id: "tabHistory", label: "Go to History", hint: "Switch to the History tab." },
   { id: "tabBrowse", label: "Go to Browse", hint: "Switch to the Browse tab." },
   { id: "tabDownloads", label: "Go to Downloads", hint: "Switch to the Downloads tab." },
   { id: "tabStats", label: "Go to Stats", hint: "Switch to the Stats tab." },
@@ -67,16 +66,19 @@ const KEYBIND_ACTIONS = [
   { id: "addToLibrary", label: "Add to library", hint: "On a series page: add to your library (or open the library menu when already added)." },
   { id: "toggleHide", label: "Hide / unhide series", hint: "On a series page: hide it in the locked Hidden section, or unhide it." },
 ];
-const KEYBIND_TAB_ORDER = ["library", "recents", "history", "browse", "downloads", "stats"];
+const KEYBIND_TAB_ORDER = ["library", "recents", "browse", "downloads", "stats"];
 const DEFAULT_KEYBINDS = {
-  search: { key: "f", ctrl: true, alt: false, meta: false },
+  // Search has NO default chord bind: pressing "/" focuses search
+  // (hardcoded directional alias in the keydown handler, like Space for
+  // page turns) — one default key only, not two. Users may still bind a
+  // second key explicitly in Settings.
+  search: null,
   toggleSidebar: { key: "b", ctrl: true, alt: false, meta: false },
   tabLibrary: { key: "1", ctrl: false, alt: false, meta: false },
   tabRecents: { key: "2", ctrl: false, alt: false, meta: false },
-  tabHistory: { key: "3", ctrl: false, alt: false, meta: false },
-  tabBrowse: { key: "4", ctrl: false, alt: false, meta: false },
-  tabDownloads: { key: "5", ctrl: false, alt: false, meta: false },
-  tabStats: { key: "6", ctrl: false, alt: false, meta: false },
+  tabBrowse: { key: "3", ctrl: false, alt: false, meta: false },
+  tabDownloads: { key: "4", ctrl: false, alt: false, meta: false },
+  tabStats: { key: "5", ctrl: false, alt: false, meta: false },
   nextPage: { key: "arrowright", ctrl: false, alt: false, meta: false },
   prevPage: { key: "arrowleft", ctrl: false, alt: false, meta: false },
   nextChapter: null,
@@ -94,7 +96,7 @@ function normalizeKeyName(key) {
 }
 const IS_MAC = /Mac/.test((typeof navigator !== "undefined" && navigator.userAgent) || "");
 // macOS: Cmd is the Ctrl-equivalent chord everywhere else, so the Ctrl
-// defaults (Ctrl+F/B/L/H) must fire on Cmd+F/B/L/H out of the box, and a
+// defaults (Ctrl+B/L/H) must fire on Cmd+B/L/H out of the box, and a
 // Cmd-rebound bind must keep working. Normalized at capture/compare
 // time only (meta -> ctrl when meta is the sole primary modifier);
 // stored/serialized binds keep their shape.
@@ -302,6 +304,7 @@ const S = {
   browseSearching: false,
   srcLang: "en",
   browseTab: "sources",
+  browseScroll: { sources: 0, extensions: 0 },
   curSource: null,
   browseMode: "popular",
   browseQuery: "",
@@ -415,7 +418,6 @@ function navIcon(key, filled, cls = "nav-svg") {
 const TABS = {
   library: { label: "Library" },
   recents: { label: "Recents" },
-  history: { label: "History" },
   browse: { label: "Browse" },
   downloads: { label: "Downloads" },
   stats: { label: "Stats" },
@@ -477,6 +479,7 @@ const ICON_PATHS2 = {
   sync: '<path d="M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46A7.93 7.93 0 0 0 20 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74A7.93 7.93 0 0 0 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z"/>',
   label: '<path d="M17.63 5.84C17.27 5.33 16.67 5 16 5L5 5.01C3.9 5.01 3 5.9 3 7v10c0 1.1.9 1.99 2 1.99L16 19c.67 0 1.27-.33 1.63-.84L22 12l-4.37-6.16z"/>',
   menuBook: '<path d="M21 5c-1.11-.35-2.33-.5-3.5-.5-1.95 0-4.05.4-5.5 1.5-1.45-1.1-3.55-1.5-5.5-1.5S2.45 4.9 1 6v14.65c0 .25.25.5.5.5.1 0 .15-.05.25-.05C3.1 20.45 5.05 20 6.5 20c1.95 0 4.05.4 5.5 1.5 1.35-.85 3.8-1.5 5.5-1.5 1.65 0 3.35.3 4.75 1.05.1.05.15.05.25.05.25 0 .5-.25.5-.5V6c-.6-.45-1.25-.75-2-1zm0 13.5c-1.1-.35-2.3-.5-3.5-.5-1.7 0-4.15.65-5.5 1.5V8c1.35-.85 3.8-1.5 5.5-1.5 1.2 0 2.4.15 3.5.5v11.5z"/><path d="M17.5 10.5c.88 0 1.73.09 2.5.26V9.24c-.79-.15-1.64-.24-2.5-.24-1.7 0-3.24.29-4.5.83v1.66c1.13-.64 2.7-.99 4.5-.99zM13 12.49v1.66c1.13-.64 2.7-.99 4.5-.99.88 0 1.73.09 2.5.26V11.9c-.79-.15-1.64-.24-2.5-.24-1.7 0-3.24.3-4.5.83zm4.5 1.84c-1.7 0-3.24.29-4.5.83v1.66c1.13-.64 2.7-.99 4.5-.99.88 0 1.73.09 2.5.26v-1.52c-.79-.16-1.64-.24-2.5-.24z"/>',
+  keyboard: '<path d="M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zm0 2v10h16V7H4zm2 2h2v2H6V9zm4 0h2v2h-2V9zm4 0h2v2h-2V9zm4 0h2v2h-2V9zM6 15h12v2H6v-2z"/>',
   book: '<path d="M18 2H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zM6 4h5v8l-2.5-1.5L6 12V4z"/>',
   errorOutline: '<path d="M11 15h2v2h-2zm0-8h2v6h-2zm.99-5C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zM12 20c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8z"/>',
   warning: '<path d="M1 21h22L12 2 1 21zm12-3h-2v-2h2v2zm0-4h-2v-4h2v4z"/>',
@@ -1023,12 +1026,13 @@ function clearSearchTerms() {
 async function gotoTab(tab) {
   S.manga = null; S.reader = null;
   clearSearchTerms();
+  // History merged into Recents: stale saved tab/keybinds land there.
+  if (tab === "history") tab = "recents";
   if (tab === "browse") S.browseTab = "sources";
   if (tab !== S.tab) S.tab = tab;
   showView(tab);
   if (tab === "library") await renderLibrary();
   else if (tab === "recents") await renderRecents();
-  else if (tab === "history") await renderHistory();
   else if (tab === "browse") await renderBrowse();
   else if (tab === "downloads") renderDownloads();
   else if (tab === "stats") await renderStats();
@@ -1461,7 +1465,7 @@ function serverBannerHtml() {
   const s = S.server;
   if (!s || !s.manageServer || s.state === "running") return "";
   if (s.state === "notInstalled")
-    return `<div class="banner"><div class="banner-ic">${icon("extension")}</div><div class="grow"><strong>Set up extensions.</strong><div class="subtitle">Tachiyomi extensions run through Suwayomi-Server. The app can download it once (~330 MB) and run it silently in the background.</div></div><button class="btn primary" id="banner-setup">${icon("download")} Download & set up</button></div>`;
+    return `<div class="banner"><div class="banner-ic">${icon("extension")}</div><div class="grow"><strong>Set up extensions.</strong><div class="subtitle">Tachiyomi extensions run through Suwayomi-Server. The app can download it once (the exact size shows while it downloads) and run it silently in the background.</div></div><button class="btn primary" id="banner-setup">${icon("download")} Download & set up</button></div>`;
   if (s.state === "installing") {
     // First launch installs Suwayomi by default (backend kicks it off):
     // say so and thank the user for their patience while it downloads.
@@ -1619,32 +1623,23 @@ async function renderRecents() {
   const root = $("#view-recents");
   root.innerHTML = `<div class="view-head"><h1>Recents</h1><div class="spacer"></div><span class="spin-row"><span class="spinner"></span> Loading…</span></div>`;
   S.recents = (await invoke("get_recents")) || [];
+  // History merged in: recently-read series join the same cover-grid UI
+  // as a fourth section (the old History tab's list rows are gone).
+  S.history = (await invoke("get_history")) || [];
+  const readItems = S.history.map((h) => ({ ...h, label: h.chapter, when: h.readAt }));
   const sections = [["new", `${icon("newReleases")} New chapters`], ["continue", `${icon("play")} Continue reading`], ["added", `${icon("libraryBooks")} Recently added`]];
+  const readSection = readItems.length
+    ? `<div class="section-title">${icon("history")} Recently read</div><div class="grid">${readItems.map((r) => cardHtml(r, { sub: `${r.label} · ${fmtDate(r.when)}` })).join("")}</div>`
+    : "";
   root.innerHTML = `<div class="view-head"><h1>Recents</h1></div>
-    ${S.recents.length === 0
+    ${S.recents.length === 0 && readItems.length === 0
       ? `<div class="empty"><div class="big">${navIcon("recents", false, "ic ic-hero")}</div><h3>Nothing recent yet</h3><p>Update your library or start reading something.</p></div>`
       : sections.map(([kind, label]) => {
           const items = S.recents.filter((r) => r.kind === kind);
           if (!items.length) return "";
           return `<div class="section-title">${label}</div><div class="grid">${items.map((r) => cardHtml(r, { sub: `${r.label} · ${fmtDate(r.when)}` })).join("")}</div>`;
-        }).join("")}`;
-  bindCards(root, S.recents, (r) => openManga(r.mangaId ?? r.id));
-}
-
-async function renderHistory() {
-  const root = $("#view-history");
-  root.innerHTML = `<div class="view-head"><h1>History</h1><div class="spacer"></div><span class="spin-row"><span class="spinner"></span> Loading…</span></div>`;
-  S.history = (await invoke("get_history")) || [];
-  root.innerHTML = `<div class="view-head"><h1>History</h1><span class="subtitle">recently read</span></div>
-    ${S.history.length === 0
-      ? `<div class="empty"><div class="big">${navIcon("history", false, "ic ic-hero")}</div><h3>Nothing read yet</h3><p>Open a series from your library and start reading.</p></div>`
-      : `<div class="list">${S.history.map((h) => `
-        <div class="row" data-hid="${h.mangaId}">
-          ${h.cover ? `<img class="thumb" loading="lazy" src="${esc(imgUrl(h.cover))}" alt="">` : thumbFallbackHtml()}
-          <div class="row-main"><div class="row-title" data-open="${h.mangaId}">${esc(h.title)}</div>
-          <div class="row-sub">${esc(h.chapter)} — ${fmtDate(h.readAt)}</div></div>
-        </div>`).join("")}</div>`}`;
-  root.querySelectorAll("[data-open]").forEach((el) => el.addEventListener("click", () => openManga(+el.dataset.open)));
+        }).join("") + readSection}`;
+  bindCards(root, [...S.recents, ...readItems], (r) => openManga(r.mangaId ?? r.id));
 }
 
 async function renderStats() {
@@ -1712,6 +1707,16 @@ async function runBrowseGlobalSearch() {
 }
 async function renderBrowse() {
   const root = $("#view-browse");
+  // Remember each Browse tab's scroll position (Sources and Extensions
+  // separately) so returning from a listing/series (or switching tabs
+  // and back) lands where the user left off instead of at the top.
+  // Bound once: #view-browse persists across renders.
+  if (root && !root.dataset.scrollBound) {
+    root.dataset.scrollBound = "1";
+    root.addEventListener("scroll", () => {
+      if (S.tab === "browse" && !S.curSource && !S.browseSearchHits) S.browseScroll[S.browseTab] = root.scrollTop;
+    });
+  }
   if (!S.sources.length && !S.sourcesLoading) await loadSources();
   if (S.curSource) return renderListing();
   const langs = [...new Set(S.sources.map((s) => canonicalLang(s.lang)).filter((l) => l && l !== "all"))].sort();
@@ -1788,6 +1793,8 @@ async function renderBrowse() {
   }));
   if (S.browseTab === "sources") bindSources(root);
   else bindExtensions(root);
+  const savedY = (S.browseScroll && S.browseScroll[S.browseTab]) || 0;
+  if (savedY > 0 && !S.browseSearchHits) requestAnimationFrame(() => { root.scrollTop = savedY; });
 }
 function browseSearchHtml() {
   // No clear/back button any more: emptying the search box is what takes
@@ -1818,7 +1825,7 @@ function sourcesHtml(list, langs, allSources) {
   const rowHtml = (s) => {
     const pinned = S.pinnedSources.has(s.id);
     return `
-      <div class="row">
+      <div class="row${s.needsServer ? "" : " src-row"}"${s.needsServer ? "" : ` data-src-row="${esc(s.id)}"`}>
         <button class="icon-btn pin-btn ${pinned ? "on" : ""}" data-pin-src="${esc(s.id)}" title="${pinned ? "Unpin source" : "Pin source (kept at the top; global search can be limited to pinned sources)"}" aria-label="${pinned ? "Unpin" : "Pin"} ${esc(s.name)}">${icon("pin", { outline: !pinned })}</button>
         <span class="tag lang">${esc(s.lang.toUpperCase())}</span>
         <div class="row-main"><span class="row-title" data-src="${esc(s.id)}">${esc(s.name)}</span>
@@ -1860,8 +1867,15 @@ function bindSources(root) {
     await invoke("set_setting", { key: "src_lang", value: S.srcLang });
     renderBrowse();
   });
-  root.querySelectorAll("[data-src],[data-open-src]").forEach((el) =>
-    el.addEventListener("click", () => openSource(el.dataset.src || el.dataset.openSrc)));
+  root.querySelectorAll("[data-open-src]").forEach((el) =>
+    el.addEventListener("click", () => openSource(el.dataset.openSrc)));
+  // Whole-row click opens the source (not just the name) — clicks on the
+  // row's own buttons (pin/uninstall/Popular) stay with those buttons.
+  root.querySelectorAll("[data-src-row]").forEach((el) =>
+    el.addEventListener("click", (e) => {
+      if (e.target.closest("button")) return;
+      openSource(el.dataset.srcRow);
+    }));
   // Installed anime sources with no anime host on the server: don't send the
   // user into a listing that will just error — explain in place instead.
   root.querySelectorAll("[data-needs-server]").forEach((el) =>
@@ -4276,7 +4290,7 @@ function iconForSection(id) {
   const map = {
     sidebar: "browse", server: "extension", lightnovels: "menuBook", anime: "play", browse: "public", sync: "sync",
     downloads: "download", hidden: "visibilityOff", appearance: "palette",
-    updates: "update", reader: "menuBook", keybinds: "menuBook", advanced: "extension", about: "info",
+    updates: "update", reader: "menuBook", keybinds: "keyboard", advanced: "extension", about: "info",
   };
   const name = map[id];
   return name ? icon(name, id === "hidden" ? { outline: true } : {}) : "";
@@ -4370,10 +4384,6 @@ async function renderSettings() {
       <div id="set-ln-body">${lnSettingsHtml(S.lnServer || {}, s)}</div>
       <div class="field" style="margin-top:12px"><label>Plugin repositories</label></div>
       <div id="set-ln-repos">${lnReposHtml()}</div>
-      <div class="field" style="margin-top:12px"><label>Novel reader</label><span class="faint small">Font size / line height / width defaults (per-series overrides live in the reader).</span></div>
-      <div class="field"><label>Font size</label><input type="number" id="set-novel-font" min="14" max="28" value="${esc(s.novelFontSize || 0)}" style="max-width:110px"><span class="faint small">0 = app default (19)</span></div>
-      <div class="field"><label>Line height</label><input type="number" id="set-novel-lh" min="1" max="2.5" step="0.05" value="${esc(s.novelLineHeight || 0)}" style="max-width:110px"><span class="faint small">0 = app default (1.75)</span></div>
-      <div class="field"><label>Text width</label><input type="number" id="set-novel-width" min="480" max="1000" step="20" value="${esc(s.novelWidth || 0)}" style="max-width:110px"><span class="faint small">px; 0 = app default (720)</span></div>
       <div class="section-title" id="set-sec-anime" style="margin-top:26px">${icon("play")} Anime</div>
       <p class="hint">Anime extensions are installed from Browse → Extensions and run on the managed extension server (the TachiPi fork, which hosts Aniyomi AnimeSource APKs). If you run your own upstream Suwayomi-Server instead, it is manga-only: installed anime sources wait (tagged “needs server”) until an anime-capable server is running. The mpv player and ffmpeg used for playback and episode downloads are downloaded on request below; nothing video-related is bundled.</p>
       <div id="set-eng-body">${engSettingsHtml(S.engine || {})}</div>
@@ -4461,6 +4471,11 @@ function settingsTailHtml(s) {
         <label class="chk"><input type="checkbox" id="set-rtl" ${s.rtl ? "checked" : ""}> Right-to-left (paged)</label>
         <label class="chk"><input type="checkbox" id="set-dual" ${s.dual ? "checked" : ""}> Two pages at a time (paged)</label>
       </div>
+      <div class="section-title" style="margin-top:18px">${icon("menuBook")} Light novels</div>
+      <p class="hint">Novel text defaults (per-series overrides live in the reader).</p>
+      <div class="field"><label>Font size</label><input type="number" id="set-novel-font" min="14" max="28" value="${esc(s.novelFontSize || 0)}" style="max-width:110px"><span class="faint small">0 = app default (19)</span></div>
+      <div class="field"><label>Line height</label><input type="number" id="set-novel-lh" min="1" max="2.5" step="0.05" value="${esc(s.novelLineHeight || 0)}" style="max-width:110px"><span class="faint small">0 = app default (1.75)</span></div>
+      <div class="field"><label>Text width</label><input type="number" id="set-novel-width" min="480" max="1000" step="20" value="${esc(s.novelWidth || 0)}" style="max-width:110px"><span class="faint small">px; 0 = app default (720)</span></div>
       <div class="section-title" style="margin-top:18px">${icon("play")} Anime</div>
       <div class="field"><label>Episode audio</label>
         <span class="seg" id="set-audiopref">${[["sub", "Sub"], ["dub", "Dub"], ["auto", "Auto"]].map(([v, l2]) => `<button class="btn small${(s.animeAudioPref || S.engine?.audioPref || "sub") === v ? " active" : ""}" data-playerpref="${v}">${l2}</button>`).join("")}</span>
@@ -4469,7 +4484,7 @@ function settingsTailHtml(s) {
         <span class="seg" id="set-qualitypref">${[["2160", "4K"], ["1080", "1080p"], ["720", "720p"], ["480", "480p"], ["360", "360p"], ["auto", "Auto"]].map(([v, l2]) => `<button class="btn small${(s.animeQualityPref || S.engine?.qualityPref || "1080") === v ? " active" : ""}" data-qualitypref="${v}">${l2}</button>`).join("")}</span>
         <span class="faint small" style="margin-left:8px">Global default for streaming and downloads. Picks the closest quality at or below the chosen one when it's unavailable; Auto uses the source's own default. A series page can override this.</span></div>
     </div>
-    <div class="set-section" data-set-section="keybinds" id="set-sec-keybinds"><h2>${icon("menuBook")} Keybinds</h2>
+    <div class="set-section" data-set-section="keybinds" id="set-sec-keybinds"><h2>${icon("keyboard")} Keybinds</h2>
       <p class="hint">Click a binding, then press the new key (with Ctrl/Alt/⌘ as needed). Conflicting and reserved keys (e.g. Ctrl+W) are rejected. Escape cancels capture; Clear unbinds (reader chapter keys fall back to automatic advance).</p>
       <div id="keybind-rows">${KEYBIND_ACTIONS.map((a) => `
         <div class="field keybind-row">
@@ -4511,10 +4526,10 @@ function serverSettingsHtml(srv, s) {
     return `<div class="field"><label>Status</label><span style="color:${color}">${esc(st)}</span>
       ${srv.state === "installing" ? `<div class="progress" style="flex:1;max-width:300px"><div style="width:${Math.round((srv.frac || 0) * 100)}%"></div></div>` : ""}</div>
       <div class="field"><label></label>
-        ${srv.state === "notInstalled" ? `<button class="btn primary small" id="set-srv-install">Download and set up (about 330 MB)</button>` : ""}
+        ${srv.state === "notInstalled" ? `<button class="btn primary small" id="set-srv-install">Download and set up</button>` : ""}
         ${srv.state === "stopped" ? `<button class="btn small" id="set-srv-start">Start</button>` : ""}
         ${srv.state === "running" ? `<button class="btn small" id="set-srv-stop">Stop</button><button class="btn small" id="set-srv-restart">Restart</button>` : ""}
-        ${srv.state === "failed" ? (srv.installed ? `<button class="btn small" id="set-srv-start">Start</button>` : `<button class="btn small primary" id="set-srv-install">Download and set up (about 330 MB)</button>`) : ""}
+        ${srv.state === "failed" ? (srv.installed ? `<button class="btn small" id="set-srv-start">Start</button>` : `<button class="btn small primary" id="set-srv-install">Download and set up</button>`) : ""}
       </div>
       <div class="field"><label>Server version</label><span>${esc(srv.installedVersion || srv.pinnedVersion || "—")}${srv.pinnedVersion ? ` <span class="faint">(pinned ${esc(srv.pinnedVersion)})</span>` : ""}</span></div>
       ${srv.updateAvailable ? `<div class="banner warn"><div class="grow"><strong>A newer server build is pinned.</strong><div class="subtitle">Updating replaces only the server files; your server data is kept.</div></div><button class="btn small primary" id="set-srv-update">Update server</button></div>` : ""}
@@ -4597,7 +4612,7 @@ function engSettingsHtml(en) {
       ${en.state === "stopped" ? `<button class="btn small" id="set-eng-start">Start</button>` : ""}
       ${en.state === "running" ? `<button class="btn small" id="set-eng-stop">Stop</button><button class="btn small" id="set-eng-restart">Restart</button>` : ""}
       ${en.state === "failed" ? (en.installed ? `<button class="btn small" id="set-eng-start">Start</button>` : `<button class="btn small primary" id="set-eng-install">Download and set up</button>`) : ""}
-      ${en.state === "notInstalled" ? `<button class="btn primary small" id="set-eng-install">Download and set up (about 330 MB)</button>` : ""}
+      ${en.state === "notInstalled" ? `<button class="btn primary small" id="set-eng-install">Download and set up</button>` : ""}
     </div>
     <div class="field"><label>Anime host</label><span class="faint small">${esc(hostTxt)}</span></div>
     <div class="field"><label>WebView extractors</label><label class="chk"><input type="checkbox" id="set-eng-webview" ${en.webviewOn ? "checked" : ""}> Allow sources to use a WebView</label></div>
@@ -4649,7 +4664,7 @@ function lnReposHtml() {
     <div class="field" style="margin-top:12px"><label style="min-width:auto">Index URL</label>
       <input type="text" id="ln-repo-url" placeholder="https://…/plugins.min.json" style="flex:1;max-width:460px">
       <button class="btn small primary" id="ln-repo-add">Add</button></div>
-    <p class="faint small" style="margin-top:6px">The official LNReader repository is seeded by default. Plugins are installed from Browse → Extensions.</p>`;
+    <p class="faint small" style="margin-top:6px">No repository is added by default - paste a plugin index URL above to add one. Plugins are installed from Browse → Extensions.</p>`;
 }
 async function loadLnRepos() {
   try { S.lnRepos = (await invoke("ln_list_repositories")) || []; } catch { S.lnRepos = []; }
@@ -4676,23 +4691,6 @@ function lnPluginRowHtml(e) {
               <button class="btn small danger" data-ln="uninstall" data-pid="${esc(e.id)}" data-repo="${esc(e.repoUrl || "")}">Uninstall</button>`
             : `<button class="btn small primary" data-ln="install" data-pid="${esc(e.id)}" data-repo="${esc(e.repoUrl || "")}">Install</button>`}
       </div>`;
-}
-function lnPluginsSectionHtml() {
-  // Status + repositories only: the plugins themselves are listed once, in
-  // the "Light novels" kind group at the top of this tab.
-  const ln = S.lnServer || {};
-  const statusBlock = ln.state === "notInstalled"
-    ? `<div class="banner"><div class="banner-ic">${icon("extension")}</div><div class="grow"><strong>Set up light novels.</strong><div class="subtitle">LNReader plugins run in a Node sidecar the app downloads once (~30 MB) — nothing is bundled in the installer.</div></div><button class="btn primary" id="ln-setup">${icon("download")} Download & set up</button></div>`
-    : ln.state === "installing"
-      ? `<div class="banner"><span class="spinner"></span><div class="grow">${esc(ln.message || "Setting up…")}<div class="progress banner-progress"><div style="width:${Math.round((ln.frac || 0) * 100)}%\"></div></div></div></div>`
-      : ln.state === "failed"
-        ? `<div class="banner err"><div class="grow">${esc(ln.message || "Light-novel server failed")}</div><button class="btn" id="ln-setup">${icon("refresh")} Try again</button></div>`
-        : ln.state !== "running"
-          ? `<div class="banner warn"><div class="grow">The light-novel server is stopped.</div><button class="btn" id="ln-start">Start</button></div>`
-          : "";
-  return `${statusBlock}
-    <div class="section-title" style="margin-top:8px">Light-novel plugin repositories</div>
-    <div id="ln-repos-browse">${lnReposHtml()}</div>`;
 }
 async function loadAnimeRepos() {
   try { S.animeRepos = (await invoke("anime_list_repositories")) || []; } catch { S.animeRepos = []; }
@@ -4722,10 +4720,10 @@ function animeExtRowHtml(e) {
       </div>`;
 }
 function animeReposHtml() {
-  // Plug-and-play catalog: every built-in index is present here, but only
+  // User-added repositories only (nothing is seeded by default): only
   // ticked (enabled) repositories serve extensions in Browse → Extensions.
-  // Built-ins are disabled rather than removed (they re-seed on upgrade);
-  // custom URLs added below can be removed freely.
+  // A URL matching a known catalog entry gets its name/note shown;
+  // every row here was added by the user and can be removed freely.
   const rows = (S.animeRepos || []).map((r) => `
     <div class="row"><div class="row-main"><strong>${esc(r.name || "Custom repository")}</strong>
       ${r.builtin ? ` <span class="tag lang">${r.url === "https://raw.githubusercontent.com/aniyomiorg/aniyomi-extensions/repo/index.min.json" ? "OFFICIAL" : "BUILT-IN"}</span>` : ""}
@@ -4737,14 +4735,7 @@ function animeReposHtml() {
     <div class="field" style="margin-top:12px"><label style="min-width:auto">Index URL</label>
       <input type="text" id="anime-repo-url" placeholder="https://…/index.min.json" style="flex:1;max-width:460px">
       <button class="btn small primary" id="anime-repo-add">Add</button></div>
-    <p class="faint small" style="margin-top:6px">Built-in catalog: all of these are present, but only ticked repositories serve extensions in Browse → Extensions. On a fresh install the official repo and Salmanbappi (verified against the fork's anime host) are ticked; tick any other community catalog to opt in. Community APKs are third-party code — install per-extension from Browse → Extensions.</p>`;
-}
-function animeExtensionsSectionHtml() {
-  // Repositories only: the APKs themselves are listed once, in the "Anime"
-  // kind group at the top of this tab.
-  return `
-    <p class="hint" style="margin-bottom:10px">Aniyomi extensions are Android APKs (AnimeSource). Installing one registers its sources in Browse (the extension server downloads and runs the APK); playback routes through the server's anime host. With a self-run upstream Suwayomi-Server (manga-only), APK sources report “no anime host yet” until an anime-capable server is running. Episode playback uses hosters → videos, exactly like Aniyomi.</p>
-    <div id="anime-repos-browse">${animeReposHtml()}</div>`;
+    <p class="faint small" style="margin-top:6px">No repository is added by default - add an index URL above. Only ticked (enabled) repositories serve extensions in Browse → Extensions. Community APKs are third-party code — install per-extension from Browse → Extensions.</p>`;
 }
 function bindAnimeButtons(root) {
   root.querySelectorAll("[data-anime-repo-del]").forEach((b) => b.addEventListener("click", async () => {
@@ -4959,7 +4950,7 @@ function bindSettings(root) {
     }
   });
   $("#nav-reset", root)?.addEventListener("click", async () => {
-    S.navOrder = ["library", "recents", "history", "browse", "downloads", "stats", "settings"];
+    S.navOrder = ["library", "recents", "browse", "downloads", "stats", "settings"];
     S.navHidden = new Set();
     await saveNavAndRerender();
     toast("Sidebar reset");
@@ -5434,7 +5425,7 @@ async function saveFile(defaultName, filters, start) { return invoke("save_file"
 async function bootRefresh() {
   // defaults so the shell always renders even if the first call fails
   if (!S.navOrder.length) {
-    S.navOrder = ["library", "recents", "history", "browse", "downloads", "stats", "settings"];
+    S.navOrder = ["library", "recents", "browse", "downloads", "stats", "settings"];
     S.navHidden = new Set();
   }
   const meta = await invoke("app_meta").catch(() => null);
