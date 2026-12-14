@@ -631,9 +631,21 @@ pub fn pump_downloads(state: Arc<AppState>) {
             })();
             match (ffmpeg, resolved) {
                 (Some(ff), Ok(video)) => {
+                    // Stamp the runtime ffmpeg reported, so the series
+                    // page shows it without opening the episode first.
+                    let stamp_duration = |dur: Option<f64>| {
+                        if let Some(secs) = dur {
+                            if secs > 0.0 {
+                                st.db().set_episode_progress(chapter_id, 0, secs.round() as i64, false);
+                            }
+                        }
+                    };
                     let first = downloads::download_episode(&ff, &video, &dir, &name, &prog);
                     match first {
-                        Ok(()) => Ok(()),
+                        Ok(dur) => {
+                            stamp_duration(dur);
+                            Ok(())
+                        }
                         Err(e1) => {
                             if prog.cancel.load(AO::SeqCst) {
                                 Err(e1)
@@ -656,7 +668,10 @@ pub fn pump_downloads(state: Arc<AppState>) {
                                         }
                                         match second {
                                             Some(v2) => match downloads::download_episode(&ff, &v2, &dir, &name, &prog) {
-                                                Ok(()) => Ok(()),
+                                                Ok(dur) => {
+                                                    stamp_duration(dur);
+                                                    Ok(())
+                                                }
                                                 Err(e2) => Err(anyhow::anyhow!("download failed twice (first: {e1}; after re-resolving the stream: {e2})")),
                                             },
                                             None => Err(e1),

@@ -445,8 +445,9 @@ img.cover-broken { display: none !important; }
 .row-main { flex: 1; min-width: 0; }
 .row-title { font-weight: 600; font-size: 14px; cursor: pointer; }
 .src-row { cursor: pointer; }
-.novel-fields { flex-wrap: wrap; }
-.novel-field { display: inline-flex; align-items: center; gap: 8px; }
+.novel-fields { flex-wrap: wrap; align-items: flex-start; }
+.novel-field { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.novel-field label { font-size: 12px; }
 .dl-row-open { cursor: pointer; }
 .dl-row-open:hover { background: var(--panel); }
 .src-row:hover { background: var(--panel); }

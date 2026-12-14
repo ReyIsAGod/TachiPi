@@ -290,28 +290,6 @@ fn extension_action_raw(base: &str, pkg: &str, action: &str) -> Result<()> {
     Ok(())
 }
 
-/// Pure duplicate-resolution core (unit-tested): among the entries
-/// sharing `pkg`, prefer an `apk_url` match, then the highest version
-/// code; a lone entry always wins.
-pub fn pick_extension_id(list: &[ExtInfo], pkg: &str, want_apk_url: &str) -> Option<String> {
-    let cands: Vec<&ExtInfo> = list.iter().filter(|e| e.pkg == pkg).collect();
-    match cands.len() {
-        0 => None,
-        _ => {
-            if !want_apk_url.is_empty() {
-                let mut m: Vec<&ExtInfo> = cands.iter().filter(|e| e.apk_url == want_apk_url).cloned().collect();
-                if !m.is_empty() {
-                    m.sort_by_key(|e| std::cmp::Reverse(e.code_long));
-                    return Some(m[0].pkg.clone());
-                }
-            }
-            let mut v: Vec<&ExtInfo> = cands;
-            v.sort_by_key(|e| std::cmp::Reverse(e.code_long));
-            Some(v[0].pkg.clone())
-        }
-    }
-}
-
 /// (pkg, version code) for every entry the server currently lists —
 /// used to tell a real duplicate-name update from a stale-code refusal.
 pub fn list_extension_builds(base: &str) -> Result<Vec<(String, i64)>> {
@@ -573,21 +551,6 @@ mod tests {
             assert_eq!(site.code_long, 11);
             assert_eq!(site.version, "16.11");
         }
-    }
-
-    /// Duplicate packages (same pkg in two stores): the clicked entry's
-    /// APK wins; without a hint the newest build wins over list order.
-    #[test]
-    fn duplicate_extension_resolution() {
-        let list = vec![
-            ext("eu.test.site", 5, "https://a.example/site.apk"),
-            ext("eu.test.site", 9, "https://b.example/site.apk"),
-            ext("eu.test.other", 1, "https://a.example/other.apk"),
-        ];
-        assert_eq!(pick_extension_id(&list, "eu.test.site", "https://a.example/site.apk").as_deref(), Some("eu.test.site"));
-        assert_eq!(pick_extension_id(&list, "eu.test.site", ""), Some("eu.test.site".to_string()));
-        assert_eq!(pick_extension_id(&list, "eu.test.other", ""), Some("eu.test.other".to_string()));
-        assert_eq!(pick_extension_id(&list, "eu.test.gone", ""), None);
     }
 
     #[test]

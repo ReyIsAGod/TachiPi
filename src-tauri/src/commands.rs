@@ -2399,19 +2399,6 @@ fn pick_anime_index_item<'a>(items: &'a [AnimeIndexItem], pkg: &str, want_repo: 
     cands.into_iter().next()
 }
 
-/// Existing installed version codes by package (the local cache merged
-/// with the extension server's own view of what is installed — the
-/// server may know about builds the cache row predates, e.g. after a
-/// duplicate-name update installed a newer code from another repo).
-fn installed_codes_by_pkg(existing: &[(String, i64)]) -> HashMap<String, i64> {
-    let mut m: HashMap<String, i64> = HashMap::new();
-    for (pkg, code) in existing {
-        let e = m.entry(pkg.clone()).or_insert(*code);
-        *e = (*e).max(*code);
-    }
-    m
-}
-
 /// Does the server already report this exact build (package + version
 /// code) as installed? Duplicates in the server's list are fine — any
 /// match counts, and a hit on an OLDER code must not count as updated.
@@ -2452,10 +2439,6 @@ fn anime_mirror_store(state: &AppState, url: &str, add: bool) {
 
 pub(crate) fn anime_install_extension_blocking(state: &AppState, pkg: &str) -> Result<()> {
     anime_install_extension_inner(state, pkg, false, None)
-}
-
-fn anime_update_extension_blocking(state: &AppState, pkg: &str) -> Result<()> {
-    anime_install_extension_inner(state, pkg, true, None)
 }
 
 fn anime_install_extension_inner(state: &AppState, pkg: &str, is_update: bool, repo_url: Option<&str>) -> Result<()> {
@@ -3865,8 +3848,6 @@ mod tests {
         assert_eq!(pick_anime_index_item(&items, "eu.test.site", "").unwrap().code, 9);
         assert_eq!(pick_anime_index_item(&items, "eu.test.site", "https://gone.example/index.min.json").unwrap().code, 9);
         assert!(pick_anime_index_item(&items, "eu.test.missing", "").is_none());
-        let codes = installed_codes_by_pkg(&[("eu.test.site".into(), 3), ("eu.test.site".into(), 8), ("x".into(), 1)]);
-        assert_eq!(codes["eu.test.site"], 8);
         assert!(!server_has_build(&[("eu.test.site".into(), 8)], "eu.test.site", 9));
         assert!(server_has_build(&[("eu.test.site".into(), 8), ("eu.test.site".into(), 9)], "eu.test.site", 9));
     }
@@ -3891,7 +3872,7 @@ mod tests {
         let site = out.iter().find(|e| e.pkg == "eu.test.site").unwrap();
         assert_eq!(site.version, "16.11");
         assert_eq!(site.code, 11);
-        let mut rev = dedupe_latest_anime(vec![
+        let rev = dedupe_latest_anime(vec![
             dto("eu.test.site", "16.11", 11, "https://salman.example/index.min.json"),
             dto("eu.test.site", "14.10", 10, "https://yuzono.example/index.min.json"),
         ]);

@@ -289,6 +289,7 @@ let proc = null;
     eval('invoke = patched');
     S.categories = [];
     S.libQuery = ''; S.libCat = 0; S.onlyUnread = false; S.libKind = 'manga';
+    S._libValid = false; // fixture swap = external data change: force refetch past the library cache
     await renderLibrary();
     eval('invoke = orig');
     const pills = [...document.querySelectorAll('[data-lib-kind]')].map(b => b.dataset.libKind + ':' + (b.classList.contains('on') ? 'on' : 'off'));
@@ -325,6 +326,7 @@ let proc = null;
     };
     eval('invoke = patched');
     S.libQuery = ''; S.libCat = 0; S.onlyUnread = false; S.libKind = 'manga';
+    S._libValid = false; // fixture swap = external data change: force refetch past the library cache
     renderLibrary._kind = 'manga';
     await renderLibrary();
     const titles = () => [...document.querySelectorAll('#lib-body .card-title')].map(e => e.textContent);

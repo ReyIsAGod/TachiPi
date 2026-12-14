@@ -60,7 +60,6 @@ pub struct ChapterEntry {
     pub scanlator: String,
     pub date: i64,
     /// Paginated-list continuation token (LNReader `parsePage`); empty = last page.
-    #[allow(dead_code)]
     pub page: String,
     /// `SEpisode.fillermark` (Aniyomi): filler episode badge.
     pub filler: bool,
@@ -194,22 +193,15 @@ pub struct TsEntry {
     pub kind: String,
 }
 
-/// Picks the stream to play/download from one hoster's videos: Aniyomi order
-/// is `preferred` first, then highest resolution, then list order. Videos
-/// with an empty URL (unresolved embed pages) are skipped.
-#[allow(dead_code)] // both call sites now use pick_video_pref; kept as the "auto" baseline
-pub fn pick_video(videos: &[VideoEntry]) -> Option<&VideoEntry> {
-    pick_video_pref(videos, "auto")
-}
-
-/// Like `pick_video`, but honours a Sub/Dub audio preference ("sub" | "dub"
+/// Honours a Sub/Dub audio preference ("sub" | "dub"
 /// | "auto"). AniWave-style hosters expose Sub and Dub as separate videos
 /// distinguished only by `videoTitle` ("Sub - 1080p" / "Dub - 1080p") with
 /// `preferred=false` and no resolution — preference matching on the title
 /// (case-insensitive substring at a word boundary-ish: title starts with or
 /// contains " sub"/" dub") runs BEFORE the preferred/resolution order, so a
 /// user who asked for Subs never silently gets the Dub variant (the old
-/// default downloaded Dubs). Unmatched preference falls back to `pick_video`.
+/// default downloaded Dubs). Unmatched preference falls back to the
+/// preferred-then-resolution order.
 /// The quality choices offered in Settings / on the series page (height px
 /// as strings, plus "auto" = source default: preferred, then best).
 pub const QUALITY_PREFS: &[&str] = &["2160", "1080", "720", "480", "360", "auto"];
@@ -249,10 +241,6 @@ fn video_height(v: &VideoEntry) -> i64 {
     } else {
         title_height(&v.title)
     }
-}
-
-pub fn pick_video_pref<'a>(videos: &'a [VideoEntry], pref: &str) -> Option<&'a VideoEntry> {
-    pick_video_both(videos, pref, "auto")
 }
 
 /// Full picker used for playback + downloads: the Sub/Dub audio preference
@@ -476,11 +464,11 @@ mod tests {
             ..Default::default()
         };
         let list = vec![vid("a", 720, false), vid("b", 1080, false), vid("c", 360, true), vid("", 2160, true)];
-        assert_eq!(pick_video(&list).map(|v| v.url.as_str()), Some("c")); // preferred playable wins
+        assert_eq!(pick_video_both(&list, "auto", "auto").map(|v| v.url.as_str()), Some("c")); // preferred playable wins
         let list2 = vec![vid("a", 720, false), vid("b", 1080, false)];
-        assert_eq!(pick_video(&list2).map(|v| v.url.as_str()), Some("b")); // highest resolution
-        assert!(pick_video(&[vid("", 1080, true)]).is_none()); // empty URL never playable
-        assert!(pick_video(&[]).is_none());
+        assert_eq!(pick_video_both(&list2, "auto", "auto").map(|v| v.url.as_str()), Some("b")); // highest resolution
+        assert!(pick_video_both(&[vid("", 1080, true)], "auto", "auto").is_none()); // empty URL never playable
+        assert!(pick_video_both(&[], "auto", "auto").is_none());
     }
 
     /// AniWave shape: Sub/Dub variants distinguished only by title, neither
@@ -490,20 +478,20 @@ mod tests {
     fn pick_video_pref_matches_sub_dub_titles() {
         let vid = |url: &str, title: &str| VideoEntry { url: url.into(), title: title.into(), ..Default::default() };
         let list = vec![vid("dub-low", "Dub - 720p"), vid("sub-hi", "Sub - 1080p")];
-        assert_eq!(pick_video_pref(&list, "sub").map(|v| v.url.as_str()), Some("sub-hi"));
-        assert_eq!(pick_video_pref(&list, "dub").map(|v| v.url.as_str()), Some("dub-low"));
+        assert_eq!(pick_video_both(&list, "sub", "auto").map(|v| v.url.as_str()), Some("sub-hi"));
+        assert_eq!(pick_video_both(&list, "dub", "auto").map(|v| v.url.as_str()), Some("dub-low"));
         // "auto" keeps the historical order (resolution tie → last wins).
-        assert_eq!(pick_video_pref(&list, "auto").map(|v| v.url.as_str()), Some("sub-hi"));
+        assert_eq!(pick_video_both(&list, "auto", "auto").map(|v| v.url.as_str()), Some("sub-hi"));
         // Case-insensitive + " Subtitle" style titles.
         let list2 = vec![vid("a", "1080p Dub"), vid("b", "1080p Subtitle")];
-        assert_eq!(pick_video_pref(&list2, "sub").map(|v| v.url.as_str()), Some("b"));
+        assert_eq!(pick_video_both(&list2, "sub", "auto").map(|v| v.url.as_str()), Some("b"));
         // No matching title falls back to preferred/resolution order
         // (resolution tie → last wins, the pre-existing pick_video behavior).
         let list3 = vec![vid("a", "Hoster1"), vid("b", "Hoster2")];
-        assert_eq!(pick_video_pref(&list3, "sub").map(|v| v.url.as_str()), Some("b"));
+        assert_eq!(pick_video_both(&list3, "sub", "auto").map(|v| v.url.as_str()), Some("b"));
         // Empty-URL Sub variant never wins over a playable Dub.
         let list4 = vec![vid("", "Sub - 1080p"), vid("d", "Dub - 1080p")];
-        assert_eq!(pick_video_pref(&list4, "sub").map(|v| v.url.as_str()), Some("d"));
+        assert_eq!(pick_video_both(&list4, "sub", "auto").map(|v| v.url.as_str()), Some("d"));
     }
 
     #[test]

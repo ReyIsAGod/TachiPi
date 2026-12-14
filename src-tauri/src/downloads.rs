@@ -462,7 +462,7 @@ fn episode_log(msg: &str) {
 
 /// One ffmpeg download attempt into `out`, reporting through `prog`.
 /// Returns Ok on a clean exit; Err carries ffmpeg's stderr tail.
-fn run_episode_ffmpeg(ffmpeg: &Path, video: &crate::source::VideoEntry, out: &Path, prog: &Progress, mode: EpisodeCodecMode) -> Result<()> {
+fn run_episode_ffmpeg(ffmpeg: &Path, video: &crate::source::VideoEntry, out: &Path, prog: &Progress, mode: EpisodeCodecMode) -> Result<Option<f64>> {
     let mut cmd = std::process::Command::new(ffmpeg);
     cmd.arg("-y");
     // Input options MUST precede `-i`: `-headers` (and stream-read args) placed
@@ -659,10 +659,13 @@ fn run_episode_ffmpeg(ffmpeg: &Path, video: &crate::source::VideoEntry, out: &Pa
     prog.done.store(100, AO::SeqCst);
     prog.bytes_done.store(last_bytes.get(), AO::SeqCst);
     prog.bytes_total.store(last_bytes.get(), AO::SeqCst);
-    Ok(())
+    // The banner duration, when ffmpeg reported one: the caller stamps
+    // it as the episode's runtime so the series page can show it
+    // without opening the episode first.
+    Ok(if duration_us > 0.0 { Some(duration_us / 1_000_000.0) } else { None })
 }
 
-pub fn download_episode(ffmpeg: &Path, video: &crate::source::VideoEntry, mdir: &Path, dirname: &str, prog: &Progress) -> Result<()> {
+pub fn download_episode(ffmpeg: &Path, video: &crate::source::VideoEntry, mdir: &Path, dirname: &str, prog: &Progress) -> Result<Option<f64>> {
     prog.total.store(100, AO::SeqCst);
     prog.done.store(0, AO::SeqCst);
     prog.reset_bytes();
@@ -689,6 +692,7 @@ pub fn download_episode(ffmpeg: &Path, video: &crate::source::VideoEntry, mdir: 
     // hid exactly the evidence needed to tell "bad segment" from "dead URL".
     let mut errors: Vec<String> = Vec::new();
     let mut ok = false;
+    let mut found_duration: Option<f64> = None;
     for mode in [EpisodeCodecMode::Copy, EpisodeCodecMode::AudioReencode, EpisodeCodecMode::FullReencode] {
         if prog.cancel.load(AO::SeqCst) {
             return Err(anyhow!("cancelled"));
@@ -697,8 +701,9 @@ pub fn download_episode(ffmpeg: &Path, video: &crate::source::VideoEntry, mdir: 
         prog.reset_bytes();
         let _ = std::fs::remove_file(&out);
         match run_episode_ffmpeg(ffmpeg, video, &out, prog, mode) {
-            Ok(()) => {
+            Ok(dur) => {
                 ok = true;
+                found_duration = dur;
                 break;
             }
             Err(e) => errors.push(format!("[{}] {e}", mode.label())),
@@ -714,7 +719,7 @@ pub fn download_episode(ffmpeg: &Path, video: &crate::source::VideoEntry, mdir: 
     let _ = download_subtitle_sidecars(video, &tmp);
     let dest = mdir.join(dirname);
     replace_dir(&tmp, &dest)?;
-    Ok(())
+    Ok(found_duration)
 }
 
 /// One downloaded series found on disk: source folder name, series folder name, chapter count.

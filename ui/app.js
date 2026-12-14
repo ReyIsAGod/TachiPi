@@ -250,7 +250,14 @@ function bindOnce(el, event, handler, key) {
 /* ---- Tauri bridge (falls back to a stub for plain-browser previews) ---- */
 const inTauri = () => !!window.__TAURI__;
 async function invoke(cmd, args = {}) {
-  if (inTauri()) return window.__TAURI__.core.invoke(cmd, args);
+  if (inTauri()) {
+    const r = await window.__TAURI__.core.invoke(cmd, args);
+    // Any library-affecting mutation invalidates the frontend library
+    // cache (see refreshLibraryData) so the next render refetches —
+    // plain navigation/rendering then reuses the cache and is instant.
+    if (typeof LIB_INVALIDATING_CMDS !== "undefined" && LIB_INVALIDATING_CMDS.has(cmd)) S._libValid = false;
+    return r;
+  }
   if (location.protocol.startsWith("http")) console.warn("[preview] invoke", cmd, args);
   return undefined;
 }
@@ -1281,11 +1288,32 @@ function bindCards(root, items, onOpen, opts = {}) {
 }
 
 
-async function refreshLibraryData() {
-  // Independent reads — fetch concurrently instead of serially.
+// Commands whose success changes library/covers/categories data the
+// Library tab renders (incl. per-chapter read/download state). The
+// invoke wrapper drops the cache on any of these; everything else
+// (progress ticks included would thrash it, so they are listed here
+// explicitly rather than invalidating on every write).
+const LIB_INVALIDATING_CMDS = new Set([
+  "clear_manga_reader", "create_category", "delete_category", "delete_chapter_download",
+  "fetch_chapters", "import_downloaded", "mark_all_read", "mark_chapter_read",
+  "mark_previous", "migrate_series", "move_category", "open_entry",
+  "queue_chapter_download", "refresh_library_meta", "refresh_manga",
+  "remove_from_library", "rename_category", "restore_backup",
+  "set_chapter_bookmark", "set_chapter_progress", "set_episode_progress",
+  "set_favorite", "set_hidden", "set_library_order", "set_manga_audio_pref",
+  "set_manga_auto_download", "set_manga_category", "set_manga_quality_pref",
+  "set_manga_reader", "set_novel_reader", "set_setting", "update_library",
+]);
+async function refreshLibraryData(force = false) {
+  // Cached after the first fetch: tab switches, back-navigation and
+  // re-renders reuse S.library/S.categories instantly instead of two
+  // IPC round-trips (the full library payload) every time.
+  if (!force && S._libValid && S.library) return;
+  // Independent reads - fetch concurrently instead of serially.
   const [lib, cats] = await Promise.all([invoke("get_library"), invoke("get_categories")]);
   S.library = lib || [];
   S.categories = cats || [];
+  S._libValid = true;
 }
 const LIB_KINDS = [["manga", "Manga"], ["novel", "Light novel"], ["anime", "Anime"]];
 /* Kind of a library row. The DTO carries `kind`, but be liberal: older rows
@@ -2033,21 +2061,28 @@ async function openEntry(entry) {
 
 
 async function loadExts() {
-  if (S.extsLoading) return;
+  // Share the in-flight promise: concurrent expands/refreshes await the
+  // SAME fetch instead of returning early with a still-empty list.
+  if (S._extsPromise) return S._extsPromise;
   S.extsLoading = true;
-  try { S.exts = (await invoke("list_extensions")) || []; }
-  catch (e) { toast(`Extension list failed: ${e}`, { err: true }); S.exts = []; }
-  S.extsLoading = false;
-  if (S.exts.length) S.extLoaded.comics = true;
+  S._extsPromise = (async () => {
+    try { S.exts = (await invoke("list_extensions")) || []; }
+    catch (e) { toast(`Extension list failed: ${e}`, { err: true }); S.exts = []; }
+    S.extsLoading = false;
+    if (S.exts.length) S.extLoaded.comics = true;
+  })();
+  try { await S._extsPromise; } finally { S._extsPromise = null; }
 }
 /* Lazy per-group loader for the Extensions tab: expanding a kind group
    fetches only that kind's data (comics = Suwayomi fetchExtensions, novels =
-   LN repos+plugins, anime = anime repos+extensions). Concurrent expands
-   share the in-flight promises via the *Loading flags. */
+   LN repos+plugins, anime = anime repos+extensions). Repos and data are
+   independent reads (the backend reads repos from its own DB), so they
+   run in PARALLEL instead of serially — the serial chain was most of
+   the perceived slowness. Concurrent expands share in-flight promises. */
 async function loadExtGroup(id) {
   if (id === "comics") { await loadExts(); }
-  else if (id === "novels") { await loadLnRepos(); await loadLnPlugins(); S.extLoaded.novels = true; }
-  else if (id === "anime") { await loadAnimeRepos(); await loadAnimeExts(); S.extLoaded.anime = true; }
+  else if (id === "novels") { await Promise.all([loadLnRepos(), loadLnPlugins()]); S.extLoaded.novels = true; }
+  else if (id === "anime") { await Promise.all([loadAnimeRepos(), loadAnimeExts()]); S.extLoaded.anime = true; }
 }
 async function loadStores() {
   try { S.stores = (await invoke("list_stores")) || []; } catch { S.stores = []; }
@@ -2093,7 +2128,7 @@ function extensionsHtml() {
     <button class="ext-group-head section-title ${collapsed ? "collapsed" : ""}" data-ext-toggle="${esc(id)}" aria-expanded="${collapsed ? "false" : "true"}" style="margin-top:18px;width:100%">
       <span class="chev">${icon("arrowDropDown")}</span><span>${label}</span> <span class="faint small">${esc(countTxt)}</span>
     </button>
-    ${collapsed ? "" : `<div class="list">${loading && !items.length ? "" : rowsHtml}</div>`}</div>`;
+    ${collapsed ? "" : `<div class="list">${loading && !items.length ? loadingBlockHtml() : rowsHtml}</div>`}</div>`;
   };
   const comicItems = S.exts.filter((e) => showEnAll(e.lang) && matchF(e)).sort((a, b) => a.name.localeCompare(b.name));
   const novelItems = (S.lnPlugins || []).filter((e) => showEnAll(e.lang) && matchF(e)).sort((a, b) => a.name.localeCompare(b.name));
@@ -2105,9 +2140,14 @@ function extensionsHtml() {
   ].join("");
   const anyLoaded = (S.extLoaded && (S.extLoaded.comics || S.extLoaded.novels || S.extLoaded.anime)) || comicItems.length || novelItems.length || animeItems.length;
   const anyLoading = S.extsLoading || S.lnPluginsLoading || S.animeExtsLoading;
+  // One loading UI at a time: an expanded group being lazy-loaded shows
+  // its own spinner (below); the toolbar spinner only covers loads whose
+  // group is collapsed (nothing else would indicate progress).
+  const groupSpinnerVisible = [["comics", S.extsLoading, comicItems], ["novels", S.lnPluginsLoading, novelItems], ["anime", S.animeExtsLoading, animeItems]]
+    .some(([id, loading, items]) => loading && !items.length && !S.extCollapsed.has(id));
   return `<div class="toolbar">
       <input type="search" id="ext-filter" placeholder="Filter extensions (name or language)…" value="${esc(S.extFilter)}" style="width:320px">
-      ${anyLoading ? `<span class="spinner"></span>` : ""}
+      ${anyLoading && !groupSpinnerVisible ? `<span class="spinner"></span>` : ""}
       <div class="spacer" style="flex:1"></div>
       <button class="btn small" id="ext-refresh">Refresh extension list</button>
     </div>
@@ -2126,7 +2166,7 @@ function reposHtml() {
 }
 function bindExtensions(root) {
   $("#ext-filter", root).oninput = debounce((e) => { S.extFilter = e.target.value; renderBrowse(); }, 180);
-  $("#ext-refresh", root)?.addEventListener("click", async () => { await loadExts(); await loadStores(); await loadLnRepos(); await loadLnPlugins(); await loadAnimeRepos(); await loadAnimeExts(); renderBrowse(); });
+  $("#ext-refresh", root)?.addEventListener("click", async () => { await Promise.all([loadExts(), loadStores(), loadLnRepos(), loadLnPlugins(), loadAnimeRepos(), loadAnimeExts()]); S.extLoaded = { comics: true, novels: true, anime: true }; renderBrowse(); });
   bindLnButtons(root);
   // root (#view-browse) persists across renders, so attaching the delegated
   // click handler here on every bindStacks N handlers — each click then
@@ -4347,11 +4387,12 @@ async function renderSettings() {
   // the view (stale S.settingsSection from last visit would point elsewhere).
   S.settingsSection = "";
   root.scrollTop = 0;
-  S.settings = (await invoke("get_settings")) || {};
+  // All four reads in PARALLEL (independent): serial awaits made the
+  // tab crawl, especially while a download saturates CPU/IO — the page
+  // painted nothing until the slowest finished.
+  const [settings] = await Promise.all([invoke("get_settings"), loadStores(), loadLnRepos(), loadAnimeRepos()]);
+  S.settings = settings || {};
   const s = S.settings;
-  await loadStores();
-  await loadLnRepos();
-  await loadAnimeRepos();
   const navRows = S.navOrder.map((key, i) => {
     const t = TABS[key]; if (!t) return "";
     if (key === "hidden") return ""; // Hidden has no sidebar entry (see renderNav)
@@ -4693,11 +4734,14 @@ async function loadLnRepos() {
   return S.lnRepos;
 }
 async function loadLnPlugins() {
-  if (S.lnPluginsLoading) return;
+  if (S._lnPromise) return S._lnPromise;
   S.lnPluginsLoading = true;
-  try { S.lnPlugins = (await invoke("ln_list_available_plugins")) || []; }
-  catch (e) { toast(`Light-novel plugin list failed: ${e}`, { err: true }); S.lnPlugins = []; }
-  S.lnPluginsLoading = false;
+  S._lnPromise = (async () => {
+    try { S.lnPlugins = (await invoke("ln_list_available_plugins")) || []; }
+    catch (e) { toast(`Light-novel plugin list failed: ${e}`, { err: true }); S.lnPlugins = []; }
+    S.lnPluginsLoading = false;
+  })();
+  try { await S._lnPromise; } finally { S._lnPromise = null; }
 }
 function lnPluginRowHtml(e) {
   return `
@@ -4719,12 +4763,16 @@ async function loadAnimeRepos() {
   return S.animeRepos;
 }
 async function loadAnimeExts() {
-  if (S.animeExtsLoading) return false;
+  if (S._animeExtsPromise) return S._animeExtsPromise;
   S.animeExtsLoading = true;
-  try { S.animeExts = (await invoke("anime_list_available_extensions")) || []; }
-  catch (e) { S.animeExtsLoading = false; return false; } // keep previous list; caller decides how to report
-  S.animeExtsLoading = false;
-  return true;
+  S._animeExtsPromise = (async () => {
+    try { S.animeExts = (await invoke("anime_list_available_extensions")) || []; }
+    catch (e) { S.animeExtsLoading = false; S._animeExtsPromise = null; return false; } // keep previous list; caller decides how to report
+    S.animeExtsLoading = false;
+    S._animeExtsPromise = null;
+    return true;
+  })();
+  return S._animeExtsPromise;
 }
 function animeExtRowHtml(e) {
   return `
@@ -5021,16 +5069,6 @@ function bindSettings(root) {
   });
   bindServerButtons(root);
   bindLnButtons(root);
-  loadLnRepos().then(() => {
-    const host = $("#set-ln-repos", root);
-    if (host) host.innerHTML = lnReposHtml();
-    bindLnButtons(root);
-  });
-  loadAnimeRepos().then(() => {
-    const host = $("#set-anime-repos", root);
-    if (host) host.innerHTML = animeReposHtml();
-    bindLnButtons(root);
-  });
   $("#set-repos", root)?.addEventListener("click", async (e) => {
     const del = e.target.closest("[data-store-del]");
     if (del) {
@@ -5801,9 +5839,9 @@ async function boot() {
   });
   await listen("sync-merged", () => {
     // Background merge changed local data. RULE: no page ever re-renders
-    // from a background event — the user sees fresh data on their next
+    // from a background event - the user sees fresh data on their next
     // navigation/click. Just refresh the cached library silently.
-    refreshLibraryData().catch(() => {});
+    refreshLibraryData(true).catch(() => {});
   });
   let lastDlSig = "";
   let lastDlJobIds = new Set();

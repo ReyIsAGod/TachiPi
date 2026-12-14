@@ -967,8 +967,7 @@ impl Db {
         let sql = format!(
             "SELECT id,manga_id,key,name,scanlator,date,read,last_page,bookmark,number,{p_expr} FROM chapter"
         );
-        let mut rows: Vec<(i64, i64, String, String, String, i64, i64, i64, i64, f64, i64)> = Vec::new();
-        {
+        let rows: Vec<(i64, i64, String, String, String, i64, i64, i64, i64, f64, i64)> = {
             let Ok(mut st) = self.0.prepare(&sql) else { return };
             let Ok(mapped) = st.query_map([], |r| {
                 Ok((
@@ -985,8 +984,8 @@ impl Db {
                     r.get::<_, i64>(10).unwrap_or(0),
                 ))
             }) else { return };
-            rows = mapped.filter_map(|r| r.ok()).collect();
-        }
+            mapped.filter_map(|r| r.ok()).collect()
+        };
         let mut by_manga: HashMap<i64, Vec<usize>> = HashMap::new();
         for (i, r) in rows.iter().enumerate() {
             by_manga.entry(r.1).or_default().push(i);
@@ -1089,12 +1088,11 @@ impl Db {
         {
             use std::collections::HashSet as HS2;
             let incoming_keys: HS2<String> = chs_dedup.iter().map(|c| c.key.clone()).collect();
-            let mut existing: Vec<(i64, String, String, String, f64)> = Vec::new();
-            {
+            let mut existing: Vec<(i64, String, String, String, f64)> = {
                 let mut st = tx.prepare("SELECT id,key,name,scanlator,number FROM chapter WHERE manga_id=?").expect("chapter select");
                 let rows = st.query_map([manga_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, f64>(4)?))).expect("chapter rows");
-                existing = rows.filter_map(|r| r.ok()).collect();
-            }
+                rows.filter_map(|r| r.ok()).collect()
+            };
             let mut claimed: HS2<i64> = HS2::new();
             for c in &chs_dedup {
                 let surv_idx = existing.iter().position(|r| r.1 == c.key).or_else(|| {

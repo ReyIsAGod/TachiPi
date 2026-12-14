@@ -21,9 +21,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Pinned mpv (official first-party CI build, `git-release` tag rolling).
-#[allow(dead_code)]
-pub const MPV_VERSION: &str = "v0.42.0-dev-g97f1d5071-47133079861";
 const MPV_SHA_WIN64: &str = "14db374263824eb7dd3a3e475750d70cb715f7b91c1f9005a882b6246fae3305";
 /// Pinned macOS mpv builds (same official `git-release` rolling tag; the
 /// macOS 15 variants run on every supported macOS, unlike the 26/27 builds).
@@ -126,11 +123,6 @@ pub struct PlayerManager {
     child: Arc<Mutex<Option<Child>>>,
     root: PathBuf,
     ipc_name: Arc<Mutex<String>>,
-    /// Standalone-window fullscreen state (macOS/Linux + the Windows
-    /// fallback): `toggle_fullscreen` flips it on success so the frontend
-    /// label can track mpv's own window fullscreen. Windows embedded
-    /// playback never uses it (the Tauri window fullscreens instead).
-    standalone_fs: Arc<AtomicBool>,
     stop_requested: Arc<AtomicBool>,
     /// Embedded-video child HWND (as isize; 0 = none). Windows only.
     video_hwnd: Arc<Mutex<isize>>,
@@ -185,7 +177,6 @@ impl PlayerManager {
             child: Arc::new(Mutex::new(None)),
             root,
             ipc_name: Arc::new(Mutex::new(String::new())),
-            standalone_fs: Arc::new(AtomicBool::new(false)),
             stop_requested: Arc::new(AtomicBool::new(false)),
             video_hwnd: Arc::new(Mutex::new(0)),
             last_bounds: Arc::new(Mutex::new((0, 0, 0, 0))),
@@ -1147,7 +1138,6 @@ impl PlayerManager {
         // half; a unique name + cleared writer guarantees the new duplex
         // connects to THIS instance.
         self.stop_requested.store(false, Ordering::SeqCst);
-        self.standalone_fs.store(false, Ordering::SeqCst);
         self.popup_hidden.store(false, Ordering::SeqCst);
         // last_standalone survives into this spawn on purpose (see
         // stop_child): it seeds the standalone window's initial geometry.
@@ -1392,16 +1382,8 @@ impl PlayerManager {
     pub fn pause_toggle(&self) -> Result<()> {
         self.command(&[serde_json::json!("cycle"), serde_json::json!("pause")])
     }
-    #[allow(dead_code)]
-    pub fn set_paused(&self, paused: bool) -> Result<()> {
-        self.command(&[serde_json::json!("set_property"), serde_json::json!("pause"), serde_json::json!(paused)])
-    }
     pub fn seek(&self, secs: f64) -> Result<()> {
         self.command(&[serde_json::json!("seek"), serde_json::json!(secs), serde_json::json!("absolute")])
-    }
-    #[allow(dead_code)]
-    pub fn seek_relative(&self, delta: f64) -> Result<()> {
-        self.command(&[serde_json::json!("seek"), serde_json::json!(delta), serde_json::json!("relative")])
     }
     pub fn set_volume(&self, vol: i64) -> Result<()> {
         self.command(&[serde_json::json!("set_property"), serde_json::json!("volume"), serde_json::json!(vol.clamp(0, 130))])
@@ -1434,19 +1416,7 @@ impl PlayerManager {
     /// drive the separate player window via `layout_standalone` instead).
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn toggle_fullscreen(&self) -> Result<()> {
-        self.command(&[serde_json::json!("cycle"), serde_json::json!("fullscreen")])?;
-        // Track the standalone window fullscreen state so the UI can show
-        // the correct button label without round-tripping an IPC property read.
-        self.standalone_fs.fetch_xor(true, Ordering::SeqCst);
-        Ok(())
-    }
-
-    /// Current standalone-window fullscreen state (Windows standalone
-    /// fallback). Windows embedded + macOS/Linux never use this; kept for
-    /// the frontend status DTO.
-    #[allow(dead_code)]
-    pub fn standalone_fullscreen(&self) -> bool {
-        self.standalone_fs.load(Ordering::SeqCst)
+        self.command(&[serde_json::json!("cycle"), serde_json::json!("fullscreen")])
     }
 
     /// Ask the bridge for a Thumbfast preview at `secs` (seekbar hover,
