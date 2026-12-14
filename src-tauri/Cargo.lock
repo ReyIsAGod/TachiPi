@@ -3932,7 +3932,7 @@ dependencies = [
 
 [[package]]
 name = "tachipi"
-version = "3.14.1"
+version = "3.14.11"
 dependencies = [
  "anyhow",
  "dirs 5.0.1",
