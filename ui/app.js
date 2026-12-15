@@ -58,8 +58,8 @@ const KEYBIND_ACTIONS = [
   { id: "tabBrowse", label: "Go to Browse", hint: "Switch to the Browse tab." },
   { id: "tabDownloads", label: "Go to Downloads", hint: "Switch to the Downloads tab." },
   { id: "tabStats", label: "Go to Stats", hint: "Switch to the Stats tab." },
-  { id: "nextPage", label: "Next page", hint: "Reader: turn to the next page (respects right-to-left). Space / PageDown / ArrowDown also advance." },
-  { id: "prevPage", label: "Previous page", hint: "Reader: turn to the previous page. PageUp / ArrowUp also go back." },
+  { id: "nextPage", label: "Next page", hint: "Reader: turn to the next page (respects right-to-left). Space / PageDown / ArrowDown also advance. In two-page mode, Ctrl+←/→ flip a whole spread and ←/→ flip one page." },
+  { id: "prevPage", label: "Previous page", hint: "Reader: turn to the previous page. PageUp / ArrowUp also go back. In two-page mode, Ctrl+←/→ flip a whole spread and ←/→ flip one page." },
   { id: "nextChapter", label: "Next chapter", hint: "Reader: jump to the next chapter. Leave unbound to advance automatically at the end of a chapter." },
   { id: "prevChapter", label: "Previous chapter", hint: "Reader: jump to the previous chapter. Leave unbound to go back automatically at the start of a chapter." },
   { id: "bookmarkChapter", label: "Bookmark chapter", hint: "Toggle the bookmark on the chapter being read." },
@@ -308,10 +308,6 @@ const S = {
   importing: false,
   importProgress: null,
   updateAvailable: null,
-  livetvChannels: [],
-  livetvSources: [],
-  livetvQuery: "",
-  livetvGroup: "All",
   history: [],
   recents: [],
   sources: [],
@@ -424,11 +420,6 @@ const NAV_ICON_PATHS = {
     outline: '<path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zM9 6c0-1.66 1.34-3 3-3s3 1.34 3 3v2H9V6zm9 14H6V10h12v10zm-6-3c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2-2 2z"/>',
     fill: '<path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z"/>',
   },
-  // Live TV: television (Material "live_tv"; single-weight glyph).
-  livetv: {
-    outline: '<path d="M21 3H3c-1.2 0-2 .9-2 2v12c0 1.1.8 2 2 2h5v2h8v-2h5c1.2 0 2-.9 2-2V5c0-1.1-.8-2-2-2zm0 14H3V5h18v12z"/>',
-    fill: '<path d="M21 3H3c-1.2 0-2 .9-2 2v12c0 1.1.8 2 2 2h5v2h8v-2h5c1.2 0 2-.9 2-2V5c0-1.1-.8-2-2-2zm0 14H3V5h18v12z"/>',
-  },
   // Settings: cog (Material "settings").
   settings: {
     outline: '<path d="M19.43 12.98c.04-.32.07-.64.07-.98 0-.34-.03-.66-.07-.98l2.11-1.65c.19-.15.24-.42.12-.64l-2-3.46a.5.5 0 0 0-.61-.22l-2.49 1c-.52-.4-1.08-.73-1.69-.98l-.38-2.65A.488.488 0 0 0 14 2h-4c-.25 0-.46.18-.49.42l-.38 2.65c-.61.25-1.17.59-1.69.98l-2.49-1a.566.566 0 0 0-.18-.03c-.17 0-.34.09-.43.25l-2 3.46c-.13.22-.07.49.12.64l2.11 1.65c-.04.32-.07.65-.07.98 0 .33.03.66.07.98l-2.11 1.65c-.19.15-.24.42-.12.64l2 3.46a.5.5 0 0 0 .61.22l2.49-1c.52.4 1.08.73 1.69.98l.38 2.65c.03.24.24.42.49.42h4c.25 0 .46-.18.49-.42l.38-2.65c.61-.25 1.17-.59 1.69-.98l2.49 1c.06.02.12.03.18.03.17 0 .34-.09.43-.25l2-3.46c.12-.22.07-.49-.12-.64l-2.11-1.65zm-1.98-1.71c.04.31.05.52.05.73 0 .21-.02.43-.05.73l-.14 1.13.89.7 1.08.84-.7 1.21-1.27-.51-1.04-.42-.9.68c-.43.32-.84.56-1.25.73l-1.06.43-.16 1.13-.2 1.35h-1.4l-.19-1.35-.16-1.13-1.06-.43c-.43-.18-.83-.41-1.23-.71l-.91-.7-1.06.43-1.27.51-.7-1.21 1.08-.84.89-.7-.14-1.13c-.03-.31-.05-.54-.05-.74s.02-.43.05-.73l.14-1.13-.89-.7-1.08-.84.7-1.21 1.27.51 1.04.42.9-.68c.43-.32.84-.56 1.25-.73l1.06-.43.16-1.13.2-1.35h1.39l.19 1.35.16 1.13 1.06.43c.43.18.83.41 1.23.71l.91.7 1.06-.43 1.27-.51.7 1.21-1.07.85-.89.7.14 1.13zM12 8c-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4-1.79-4-4-4zm0 6c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2z"/>',
@@ -445,7 +436,6 @@ const TABS = {
   recents: { label: "Recents" },
   browse: { label: "Browse" },
   downloads: { label: "Downloads" },
-  livetv: { label: "Live TV" },
   stats: { label: "Stats" },
   hidden: { label: "Hidden" },
   settings: { label: "Settings" },
@@ -1052,7 +1042,7 @@ function clearSearchTerms() {
   S.libQuery = ""; S.hiddenQuery = "";
   S.browseSearchQuery = ""; S.browseSearchHits = null;
   S.browseQuery = ""; S.sourceFilter = ""; S.extFilter = "";
-  S.settingsQuery = ""; S.chapterQuery = ""; S.livetvQuery = "";
+  S.settingsQuery = ""; S.chapterQuery = "";
 }
 async function gotoTab(tab) {
   S.manga = null; S.reader = null;
@@ -1066,7 +1056,6 @@ async function gotoTab(tab) {
   else if (tab === "recents") await renderRecents();
   else if (tab === "browse") await renderBrowse();
   else if (tab === "downloads") renderDownloads();
-  else if (tab === "livetv") await renderLiveTv();
   else if (tab === "stats") await renderStats();
   else if (tab === "hidden") await renderHidden();
   else if (tab === "settings") await renderSettings();
@@ -2215,10 +2204,10 @@ function extensionRowHtml(e) {
 }
 function extensionsHtml() {
   const f = S.extFilter.trim().toLowerCase();
-  const showLangs = (lang) => { const l = (lang || "").toLowerCase(); return l === "en" || l === "all" || l === "english" || l === "ml"; };
+  const showEnAll = (lang) => { const l = (lang || "").toLowerCase(); return l === "en" || l === "all" || l === "english"; };
   const matchF = (e) => !f || (e.name || "").toLowerCase().includes(f) || (e.lang || "").toLowerCase() === f;
   // Three collapsible kind groups: Comics (Suwayomi APKs), Light novels
-  // (LNReader), Anime (Aniyomi APKs). English + Malayalam (ml) entries show.
+  // (LNReader), Anime (Aniyomi APKs). Only en/all entries show.
   const kindGroup = (id, label, items, rowsHtml) => {
     const collapsed = S.extCollapsed.has(id);
     const loaded = !!(S.extLoaded && S.extLoaded[id]) || items.length > 0;
@@ -2230,9 +2219,9 @@ function extensionsHtml() {
     </button>
     ${collapsed ? "" : `<div class="list">${loading && !items.length ? loadingBlockHtml() : rowsHtml}</div>`}</div>`;
   };
-  const comicItems = S.exts.filter((e) => showLangs(e.lang) && matchF(e)).sort((a, b) => a.name.localeCompare(b.name));
-  const novelItems = (S.lnPlugins || []).filter((e) => showLangs(e.lang) && matchF(e)).sort((a, b) => a.name.localeCompare(b.name));
-  const animeItems = (S.animeExts || []).filter((e) => showLangs(e.lang) && matchF(e)).sort((a, b) => a.name.localeCompare(b.name));
+  const comicItems = S.exts.filter((e) => showEnAll(e.lang) && matchF(e)).sort((a, b) => a.name.localeCompare(b.name));
+  const novelItems = (S.lnPlugins || []).filter((e) => showEnAll(e.lang) && matchF(e)).sort((a, b) => a.name.localeCompare(b.name));
+  const animeItems = (S.animeExts || []).filter((e) => showEnAll(e.lang) && matchF(e)).sort((a, b) => a.name.localeCompare(b.name));
   const groupsHtml = [
     kindGroup("comics", "Comics", comicItems, comicItems.map(extensionRowHtml).join("")),
     kindGroup("novels", "Light novels", novelItems, novelItems.map(lnPluginRowHtml).join("")),
@@ -2493,107 +2482,6 @@ function bindDownloadsBody(scope) {
   root.querySelectorAll("[data-dl-retry]").forEach((b) => b.onclick = async () => { await invoke("retry_download", { id: +b.dataset.dlRetry }); refreshDownloads(); });
   root.querySelectorAll("[data-dl-pause]").forEach((b) => b.onclick = async () => { await invoke("pause_download", { id: +b.dataset.dlPause }); refreshDownloads(); });
   root.querySelectorAll("[data-dl-resume]").forEach((b) => b.onclick = async () => { await invoke("resume_download", { id: +b.dataset.dlResume }); refreshDownloads(); });
-}
-/* ---- Live TV (M3U playlists) ---- */
-const LIVETV_PRESETS = [
-  ["Malayalam (iptv-org)", "https://iptv-org.github.io/iptv/languages/mal.m3u"],
-  ["India (iptv-org)", "https://iptv-org.github.io/iptv/countries/in.m3u"],
-  ["News (iptv-org)", "https://iptv-org.github.io/iptv/categories/news.m3u"],
-];
-async function renderLiveTv() {
-  const root = $("#view-livetv");
-  root.innerHTML = `<div class="view-head"><h1>Live TV</h1><div class="spacer"></div><span class="spin-row"><span class="spinner"></span> </span></div>`;
-  try {
-    const data = await invoke("livetv_list");
-    S.livetvChannels = data?.channels || [];
-    S.livetvSources = data?.sources || [];
-  } catch (e) { S.livetvChannels = []; S.livetvSources = []; }
-  renderLiveTvBody(root);
-}
-function livetvFiltered() {
-  const q = (S.livetvQuery || "").trim().toLowerCase();
-  const g = S.livetvGroup || "All";
-  return S.livetvChannels.filter((c) => (g === "All" || (c.group || "") === g) && (!q || c.name.toLowerCase().includes(q) || (c.group || "").toLowerCase().includes(q)));
-}
-function livetvSourceName(id) {
-  const s = (S.livetvSources || []).find((x) => x.id === id);
-  return s ? s.name : "";
-}
-function livetvListHtml() {
-  if (!S.livetvChannels.length) return `<div class="empty"><h3>No channels yet</h3><p>Add an M3U playlist by URL or file above, or use a preset.</p></div>`;
-  const rows = livetvFiltered();
-  const capped = rows.slice(0, 1000);
-  if (!capped.length) return `<p class="faint" style="padding:14px">No channels match.</p>`;
-  return `<div class="list">${capped.map((c) => `<div class="row">
-      ${c.logo ? `<img class="thumb" src="${esc(c.logo)}" alt="" loading="lazy">` : `<span class="thumb-fallback thumb">${icon("play")}</span>`}
-      <div class="row-main"><strong>${esc(c.name)}</strong><div class="row-sub">${esc([c.group, livetvSourceName(c.source)].filter(Boolean).join(" · "))}</div></div>
-      <button class="btn small primary" data-livetv-play data-url="${esc(c.url)}" data-name="${esc(c.name)}">Play</button>
-    </div>`).join("")}</div>${rows.length > capped.length ? `<p class="faint small" style="padding:10px">Showing first ${capped.length} of ${rows.length} — refine the search.</p>` : ""}`;
-}
-function renderLiveTvBody(root) {
-  const groups = ["All", ...[...new Set(S.livetvChannels.map((c) => c.group).filter(Boolean))].sort()];
-  if (!groups.includes(S.livetvGroup)) S.livetvGroup = "All";
-  const srcChips = (S.livetvSources || []).map((s) => `<span class="tag">${esc(s.name)} (${s.count}) <button class="linkish" data-livetv-rm="${esc(s.id)}" title="Remove playlist" aria-label="Remove playlist">${icon("close")}</button></span>`).join(" ");
-  root.innerHTML = `
-    <div class="view-head"><h1>Live TV</h1><span class="subtitle">${S.livetvChannels.length} channels</span></div>
-    <div class="toolbar">
-      <input type="text" id="livetv-url" placeholder="M3U playlist URL (https://…/playlist.m3u)" style="flex:1;max-width:520px">
-      <button class="btn primary" id="livetv-add-url">Add playlist</button>
-      <button class="btn" id="livetv-add-file">${icon("folderOpen")} Add file…</button>
-      <button class="btn ghost" id="livetv-refresh">${icon("refresh")} Refresh</button>
-    </div>
-    <div class="field" style="margin-top:4px"><label>Presets</label>
-      ${LIVETV_PRESETS.map(([n, u]) => `<button class="btn small" data-livetv-preset="${esc(u)}" data-livetv-name="${esc(n)}">${esc(n)}</button>`).join(" ")}
-    </div>
-    ${S.livetvSources.length ? `<div class="field"><label>Playlists</label><span>${srcChips}</span></div>` : ""}
-    <div class="toolbar">
-      <div class="search-box has-field"><input type="search" id="livetv-q" placeholder="Search channels…" value="${esc(S.livetvQuery || "")}"></div>
-      ${selectBtnHtml("livetv-group", groups.map((g) => [g, g]), S.livetvGroup)}
-      <span class="subtitle" id="livetv-count"></span>
-    </div>
-    <div id="livetv-list"></div>`;
-  const listHost = $("#livetv-list", root);
-  const paintList = () => {
-    listHost.innerHTML = livetvListHtml();
-    const cc = $("#livetv-count", root);
-    if (cc) cc.textContent = `${livetvFiltered().length} shown`;
-  };
-  paintList();
-  $("#livetv-q", root).oninput = debounce((e) => { S.livetvQuery = e.target.value; paintList(); }, 180);
-  bindSelectBtn($("#livetv-group", root), (v) => { S.livetvGroup = v; paintList(); });
-  const doImportUrl = async (url, name) => {
-    try { const n = await invoke("livetv_import_url", { url, name: name || null }); toast(`Imported ${n} channels`); await renderLiveTv(); }
-    catch (e) { toast(String(e), { err: true }); }
-  };
-  $("#livetv-add-url", root).onclick = () => { const u = $("#livetv-url", root).value.trim(); if (u) doImportUrl(u, null); };
-  root.querySelectorAll("[data-livetv-preset]").forEach((b) => { b.onclick = () => doImportUrl(b.dataset.livetvPreset, b.dataset.livetvName); });
-  $("#livetv-add-file", root).onclick = async () => {
-    const path = await pickFile([["M3U playlist", ["m3u", "m3u8"]]]).catch(() => null);
-    if (!path) return;
-    try { const n = await invoke("livetv_import_file", { path }); toast(`Imported ${n} channels`); await renderLiveTv(); }
-    catch (e) { toast(String(e), { err: true }); }
-  };
-  $("#livetv-refresh", root).onclick = async (e) => {
-    const b = e.currentTarget; b.disabled = true;
-    try { toast(await invoke("livetv_refresh")); await renderLiveTv(); }
-    catch (err) { toast(String(err), { err: true }); }
-  };
-  if (root.dataset.livetvBound !== "1") {
-    root.dataset.livetvBound = "1";
-    root.addEventListener("click", async (e) => {
-      const rm = e.target.closest("[data-livetv-rm]");
-      if (rm) {
-        try { await invoke("livetv_remove_source", { id: rm.dataset.livetvRm }); await renderLiveTv(); }
-        catch (err) { toast(String(err), { err: true }); }
-        return;
-      }
-      const play = e.target.closest("[data-livetv-play]");
-      if (play) {
-        try { await invoke("play_stream_url", { url: play.dataset.url, title: play.dataset.name }); toast(`Playing ${play.dataset.name}`); }
-        catch (err) { toast(String(err), { err: true }); }
-      }
-    });
-  }
 }
 
 function renderDownloads() {
@@ -3308,6 +3196,13 @@ function clampCurF(n, cur, dual) {
   if (dual && n >= 2) return Math.min(cur, n - 2);
   return Math.min(cur, n - 1);
 }
+function prevSpreadStartF(n, cur, wide) {
+  // Start of the spread that ends just before cur: inverse of spreadF's
+  // pairing, so a wide page before cur stays a spread of its own.
+  const end = cur - 1;
+  if (end <= 0 || wide(end) || wide(end - 1)) return Math.max(0, end);
+  return end - 1;
+}
 const seriesKind = (m) => (m && m.kind) || (m && m.source && m.source.startsWith("lnreader:") ? "novel" : m && m.source && m.source.startsWith("anime:") ? "anime" : "manga");
 function openReader(chapterIdx) {
   const m = S.manga;
@@ -3685,23 +3580,30 @@ function bindReaderChrome(first, second) {
   $("#rd-fullscreen", root)?.addEventListener("click", () => toggleReaderFullscreen());
   $("#rd-next-btn", root)?.addEventListener("click", () => gotoChapter(rd.idx - 1, false));
   const step = (dir) => {
+    // _spreadStep is set only by the Ctrl+arrow key handler (below): in
+    // two-page mode Ctrl+←/→ flips the whole spread, while plain ←/→,
+    // clicks and the other page keys step a single page. Consumed here so a
+    // later click never inherits it.
+    const spread = rd._spreadStep === true && rd.dual && rd.mode === "paged";
+    rd._spreadStep = false;
     const [f, s] = currentSpread();
     const viewLast = s ?? f;
     if (dir > 0) {
-      if (viewLast + 1 < rd.pages.length) {
-        rd.page += 1;
+      // Spread step = first page not yet shown (viewLast + 1); that is +2
+      // for a pair, +1 past a lone wide page, so no page is ever skipped.
+      const target = spread ? viewLast + 1 : (viewLast + 1 < rd.pages.length ? rd.page + 1 : null);
+      if (target !== null && target < rd.pages.length) {
+        rd.page = target;
         const [, s2] = currentSpread();
         rd.lastVisible = s2 ?? rd.page;
         renderReader(); saveReaderProgress();
       } else gotoChapter(rd.idx - 1, false);
-    } else {
-      if (rd.page > 0) {
-        rd.page -= 1;
-        const [, s2] = currentSpread();
-        rd.lastVisible = s2 ?? rd.page;
-        renderReader(); saveReaderProgress();
-      } else gotoChapter(rd.idx + 1, true);
-    }
+    } else if (rd.page > 0) {
+      rd.page = spread ? prevSpreadStartF(rd.pages.length, rd.page, (i) => rd.wide.get(i) === true) : rd.page - 1;
+      const [, s2] = currentSpread();
+      rd.lastVisible = s2 ?? rd.page;
+      renderReader(); saveReaderProgress();
+    } else gotoChapter(rd.idx + 1, true);
   };
   $("#rd-zone-l", root)?.addEventListener("click", () => step(rd.rtl ? 1 : -1));
   $("#rd-zone-r", root)?.addEventListener("click", () => step(rd.rtl ? -1 : 1));
@@ -6108,10 +6010,17 @@ async function boot() {
     // mirroring the click zones above. This takes precedence over the
     // nextPage/prevPage bindings (whose defaults are →/←) so the arrows can
     // never both point one way in RTL; custom non-arrow binds still work.
-    if (!e.ctrlKey && !e.altKey && !e.metaKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+    // In two-page mode Ctrl+arrow flips the whole spread (via the
+    // _spreadStep flag the zone step consumes); a plain arrow flips one
+    // page. Ctrl is Cmd on macOS, mirroring the keybind normalization.
+    // Alt+arrow and non-macOS Meta+arrow are left alone.
+    const ctrl = e.ctrlKey || (IS_MAC && e.metaKey);
+    if (!e.altKey && (ctrl || !e.metaKey) && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
       e.preventDefault();
       const forward = rd.rtl ? e.key === "ArrowLeft" : e.key === "ArrowRight";
+      if (ctrl && rd.dual) rd._spreadStep = true;
       $(forward ? fwdZone : backZone)?.click();
+      rd._spreadStep = false;
       return;
     }
     if (keybindMatches(e, "nextPage") || e.key === " " || e.key === "PageDown" || e.key === "ArrowDown") {

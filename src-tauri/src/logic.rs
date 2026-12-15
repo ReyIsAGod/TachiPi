@@ -14,8 +14,8 @@ use crate::source::{MangaEntry, Source};
 use anyhow::Result;
 use std::collections::HashSet;
 
-pub const TABS: [&str; 9] = [
-    "library", "recents", "history", "browse", "downloads", "livetv", "stats", "hidden", "settings",
+pub const TABS: [&str; 8] = [
+    "library", "recents", "history", "browse", "downloads", "stats", "hidden", "settings",
 ];
 
 /// Tabs that may be hidden from the sidebar. Settings (the way back) can never
@@ -420,11 +420,11 @@ mod tests {
             Some("browse, library ,browse,,bogus,settings"),
             Some("settings,downloads,history,bogus, downloads"),
         );
-        assert_eq!(order, vec!["browse", "library", "settings", "recents", "history", "downloads", "livetv", "stats"]);
+        assert_eq!(order, vec!["browse", "library", "settings", "recents", "history", "downloads", "stats"]);
         assert_eq!(hidden, HashSet::from(["downloads".to_string(), "history".to_string()]));
         assert!(!hidden.contains("settings"));
         assert!(!hidden.contains("hidden")); // Hidden has no sidebar entry at all
-        assert_eq!(visible_tabs(&order, &hidden), vec!["browse", "library", "settings", "recents", "livetv", "stats"]);
+        assert_eq!(visible_tabs(&order, &hidden), vec!["browse", "library", "settings", "recents", "stats"]);
         // encoding round-trips
         assert_eq!(parse_nav_order(Some(&encode_nav_order(&order)), Some(&encode_nav_hidden(&hidden))), (order.clone(), hidden.clone()));
     }

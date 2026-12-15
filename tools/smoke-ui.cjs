@@ -273,6 +273,19 @@ let proc = null;
     return { ok: true, lClicks, rClicks };
   })()`);
   check("LTR: ArrowRight = next (right zone), ArrowLeft = back", ltr.ok && ltr.rClicks === 1 && ltr.lClicks === 1, JSON.stringify(ltr));
+  const dualArrows = await evaluate(cdp, `(async () => {
+    if (!S.reader) return { ok: false, why: 'reader gone' };
+    S.reader.rtl = false; S.reader.dual = true; S.reader.page = 0;
+    renderReader();
+    const seq = [];
+    const press = (key, ctrlKey) => { document.dispatchEvent(new KeyboardEvent("keydown", { key, ctrlKey: !!ctrlKey, bubbles: true })); seq.push(S.reader.page); };
+    press("ArrowRight", true);      // Ctrl+arrow, two-page: whole spread (0-1) -> 2
+    press("ArrowLeft", true);       // Ctrl+arrow: whole spread back -> 0
+    press("ArrowRight");            // plain arrow: one page -> 1
+    press("ArrowLeft");             // plain arrow: one page back -> 0
+    return { ok: true, seq, dual: S.reader.dual };
+  })()`);
+  check("two-page: Ctrl+arrows flip a spread, arrows flip one page", dualArrows.ok && dualArrows.seq.join(",") === "2,0,1,0", JSON.stringify(dualArrows));
   const kinds = await evaluate(cdp, `(async () => {
     // libFiltered() is the unit under test; renderLibrary() re-fetches and
     // would replace these fixtures with the real (empty) library.
