@@ -3766,12 +3766,20 @@ pub async fn check_for_updates() -> CmdResult<Option<serde_json::Value>> {
                 "url": rel.url,
                 "body": rel.body,
                 "publishedAt": rel.published_at,
+                "assetName": rel.asset_name,
+                "assetSize": rel.asset_size,
+                "hasAsset": !rel.asset_url.is_empty(),
             })))
         } else {
             Ok(None)
         }
     })
     .await
+}
+
+#[tauri::command]
+pub async fn download_and_install_update(app: tauri::AppHandle) -> CmdResult<String> {
+    run_blocking(move || crate::updates::download_and_install(&app)).await
 }
 
 #[tauri::command]

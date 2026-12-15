@@ -307,6 +307,7 @@ const S = {
   updating: false,
   importing: false,
   importProgress: null,
+  updateAvailable: null,
   history: [],
   recents: [],
   sources: [],
@@ -1738,7 +1739,7 @@ async function renderRecents() {
   S.recents = S.recents || [];
   S.history = S.history || [];
   const readItems = S.history.map((h) => ({ ...h, label: h.chapter, when: h.readAt }));
-  const sections = [["new", `${icon("newReleases")} New chapters`], ["continue", `${icon("play")} Continue reading`], ["added", `${icon("libraryBooks")} Recently added`]];
+  const sections = [["new", `${icon("newReleases")} New chapters`], ["continue", `${icon("play")} Continue reading/watching`], ["added", `${icon("libraryBooks")} Recently added`]];
   const readSection = readItems.length
     ? `<div class="section-title">${icon("history")} Recently read</div><div class="grid">${readItems.map((r) => cardHtml(r, { sub: `${r.label} · ${fmtDate(r.when)}`, dismissWhen: r.when })).join("")}</div>`
     : "";
@@ -5600,6 +5601,42 @@ function bindHiddenPinSettings(root) {
     }
   }, "hp-remove");
 }
+// Shared by the manual "Check for updates" button and the About section's
+// pre-filled state (S.updateAvailable, set by the startup check): shows the
+// available version with in-app Download & install, plus Release notes,
+// which opens the GitHub release page in the browser.
+function renderUpdateBanner(host, rel) {
+  if (!host || !rel) return;
+  const hasAsset = rel.hasAsset !== false && !!rel.assetName;
+  host.innerHTML = `<div class="banner" style="margin-top:12px"><div class="banner-ic">${icon("celebration")}</div>
+    <div class="grow"><strong style="color:var(--good)">TachiPi ${esc(rel.version)} is available!</strong>
+    <div class="subtitle">Released ${esc((rel.publishedAt || "").slice(0, 10))}</div>
+    ${rel.body ? `<div class="desc" style="max-height:120px">${esc(rel.body)}</div>` : ""}</div>
+    <div class="banner-actions">
+      ${hasAsset ? `<button class="btn primary small" id="updates-install">Download &amp; install</button>` : ""}
+      <button class="btn small" id="updates-open">Release notes</button>
+    </div></div>
+    <div id="updates-prog-wrap" style="display:none;margin-top:10px"><div class="progress" style="max-width:420px"><div id="updates-prog" style="width:0%"></div></div><div class="subtitle" id="updates-prog-text" style="margin-top:6px"></div></div>`;
+  $("#updates-open", host).onclick = () => invoke("open_external", { url: rel.url });
+  const installBtn = $("#updates-install", host);
+  if (installBtn) installBtn.onclick = async () => {
+    installBtn.disabled = true;
+    const wrap = $("#updates-prog-wrap", host), txt = $("#updates-prog-text", host);
+    if (wrap) wrap.style.display = "";
+    if (txt) txt.textContent = "Downloading the installer from GitHub\u2026";
+    try {
+      const msg = await invoke("download_and_install_update");
+      toast(msg || "Installing the update\u2026");
+      if (txt) txt.textContent = "Installing\u2026 TachiPi will close; reopen it once the installer finishes.";
+    } catch (e) {
+      installBtn.disabled = false;
+      installBtn.textContent = "Download & install";
+      if (txt) txt.textContent = String(e);
+      toast(String(e), { err: true });
+    }
+  };
+}
+
 function bindSettingsTail(root, set) {
   bindKeybindSettings(root);
   // Global anime Sub/Dub default (Settings → Reader/Player). Per-series
@@ -5741,19 +5778,20 @@ function bindSettingsTail(root, set) {
     const hint = $("#set-covers-size", root);
     if (hint && S.settings) hint.textContent = `Size: ${((S.settings.coversSize || 0) / 1048576).toFixed(1)} MB`;
   });
+  // About opens with the startup check's result already shown (if any), so
+  // an available update offers Download & install without a manual re-check.
+  const updHost0 = $("#set-updates-result", root);
+  if (updHost0 && S.updateAvailable) renderUpdateBanner(updHost0, S.updateAvailable);
   $("#set-updates-check", root)?.addEventListener("click", async () => {
     const host = $("#set-updates-result", root);
-    host.innerHTML = `<span class="spin-row"><span class="spinner"></span> Checking GitHub…</span>`;
+    host.innerHTML = `<span class="spin-row"><span class="spinner"></span> Checking GitHub\u2026</span>`;
     try {
       const rel = await invoke("check_for_updates");
       if (rel) {
-        host.innerHTML = `<div class="banner" style="margin-top:12px"><div class="banner-ic">${icon("celebration")}</div>
-          <div class="grow"><strong style="color:var(--good)">TachiPi ${esc(rel.version)} is available!</strong>
-          <div class="subtitle">Released ${esc((rel.publishedAt || "").slice(0, 10))}</div>
-          ${rel.body ? `<div class="desc" style="max-height:120px">${esc(rel.body)}</div>` : ""}</div>
-          <button class="btn primary small" id="updates-open">Open release page</button></div>`;
-        $("#updates-open", host).onclick = () => invoke("open_external", { url: rel.url });
+        S.updateAvailable = rel;
+        renderUpdateBanner(host, rel);
       } else {
+        S.updateAvailable = null;
         host.innerHTML = `<p class="muted" style="margin-top:10px">You're up to date (TachiPi ${esc(S.meta?.version || "")}).</p>`;
       }
     } catch (e) {
@@ -5858,6 +5896,22 @@ async function boot() {
     if (await w.isMaximized()) w.unmaximize(); else w.maximize();
   });
   $("#win-close")?.addEventListener("click", () => win()?.close());
+  // Match the app corners to the window's: maximized/fullscreen is square
+  // (controls flush with the edges); windowed, the OS rounds the corners,
+  // so round #app the same way or the close button's corner looks clipped
+  // short of the edge.
+  let winSyncTimer = null;
+  const syncWinCorners = async () => {
+    const w = win(); if (!w) return;
+    try {
+      const maxed = await w.isMaximized().catch(() => false);
+      const full = w.isFullscreen ? await w.isFullscreen().catch(() => false) : false;
+      document.body.classList.toggle("win-windowed", !maxed && !full);
+    } catch { /* preview/non-Tauri: keep square */ }
+  };
+  syncWinCorners();
+  const w0 = win();
+  if (w0 && typeof w0.onResized === "function") w0.onResized(() => { clearTimeout(winSyncTimer); winSyncTimer = setTimeout(syncWinCorners, 80); });
   document.addEventListener("keydown", (e) => {
     if (handleKeybindCapture(e)) return;
     if (keybindMatches(e, "toggleSidebar")) {
@@ -6187,6 +6241,22 @@ async function boot() {
   // Background runtime backfill for downloaded episodes finished: reload
   // the open series page's chapter list so runtimes appear without a
   // manual refresh (never while the reader/player is open).
+  await listen("update-progress", (p) => {
+    const wrap = $("#updates-prog-wrap"), bar = $("#updates-prog"), txt = $("#updates-prog-text"), btn = $("#updates-install");
+    if (!wrap || !bar || !p) return;
+    wrap.style.display = "";
+    const total = Number(p.total) || 0, done = Number(p.downloaded) || 0;
+    const frac = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+    bar.style.width = `${frac}%`;
+    const mb = (n) => `${(n / 1048576).toFixed(1)} MB`;
+    if (p.phase === "installing") {
+      if (txt) txt.textContent = "Installing\u2026";
+      if (btn) btn.textContent = "Installing\u2026";
+    } else {
+      if (txt) txt.textContent = total > 0 ? `Downloading\u2026 ${mb(done)} / ${mb(total)} (${frac}%)` : "Downloading\u2026";
+      if (btn) btn.textContent = total > 0 ? `Downloading\u2026 ${frac}%` : "Downloading\u2026";
+    }
+  });
   await listen("episodes-updated", (p) => {
     if (S.manga && !S.reader && p && S.manga.id === p.mangaId) refreshChapters();
   });
@@ -6230,7 +6300,7 @@ async function boot() {
     }
     if (settings.checkUpdatesOnStart) {
       invoke("check_for_updates").then((rel) => {
-        if (rel) toast(`TachiPi ${rel.version} is available — see Settings → About`);
+        if (rel) { S.updateAvailable = rel; toast(`TachiPi ${rel.version} is available — see Settings → About`); }
       }).catch(() => {});
     }
   }
@@ -6258,7 +6328,7 @@ document.addEventListener("DOMContentLoaded", () => {
   // left a silent black screen with no hint anything was wrong.
   const bootHost = $("#view-library");
   if (bootHost) {
-    bootHost.innerHTML = `<div class="loading-block" id="boot-loading"><span class="spinner lg"></span><div class="bars"><div class="bar"></div><div class="bar"></div><div class="bar"></div></div><span>Starting TachiPi…</span></div>`;
+    bootHost.innerHTML = `<div class="loading-block" id="boot-loading"><span class="spinner lg"></span><span>Starting TachiPi…</span></div>`;
     showView("library");
   }
   let booted = false;

@@ -1,4 +1,4 @@
-/* TachiPi design system — solid black dark theme, solid light theme.
+﻿/* TachiPi design system — solid black dark theme, solid light theme.
    Gold accents use a gradient, never a flat gold fill. */
 :root {
   --bg: #000000; --bg-2: #0a0a0a; --panel: #141414; --panel-2: #1e1e1e;
@@ -50,10 +50,16 @@ input, select, textarea { font-family: inherit; }
 /* Window controls reach the edges: all three (min / max / close) are the
    same size as the close button — full titlebar height, flush right edge,
    square on the outer corner; only the close button is red on hover. */
-.tb-controls { align-self: stretch; display: flex; gap: 0; padding-right: 0; margin-left: 0; }
-.tb-controls .tb-btn { align-self: stretch; width: 52px; height: auto; border-radius: 0; }
+.tb-controls { align-self: stretch; height: 100%; display: flex; gap: 0; padding-right: 0; margin-left: 0; }
+.tb-controls .tb-btn { align-self: stretch; width: 52px; height: 100%; border-radius: 0; }
 .tb-controls .tb-btn .ic { width: 16px; height: 16px; }
 #win-close.tb-close { border-radius: 0; }
+/* Windowed (restored) windows get rounded corners from the OS; matching
+   them on #app keeps the caption buttons reaching the corner instead of
+   being clipped short of it. Maximized/fullscreen stays square + flush.
+   (body.win-windowed is toggled from F12 window events in boot().) */
+body.win-windowed #app { border-radius: 8px; overflow: hidden; }
+body.player-fullscreen #app, body.reader-fullscreen #app { border-radius: 0; }
 .tb-left { display: flex; align-items: center; gap: 10px; }
 .tb-brand { display: flex; align-items: center; gap: 7px; }
 .tb-logo { display: inline-flex; align-items: center; line-height: 0; }
@@ -384,17 +390,8 @@ select option { background: var(--bg-2); color: var(--text); }
 @keyframes pulse-b-lg {
   0%, 100% { background-position: 25.07px 5.27px, 25.07px 25.07px, 5.27px 25.07px, 5.27px 5.27px; }
   50% { background-position: 20.12px 10.22px, 20.12px 20.12px, 10.22px 20.12px, 10.22px 10.22px; } }
-/* Full-view loading block: shimmering placeholder bars + label, used instead
-   of a lone spinner in empty states. */
+/* Full-view loading block: the spinner only (the one loading UI). */
 .loading-block { display: flex; flex-direction: column; align-items: center; gap: 16px; padding: 60px 20px; color: var(--muted); }
-.loading-block .bars { width: min(420px, 80%); display: flex; flex-direction: column; gap: 10px; }
-.loading-block .bar { height: 14px; border-radius: 7px; background: var(--panel-2); position: relative; overflow: hidden; }
-.loading-block .bar::after { content: ""; position: absolute; inset: 0;
-  background: linear-gradient(90deg, transparent, rgba(255,255,255,.85), transparent);
-  animation: shimmer 1.4s infinite; }
-.loading-block .bar:nth-child(2) { width: 78%; }
-.loading-block .bar:nth-child(3) { width: 55%; }
-@keyframes shimmer { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
 
 /* ---------- cover cards ---------- */
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 14px 12px; }
@@ -446,6 +443,7 @@ img.cover-broken { display: none !important; }
 .banner.warn { border-color: rgba(251,191,36,.4); background: rgba(251,191,36,.07); }
 .banner.err { border-color: rgba(248,113,113,.4); background: rgba(248,113,113,.07); }
 .banner .grow { flex: 1; }
+.banner-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-start; }
 .banner-progress { margin-top: 8px; }
 
 /* shelf chips */

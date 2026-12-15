@@ -208,6 +208,7 @@ pub fn run() {
             commands::restore_backup,
             commands::clear_cover_cache,
             commands::check_for_updates,
+            commands::download_and_install_update,
             commands::open_external,
         ])
         .run(tauri::generate_context!())
