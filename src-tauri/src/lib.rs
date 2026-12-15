@@ -9,6 +9,7 @@ mod covers;
 mod db;
 mod downloads;
 mod lnserver;
+mod livetv;
 mod logic;
 mod models;
 mod noveltext;
@@ -159,6 +160,12 @@ pub fn run() {
             commands::uninstall_source,
             commands::player_install,
             commands::player_open,
+            livetv::livetv_list,
+            livetv::livetv_import_url,
+            livetv::livetv_import_file,
+            livetv::livetv_remove_source,
+            livetv::livetv_refresh,
+            livetv::play_stream_url,
             commands::player_pause,
             commands::player_seek,
             commands::player_set_volume,
