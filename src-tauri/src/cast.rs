@@ -146,12 +146,8 @@ fn fresh_token() -> String {
 pub fn start(state: &Arc<AppState>) -> Result<CastStatus> {
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        let _ = state;
-        return Err(anyhow!("Screen casting isn't available on this platform yet (Linux capture isn't wired up)"));
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
         state.cast.audio_error.lock().unwrap().replace("Audio capture isn't available on this platform yet".into());
+        return Err(anyhow!("Screen casting isn't available on this platform yet (Linux capture isn't wired up)"));
     }
     #[cfg(any(windows, target_os = "macos"))]
     {
