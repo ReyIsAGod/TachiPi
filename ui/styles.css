@@ -659,6 +659,10 @@ body.player-fullscreen #view-reader.player-fullscreen { inset: 0; padding: 0; }
 .settings-nav { flex: 0 0 210px; width: 210px; position: sticky; top: 0; align-self: flex-start;
   max-height: calc(100vh - 150px); overflow-y: auto; display: flex; flex-direction: column; gap: 3px;
   background: var(--bg-2); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px; }
+/* Light --bg-2 (#fdfaf3) is near-white and clashes with the ivory sections;
+   dark --bg-2 sits just above the page bg, so the corresponding light
+   surface is --panel (same ivory as the section cards). */
+[data-theme="light"] .settings-nav { background: var(--panel); }
 .settings-nav-search { margin-bottom: 8px; }
 .settings-nav-search input { width: 100%; }
 .settings-nav-item { display: flex; align-items: center; gap: 9px; width: 100%; padding: 8px 10px;

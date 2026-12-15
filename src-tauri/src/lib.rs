@@ -1,4 +1,4 @@
-//! TachiPi — Tauri backend. The Rust core (db / source / downloads / server /
+﻿//! TachiPi — Tauri backend. The Rust core (db / source / downloads / server /
 //! trackers / backup) is unchanged from the egui build; this file wires it to
 //! the web frontend with Tauri commands plus a `tachipi://img` image protocol.
 
@@ -41,8 +41,9 @@ pub fn run() {
 
     tauri::Builder::default()
         .register_uri_scheme_protocol("tachipi", |ctx, request| {
-            let _ = ctx;
-            match crate::commands::serve_image(request.uri().to_string()) {
+            let st = ctx.app_handle().try_state::<std::sync::Arc<AppState>>();
+            let st_ref = st.as_deref().map(|a| &**a);
+            match crate::commands::serve_image(request.uri().to_string(), st_ref) {
                 Ok((bytes, mime)) => {
                     let len = bytes.len().to_string();
                     Response::builder()
@@ -64,9 +65,30 @@ pub fn run() {
         .setup(|app| {
             let state = AppState::new(app.handle().clone());
             app.manage(state);
+            // Apply the maximized frame extension right away too: the
+            // initial Resized event predates the handler below.
+            #[cfg(windows)]
+            if let Some(w) = app.get_webview_window("main") {
+                if let Ok(hwnd) = w.hwnd() {
+                    let maxed = w.is_maximized().unwrap_or(false)
+                        || w.is_fullscreen().unwrap_or(false);
+                    sync_resize_borders(hwnd, maxed);
+                }
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
+            #[cfg(windows)]
+            if let tauri::WindowEvent::Resized(_) = event {
+                // Keep wry's resize-border overlay hidden while maximized
+                // (see sync_resize_borders) so the top rows reach the
+                // WebView instead of hit-testing as the resize border.
+                if let Ok(hwnd) = window.hwnd() {
+                    let maxed = window.is_maximized().unwrap_or(false)
+                        || window.is_fullscreen().unwrap_or(false);
+                    sync_resize_borders(hwnd, maxed);
+                }
+            }
             if let tauri::WindowEvent::Destroyed = event {
                 if let Some(state) = window.try_state::<std::sync::Arc<AppState>>() {
                     state.sync_m.stop();
@@ -213,4 +235,22 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running TachiPi");
+}
+
+/// Wry's TAURI_DRAG_RESIZE_BORDERS overlay window owns edge hit-testing
+/// for frameless resizing — including a few top rows even when maximized,
+/// where they show the resize cursor and swallow clicks (the close
+/// button's top edge felt dead). While maximized/fullscreen there is
+/// nothing to resize, so hide the overlay and let hits fall through to
+/// the WebView; show it again when windowed.
+#[cfg(windows)]
+fn sync_resize_borders(hwnd: windows::Win32::Foundation::HWND, maxed: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let class: Vec<u16> = "TAURI_DRAG_RESIZE_BORDERS\0".encode_utf16().collect();
+    let border = unsafe { FindWindowExW(Some(hwnd), None, windows::core::PCWSTR(class.as_ptr()), None) };
+    if let Ok(b) = border {
+        if !b.0.is_null() {
+            let _ = unsafe { ShowWindow(b, if maxed { SW_HIDE } else { SW_SHOWNOACTIVATE }) };
+        }
+    }
 }

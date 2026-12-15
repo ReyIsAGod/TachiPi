@@ -239,6 +239,36 @@ impl AppState {
         !self.manage_server.load(AO::SeqCst) || self.srv.status() == SrvStatus::Running
     }
 
+    /// Starts the managed extension server (if needed) and waits until it
+    /// answers, so anime playback/downloads don't die with a raw
+    /// connection-refused error when the server was stopped or crashed.
+    /// Custom (unmanaged) servers are the user's own lifecycle: pass.
+    pub fn ensure_server_running(&self) -> anyhow::Result<()> {
+        if !self.manage_server.load(AO::SeqCst) {
+            return Ok(());
+        }
+        if self.srv.status() == SrvStatus::Running {
+            return Ok(());
+        }
+        self.srv.start();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            match self.srv.status() {
+                SrvStatus::Running => return Ok(()),
+                SrvStatus::NotInstalled => {
+                    anyhow::bail!("the extension server is not installed yet — set it up in Settings → Extension servers")
+                }
+                SrvStatus::Failed(m) => {
+                    anyhow::bail!("the extension server failed to start: {m}")
+                }
+                _ if std::time::Instant::now() >= deadline => {
+                    anyhow::bail!("the extension server is taking too long to start — check Settings → Extension servers")
+                }
+                _ => std::thread::sleep(std::time::Duration::from_millis(400)),
+            }
+        }
+    }
+
     pub fn source(&self, id: &str) -> Option<Arc<dyn Source>> {
         make_source(id, &self.base(), &self.ln_srv)
     }
@@ -770,6 +800,7 @@ pub fn pump_downloads(state: Arc<AppState>) {
                 )
             };
             let resolved = (|| -> anyhow::Result<crate::source::VideoEntry> {
+                st.ensure_server_running()?;
                 let hosters = src.hosters(&mk, &ck)?;
                 let mut last_err: Option<anyhow::Error> = None;
                 // Try every server in order until one yields a playable
@@ -1385,7 +1416,7 @@ impl AppState {
     }
 }
 
-fn handle_image_request(s: &mut std::net::TcpStream, _state: &Arc<AppState>) {
+fn handle_image_request(s: &mut std::net::TcpStream, state: &Arc<AppState>) {
     use std::io::{Read, Write};
     let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(10)));
     let _ = s.set_write_timeout(Some(std::time::Duration::from_secs(30)));
@@ -1414,7 +1445,7 @@ fn handle_image_request(s: &mut std::net::TcpStream, _state: &Arc<AppState>) {
         respond(s, 404, "text/plain", b"not found");
         return;
     };
-    match crate::commands::serve_image_path(encoded) {
+    match crate::commands::serve_image_path(encoded, Some(state.as_ref())) {
         Ok((bytes, mime)) => {
             let head_out = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: public, max-age=86400\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",

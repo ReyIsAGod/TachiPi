@@ -1439,7 +1439,7 @@ async function renderLibrary() {
       <div class="search-box has-field"><input type="search" id="lib-q" placeholder="Search ${esc((LIB_SEARCH_FIELDS.find(([k]) => k === S.libSearchField) || LIB_SEARCH_FIELDS[0])[1].toLowerCase())}…" value="${esc(S.libQuery)}">${selectBtnHtml("lib-q-field", LIB_SEARCH_FIELDS, S.libSearchField, { title: "Search by field", ariaLabel: "Search by field" })}</div>
       ${selectBtnHtml("lib-shelf", [`0`, ...S.categories.map((c) => String(c.id))].map((cid) => [cid, `${shelfName(+cid)} (${counts.get(+cid) || 0})`]), String(S.libCat), { title: "Shelf", ariaLabel: "Shelf" })}
       <button class="btn" id="lib-sort" title="Sort library — pick a field; click the selected field again to flip direction. Click away or press Esc to close.">${icon("label")} ${(SORTS.find(([k]) => k === S.sort) || SORTS[0])[1]}${manual ? "" : `<span class="sort-arrow">${icon(S.sortAsc ? "arrowUp" : "arrowDown", { cls: "ic ic-sm" })}</span>`}</button>
-      <button class="pill-toggle ${S.onlyUnread ? "on" : ""}" id="lib-unread" aria-pressed="${S.onlyUnread ? "true" : "false"}"><span class="pill-dot"></span>Unread only</button>
+      <button class="pill-toggle ${S.onlyUnread ? "on" : ""}" id="lib-unread" aria-pressed="${S.onlyUnread ? "true" : "false"}"><span class="pill-dot"></span>${S.libKind === "anime" ? "Unwatched only" : "Unread only"}</button>
       <button class="btn" id="lib-update" ${S.updating ? "disabled" : ""}>${icon("refresh")} Update library</button>
     </div>
     <div id="lib-body">${libraryBodyHtml(items, manual)}</div>`;
@@ -1741,7 +1741,7 @@ async function renderRecents() {
   const readItems = S.history.map((h) => ({ ...h, label: h.chapter, when: h.readAt }));
   const sections = [["new", `${icon("newReleases")} New chapters`], ["continue", `${icon("play")} Continue reading/watching`], ["added", `${icon("libraryBooks")} Recently added`]];
   const readSection = readItems.length
-    ? `<div class="section-title">${icon("history")} Recently read</div><div class="grid">${readItems.map((r) => cardHtml(r, { sub: `${r.label} · ${fmtDate(r.when)}`, dismissWhen: r.when })).join("")}</div>`
+    ? `<div class="section-title">${icon("history")} Recently read/watched</div><div class="grid">${readItems.map((r) => cardHtml(r, { sub: `${r.label} · ${fmtDate(r.when)}`, dismissWhen: r.when })).join("")}</div>`
     : "";
   root.innerHTML = `<div class="view-head"><h1>Recents</h1></div>
     ${S.recents.length === 0 && readItems.length === 0
@@ -2259,11 +2259,7 @@ function reposHtml() {
   const rows = dedupeRepos(S.stores).map((st) => `
     <div class="row"><div class="row-main"><strong>${esc(st.name)}</strong><div class="row-sub code">${esc(st.url)}</div></div>
     <button class="btn small danger" data-store-del="${esc(st.url)}">Remove</button></div>`).join("");
-  return `<div class="list">${rows || `<p class="faint" style="padding:10px">No repositories yet — add one below.</p>`}</div>
-    <div class="field" style="margin-top:12px"><label style="min-width:auto">Index URL</label>
-      <input type="text" id="store-url" placeholder="https://…/index.min.json" style="flex:1;max-width:460px">
-      <button class="btn small primary" id="store-add">Add</button></div>
-    <p class="faint small" style="margin-top:6px">Repositories are where extensions come from. Removing one also removes its extensions from the list.</p>`;
+  return `<div class="list">${rows || `<p class="faint" style="padding:10px">No repositories yet — add one below.</p>`}</div>`;
 }
 function bindExtensions(root) {
   $("#ext-filter", root).oninput = debounce(async (e) => {
@@ -4573,10 +4569,11 @@ async function renderSettings() {
   // the view (stale S.settingsSection from last visit would point elsewhere).
   S.settingsSection = "";
   root.scrollTop = 0;
-  // All four reads in PARALLEL (independent): serial awaits made the
-  // tab crawl, especially while a download saturates CPU/IO — the page
-  // painted nothing until the slowest finished.
-  const [settings, , , , castSt] = await Promise.all([invoke("get_settings"), loadStores(), loadLnRepos(), loadAnimeRepos(), invoke("cast_status").catch(() => null)]);
+  // Paint from settings + local state immediately: the repo/store lists
+  // (which query the extension server) lazy-load when the Extension
+  // repositories dropdown is first opened — awaiting them here made
+  // the tab crawl whenever the server was slow or down.
+  const [settings, castSt] = await Promise.all([invoke("get_settings"), invoke("cast_status").catch(() => null)]);
   S.settings = settings || {};
   const s = S.settings;
   const navRows = S.navOrder.map((key, i) => {
@@ -4603,7 +4600,7 @@ async function renderSettings() {
     }
   }
   root.innerHTML = `
-    <div class="view-head"><h1>Settings</h1><span class="subtitle">pick a section on the left, or search</span></div>
+    <div class="view-head"><h1>Settings</h1></div>
     <div class="settings-layout">
       <nav class="settings-nav" id="settings-nav" aria-label="Settings sections"></nav>
       <div class="settings-main" id="settings-main">
@@ -4615,7 +4612,7 @@ async function renderSettings() {
         <label class="chk"><input type="checkbox" id="set-collapsed" ${S.collapsed ? "checked" : ""}> Start with the icon rail</label></div>
     </div>
     <div class="set-section" data-set-section="server" id="set-sec-server"><h2>${icon("extension")} Extension servers</h2>
-      <p class="hint">Tachiyomi extensions are Android apps. This app runs them through Suwayomi-Server, which it can download and run for you in the background (hidden, reachable only from this computer). Light novels and anime run on their own servers below.</p>
+      <p class="hint">Tachiyomi extensions are Android apps. This app runs them through Suwayomi-Server, which it can download and run for you in the background (hidden, reachable only from this computer). Anime extensions run on this same server (the managed TachiPi fork hosts Aniyomi APKs); light novels run on their own sidecar below.</p>
       <div class="field"><label>Mode</label>
         <div class="seg" id="set-manage">
           <button class="${s.manageServer ? "active" : ""}" data-manage="1">Built-in (managed by this app)</button>
@@ -4627,16 +4624,31 @@ async function renderSettings() {
       <div id="set-ln-body">${lnSettingsHtml(S.lnServer || {}, s)}</div>
       <div class="section-title" id="set-sec-anime" style="margin-top:26px">${icon("play")} Anime</div>
       <p class="hint">Anime extensions are installed from Browse → Extensions and run on the managed extension server (the TachiPi fork, which hosts Aniyomi AnimeSource APKs). If you run your own upstream Suwayomi-Server instead, it is manga-only: installed anime sources wait (tagged “needs server”) until an anime-capable server is running. The mpv player and ffmpeg used for playback and episode downloads are downloaded on request below; nothing video-related is bundled.</p>
-      <div id="set-eng-body">${engSettingsHtml(S.engine || {})}</div>
+      <div class="field"><label>WebView extractors</label><label class="chk"><input type="checkbox" id="set-eng-webview" ${S.engine?.webviewOn ? "checked" : ""}> Allow sources to use a WebView</label></div>
       <div id="set-player-body">${playerSettingsHtml(S.player || {})}</div>
-      <div class="section-title" style="margin-top:26px">Extension repositories</div>
-      <p class="hint">Where extensions come from, per kind. Removing a repository also removes its extensions from the list.</p>
-      <div class="field" style="margin-top:12px"><label>Comics</label></div>
-      <div id="set-repos">${reposHtml()}</div>
-      <div class="field" style="margin-top:12px"><label>Light novels</label></div>
-      <div id="set-ln-repos">${lnReposHtml()}</div>
-      <div class="field" style="margin-top:12px"><label>Anime</label><span class="faint small">Aniyomi APK repositories (index.min.json). Installs happen in Browse → Extensions.</span></div>
-      <div id="set-anime-repos">${animeReposHtml()}</div>
+      <div class="section-title" style="margin-top:26px">Extension repositories
+        <button class="btn small ghost" id="set-repos-toggle" aria-expanded="false">Show</button></div>
+      <p class="hint">Where extensions come from, per kind. Removing a repository also removes its extensions from the list. Added repositories are on by default.</p>
+      <div id="set-repos-wrap" hidden>
+        <div id="set-repos-spin" style="padding:14px"><span class="spinner"></span></div>
+        <div class="field" style="margin-top:12px"><label>Comics</label></div>
+        <div id="set-repos"></div>
+        <div class="field" style="margin-top:12px"><label>Light novels</label></div>
+        <div id="set-ln-repos"></div>
+        <div class="field" style="margin-top:12px"><label>Anime</label><span class="faint small">Aniyomi APK repositories (index.min.json). Installs happen in Browse → Extensions.</span></div>
+        <div id="set-anime-repos"></div>
+      </div>
+      <div class="field" style="margin-top:12px"><label style="min-width:auto">Index URL (comics)</label>
+        <input type="text" id="store-url" placeholder="https://…/index.min.json" style="flex:1;max-width:460px">
+        <button class="btn small primary" id="store-add">Add</button></div>
+      <div class="field"><label style="min-width:auto">Index URL (light novels)</label>
+        <input type="text" id="ln-repo-url" placeholder="https://…/plugins.min.json" style="flex:1;max-width:460px">
+        <button class="btn small primary" id="ln-repo-add">Add</button></div>
+      <p class="faint small" style="margin-top:6px">No repository is added by default - paste a plugin index URL above to add one. Plugins are installed from Browse → Extensions.</p>
+      <div class="field"><label style="min-width:auto">Index URL (anime)</label>
+        <input type="text" id="anime-repo-url" placeholder="https://…/index.min.json" style="flex:1;max-width:460px">
+        <button class="btn small primary" id="anime-repo-add">Add</button></div>
+      <p class="faint small" style="margin-top:6px">No repository is added by default - add an index URL above. Only ticked (enabled) repositories serve extensions in Browse → Extensions. Community APKs are third-party code — install per-extension from Browse → Extensions.</p>
     </div>
     <div class="set-section" data-set-section="cast" id="set-sec-cast"><h2>${icon("cast")} Cast to TV</h2>
       <p class="hint">Stream this app window live to a smart TV or phone on the same network — open the cast address in any browser there, or scan the QR code. The whole app mirrors exactly as you use it here.</p>
@@ -4749,13 +4761,11 @@ function settingsTailHtml(s) {
       <button class="btn small ghost" id="set-kb-reset">Reset keybinds</button>
     </div>
     <div class="set-section" data-set-section="advanced" id="set-sec-advanced"><h2>${icon("extension")} Advanced</h2>
-      <p class="hint">Maintenance actions: importing already-downloaded chapters, refreshing library metadata, managing shelves, and the cover cache.</p>
-      <div class="field"><label>Import</label>
-        <button class="btn" id="set-import">${icon("download")} Import downloaded</button>
-        <span id="set-import-progress" class="spin-row"></span></div>
+      <p class="hint">Maintenance actions: refreshing library metadata (also imports already-downloaded chapters and prunes the cover cache), managing shelves, and the cover cache.</p>
       <div class="field"><label>Metadata</label>
         <button class="btn" id="set-lib-meta">${icon("refresh")} Refresh metadata & covers</button>
-        <span class="faint small">Re-fetches details and covers for every library series.</span></div>
+        <span id="set-import-progress" class="spin-row"></span>
+        <span class="faint small">Re-fetches details and covers for every library series, imports already-downloaded chapters, and prunes the cover cache to library covers.</span></div>
       <div class="field"><label>Shelves</label>
         <button class="btn" id="set-lib-cats">${icon("label")} Manage shelves…</button>
         <span class="faint small">“Default comics” is built in; deleting a shelf moves its series back there.</span></div>
@@ -4928,23 +4938,6 @@ function lnSettingsHtml(ln, s) {
     <div class="field"><label>Plugins folder</label><span class="code">${esc(ln.pluginsDir || "")}</span></div>
     <div class="field"><label>Log file</label><span class="code">${esc(ln.logPath || "")}</span></div>`;
 }
-function engSettingsHtml(en) {
-  const st = { notInstalled: "Not installed", installing: en.message || "Installing…", stopped: "Stopped", starting: "Starting…", running: "Running", failed: en.message || "Failed" }[en.state] || en.state || "—";
-  const color = en.state === "running" ? "var(--good)" : en.state === "failed" ? "var(--bad)" : ["installing", "starting"].includes(en.state) ? "var(--warn)" : "var(--muted)";
-  const hostTxt = en.animeHost ? "Anime host ready — Aniyomi APK sources can play" : "Running server has no anime host (manga unaffected) — update it below to the pinned fork build to enable anime.";
-  return `<div class="field"><label>Anime engine</label><span style="color:${color}">${esc(st)}</span>
-      ${en.state === "installing" ? `<div class="progress" style="flex:1;max-width:300px"><div style="width:${Math.round((en.frac || 0) * 100)}%"></div></div>` : ""}</div>
-    <div class="field"><label></label>
-      ${en.state === "stopped" ? `<button class="btn small" id="set-eng-start">Start</button>` : ""}
-      ${en.state === "running" ? `<button class="btn small" id="set-eng-stop">Stop</button><button class="btn small" id="set-eng-restart">Restart</button>` : ""}
-      ${en.state === "failed" ? (en.installed ? `<button class="btn small" id="set-eng-start">Start</button>` : `<button class="btn small primary" id="set-eng-install">Download and set up</button>`) : ""}
-      ${en.state === "notInstalled" ? `<button class="btn primary small" id="set-eng-install">Download and set up</button>` : ""}
-    </div>
-    <div class="field"><label>Anime host</label><span class="faint small">${esc(hostTxt)}</span></div>
-    <div class="field"><label>WebView extractors</label><label class="chk"><input type="checkbox" id="set-eng-webview" ${en.webviewOn ? "checked" : ""}> Allow sources to use a WebView</label></div>
-    <div class="field"><label>APKs folder</label><span class="code">${esc(en.apksDir || "")}</span></div>
-    <div class="field"><label>Log file</label><span class="code">${esc(en.logPath || "")}</span></div>`;
-}
 
 function playerSettingsHtml(pl) {
   const st = { notInstalled: "Not installed", installing: pl.message || "Installing…", ready: "Installed", failed: pl.message || "Failed" }[pl.state] || pl.state || "—";
@@ -4986,11 +4979,7 @@ function lnReposHtml() {
     <div class="row"><div class="row-main"><div class="row-sub code">${esc(r.url)}</div></div>
     <label class="chk"><input type="checkbox" data-ln-repo-enabled="${esc(r.url)}" ${r.enabled ? "checked" : ""}> Enabled</label>
     <button class="btn small danger" data-ln-repo-del="${esc(r.url)}">Remove</button></div>`).join("");
-  return `<div class="list">${rows || `<p class="faint" style="padding:10px">No plugin repositories yet — add one below.</p>`}</div>
-    <div class="field" style="margin-top:12px"><label style="min-width:auto">Index URL</label>
-      <input type="text" id="ln-repo-url" placeholder="https://…/plugins.min.json" style="flex:1;max-width:460px">
-      <button class="btn small primary" id="ln-repo-add">Add</button></div>
-    <p class="faint small" style="margin-top:6px">No repository is added by default - paste a plugin index URL above to add one. Plugins are installed from Browse → Extensions.</p>`;
+  return `<div class="list">${rows || `<p class="faint" style="padding:10px">No plugin repositories yet — add one below.</p>`}</div>`;
 }
 async function loadLnRepos() {
   try { S.lnRepos = (await invoke("ln_list_repositories")) || []; } catch { S.lnRepos = []; }
@@ -5064,11 +5053,7 @@ function animeReposHtml() {
       <div class="row-sub code">${esc(r.url)}</div></div>
     <label class="chk"><input type="checkbox" data-anime-repo-enabled="${esc(r.url)}" ${r.enabled ? "checked" : ""}> Enabled</label>
     ${r.builtin ? "" : `<button class="btn small danger" data-anime-repo-del="${esc(r.url)}">Remove</button>`}</div>`).join("");
-  return `<div class="list">${rows || `<p class="faint" style="padding:10px">No anime repositories yet — add one below.</p>`}</div>
-    <div class="field" style="margin-top:12px"><label style="min-width:auto">Index URL</label>
-      <input type="text" id="anime-repo-url" placeholder="https://…/index.min.json" style="flex:1;max-width:460px">
-      <button class="btn small primary" id="anime-repo-add">Add</button></div>
-    <p class="faint small" style="margin-top:6px">No repository is added by default - add an index URL above. Only ticked (enabled) repositories serve extensions in Browse → Extensions. Community APKs are third-party code — install per-extension from Browse → Extensions.</p>`;
+  return `<div class="list">${rows || `<p class="faint" style="padding:10px">No anime repositories yet — add one below.</p>`}</div>`;
 }
 function bindAnimeRepoButtons(root) {
   // Repo add/remove/toggle refreshes ONLY the repos host in Settings
@@ -5164,10 +5149,6 @@ function bindLnButtons(root) {
   on("#set-ln-stop", "click", "ln-stop", async () => { await invoke("ln_server_stop"); });
   on("#set-ln-restart", "click", "ln-restart", async () => { await invoke("ln_server_restart"); });
   on("#set-player-install", "click", "player-install", async () => { await invoke("player_install"); toast("Installing the anime player…"); });
-  on("#set-eng-install", "click", "eng-install", async () => { try { await invoke("server_install"); toast("Setting up the extension server…"); } catch (e) { toast(String(e), { err: true }); } });
-  on("#set-eng-start", "click", "eng-start", async () => { try { await invoke("server_start"); } catch (e) { toast(String(e), { err: true }); } });
-  on("#set-eng-stop", "click", "eng-stop", async () => { try { await invoke("server_stop"); } catch (e) { toast(String(e), { err: true }); } });
-  on("#set-eng-restart", "click", "eng-restart", async () => { await invoke("server_restart"); });
   on("#set-eng-webview", "change", "eng-webview", async (e) => {
     await invoke("set_engine_webview", { on: e.target.checked }).catch(() => {});
     if (S.engine) S.engine.webviewOn = e.target.checked;
@@ -5338,7 +5319,29 @@ function bindSettings(root) {
   });
   bindServerButtons(root);
   bindLnButtons(root);
-  $("#set-repos", root)?.addEventListener("click", async (e) => {
+  // Extension repositories lazy-load on first open (spinner while the
+  // server-backed lists fetch); the add-URL forms stay at the section bottom.
+  $("#set-repos-toggle", root)?.addEventListener("click", async () => {
+    const wrap = $("#set-repos-wrap", root), tbtn = $("#set-repos-toggle", root);
+    if (!wrap || !tbtn) return;
+    const opening = wrap.hidden;
+    wrap.hidden = !opening;
+    tbtn.setAttribute("aria-expanded", String(opening));
+    tbtn.textContent = opening ? "Hide" : "Show";
+    if (opening && !wrap.dataset.loaded) {
+      wrap.dataset.loaded = "1";
+      try {
+        await Promise.all([loadStores(), loadLnRepos(), loadAnimeRepos()]);
+        const r1 = $("#set-repos", root); if (r1) r1.innerHTML = reposHtml();
+        const r2 = $("#set-ln-repos", root); if (r2) r2.innerHTML = lnReposHtml();
+        const r3 = $("#set-anime-repos", root); if (r3) r3.innerHTML = animeReposHtml();
+        bindLnRepoButtons(root);
+        bindAnimeRepoButtons(root);
+      } catch (e) { toast(String(e), { err: true }); }
+      $("#set-repos-spin", root)?.remove();
+    }
+  });
+  $("#set-sec-server", root)?.addEventListener("click", async (e) => {
     const del = e.target.closest("[data-store-del]");
     if (del) {
       try { await invoke("remove_store", { url: del.dataset.storeDel }); toast("Repository removed"); }
@@ -5386,13 +5389,7 @@ function bindSettings(root) {
     if (u) u.disabled = !e.target.checked;
   });
   $("#set-autodl-unread", root)?.addEventListener("change", (e) => set("auto_dl_unread_only", e.target.checked ? "1" : "0"));
-  $("#set-import", root)?.addEventListener("click", async () => {
-    S.importing = true; updateImportProgressUi();
-    const btn = $("#set-import", root); if (btn) btn.disabled = true;
-    try { toast(await invoke("import_downloaded")); } catch (e) { toast(String(e), { err: true }); }
-    S.importing = false; updateImportProgressUi();
-    if (btn) btn.disabled = false;
-  });
+
   bindCastButtons(root);
   bindSettingsTail(root, set);
 }
@@ -5802,7 +5799,9 @@ function bindSettingsTail(root, set) {
   $("#set-lib-meta", root)?.addEventListener("click", async (e) => {
     const btn = e.currentTarget;
     btn.disabled = true; btn.textContent = "Refreshing…";
+    S.importing = true; updateImportProgressUi();
     try { toast(await invoke("refresh_library_meta")); } catch (err) { toast(String(err), { err: true }); }
+    S.importing = false; updateImportProgressUi();
     btn.disabled = false; btn.innerHTML = `${icon("refresh")} Refresh metadata & covers`;
   });
   $("#set-lib-cats", root)?.addEventListener("click", () => openCategoriesModal());
@@ -6143,18 +6142,7 @@ async function boot() {
         setBody.innerHTML = serverSettingsHtml(v || {}, S.settings);
         bindServerButtons($("#view-settings"));
       }
-      // The anime "engine" is this same Suwayomi server: its card must track
-      // server-changed too, or Start/Stop appear to do nothing (S.engine was
-      // only ever populated once at boot).
-      const engBody = $("#set-eng-body");
-      if (engBody) {
-        const cur = S.engine || {};
-        if (cur.state !== v?.state || cur.message !== v?.message || Math.round((cur.frac || 0) * 100) !== Math.round((v?.frac || 0) * 100) || cur.installed !== v?.installed) {
-          S.engine = { ...cur, state: v?.state, message: v?.message || "", frac: v?.frac || 0, installed: !!v?.installed };
-          engBody.innerHTML = engSettingsHtml(S.engine);
-          bindLnButtons($("#view-settings"));
-        }
-      }
+
     }
     bindServerBanner();
   });

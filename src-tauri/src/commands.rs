@@ -736,7 +736,8 @@ pub async fn get_episode_streams(state: State<'_, Arc<S>>, manga_id: i64, chapte
         if !src.is_video() {
             anyhow::bail!("not an anime series");
         }
-        let hosters = src.hosters(&m.key, &ch.key)?;
+        st.ensure_server_running()?;
+        let hosters = src.hosters(&m.key, &ch.key).context("couldn't reach the extension server — is it running? (Settings → Extension servers)")?;
         Ok(serde_json::json!({
             "hosters": hosters.iter().map(hoster_json).collect::<Vec<_>>(),
             "downloaded": false,
@@ -1455,10 +1456,36 @@ pub async fn refresh_library_meta(state: State<'_, Arc<S>>) -> CmdResult<String>
                 None => failed += 1,
             }
         }
+        // Importing already-downloaded files rides along with the refresh
+        // (the standalone Import button is gone), then the cover cache is
+        // pruned to library covers only.
+        let import_note: String;
+        match import_downloaded_blocking(&st) {
+            Ok(msg) => {
+                let db = st.db();
+                for m in db.all_manga() {
+                    let Some(dir) = st.manga_dl_dir(&m) else { continue };
+                    let chs = db.chapters(m.id);
+                    let list: Vec<(i64, String, String)> = chs
+                        .iter()
+                        .map(|c| (c.id, c.scanlator.clone(), c.name.clone()))
+                        .collect();
+                    let on_disk = downloads::downloaded_set(&dir, &list);
+                    for c in chs {
+                        if on_disk.contains(&c.id) && db.sync_dl_ts(m.id, c.id).is_none() {
+                            db.sync_mark_downloaded(c.id, true);
+                        }
+                    }
+                }
+                import_note = format!("; {msg}");
+            }
+            Err(e) => import_note = format!("; import failed: {e}"),
+        }
+        crate::covers::prune(&st.db().library_cover_urls());
         Ok(if failed == 0 {
-            format!("Refreshed {ok} titles")
+            format!("Refreshed {ok} titles{import_note}")
         } else {
-            format!("Refreshed {ok} of {} titles ({failed} failed — offline or source error)", ok + failed)
+            format!("Refreshed {ok} of {} titles ({failed} failed — offline or source error){import_note}", ok + failed)
         })
     })
     .await
@@ -2886,7 +2913,8 @@ fn resolve_episode_video(
     if !src.is_video() {
         anyhow::bail!("not an anime series");
     }
-    let hosters = src.hosters(&m.key, &ch.key)?;
+    st.ensure_server_running()?;
+    let hosters = src.hosters(&m.key, &ch.key).context("couldn't reach the extension server — is it running? (Settings → Extension servers)")?;
     let mut candidates: Vec<&crate::source::HosterEntry> = hosters.iter().collect();
     if let Some(name) = hoster_name.filter(|s| !s.trim().is_empty()) {
         candidates.sort_by_key(|h| if h.name == name { 0 } else { 1 });
@@ -3819,19 +3847,19 @@ pub fn open_url(url: &str) -> std::io::Result<()> {
 
 /// Extracts the encoded target URL from a full request URI
 /// (`tachipi://img/<enc>`, `http://tachipi.localhost/img/<enc>`, ...).
-pub fn serve_image(uri: String) -> Result<(Vec<u8>, &'static str), String> {
+pub fn serve_image(uri: String, state: Option<&AppState>) -> Result<(Vec<u8>, &'static str), String> {
     let raw = uri
         .split_once("/img/")
         .map(|(_, rest)| rest)
         .or_else(|| uri.strip_prefix("tachipi://img/"))
         .ok_or("bad image uri")?;
-    serve_image_path(raw)
+    serve_image_path(raw, state)
 }
 
 /// Serves cover/page bytes for the percent-encoded target URL taken from the
 /// `/img/<encoded>` path segment: local `file:`/`cbz:` pages via the downloads
 /// helpers, remote covers through the on-disk cover cache (same as egui).
-pub fn serve_image_path(encoded: &str) -> Result<(Vec<u8>, &'static str), String> {
+pub fn serve_image_path(encoded: &str, state: Option<&AppState>) -> Result<(Vec<u8>, &'static str), String> {
     let url = {
         let d = percent_decode(encoded);
         // double-encoded payloads (e.g. %252F) — decode until stable, max 3x
@@ -3857,7 +3885,10 @@ pub fn serve_image_path(encoded: &str) -> Result<(Vec<u8>, &'static str), String
             .bytes()
             .map_err(|e| e.to_string())?
             .to_vec();
-        if !b.is_empty() {
+        // Only library covers are cached: browse/search covers and reader
+        // page images (same proxy) must not fill the cover cache forever.
+        let keep = state.map(|st| st.db().cover_in_library(&url)).unwrap_or(false);
+        if !b.is_empty() && keep {
             covers::write(&url, &b);
         }
         b

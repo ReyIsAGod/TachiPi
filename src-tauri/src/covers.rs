@@ -62,6 +62,21 @@ pub fn clear() {
     let _ = fs::remove_dir_all(dir());
 }
 
+/// Deletes cached files whose URL hash is not in `keep` (the library's
+/// cover URLs). The proxy no longer caches non-library images, so this
+/// only sweeps up files cached before that gate existed.
+pub fn prune(keep: &std::collections::HashSet<String>) {
+    let keep_files: std::collections::HashSet<String> =
+        keep.iter().map(|u| format!("{:016x}.img", fnv(u))).collect();
+    let Ok(rd) = fs::read_dir(dir()) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.ends_with(".img") && !keep_files.contains(&name) {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

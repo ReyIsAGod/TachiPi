@@ -554,6 +554,32 @@ impl Db {
             .unwrap_or_default()
     }
 
+    /// Is this cover URL one of the library's covers? The image proxy
+    /// uses it to keep non-library covers (and reader page images, which
+    /// share the proxy) out of the on-disk cover cache.
+    pub fn cover_in_library(&self, url: &str) -> bool {
+        self.0
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM manga WHERE cover=?1)",
+                [url],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|v| v != 0)
+            .unwrap_or(false)
+    }
+
+    pub fn library_cover_urls(&self) -> std::collections::HashSet<String> {
+        let Ok(mut st) = self
+            .0
+            .prepare("SELECT cover FROM manga WHERE cover IS NOT NULL AND cover<>''")
+        else {
+            return std::collections::HashSet::new();
+        };
+        st.query_map([], |r| r.get::<_, String>(0))
+            .map(|it| it.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
+    }
+
     pub fn add_user_store(&self, url: &str) {
         let u = url.trim();
         if !u.is_empty() {
@@ -1517,8 +1543,9 @@ impl Db {
     pub fn add_ln_repository(&self, url: &str) {
         let u = url.trim();
         if !u.is_empty() {
+            // Re-adding a known repository turns it back on.
             let _ = self.0.execute(
-                "INSERT INTO ln_repositories(url,enabled,added_at) VALUES(?,1,?) ON CONFLICT(url) DO NOTHING",
+                "INSERT INTO ln_repositories(url,enabled,added_at) VALUES(?,1,?) ON CONFLICT(url) DO UPDATE SET enabled=1",
                 params![u, now()],
             );
         }
@@ -1597,8 +1624,9 @@ impl Db {
     pub fn add_anime_repository(&self, url: &str) {
         let u = url.trim();
         if !u.is_empty() {
+            // Re-adding a known repository turns it back on.
             let _ = self.0.execute(
-                "INSERT INTO anime_repositories(url,enabled,added_at) VALUES(?,1,?) ON CONFLICT(url) DO NOTHING",
+                "INSERT INTO anime_repositories(url,enabled,added_at) VALUES(?,1,?) ON CONFLICT(url) DO UPDATE SET enabled=1",
                 params![u, now()],
             );
         }
