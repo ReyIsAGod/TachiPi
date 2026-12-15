@@ -3615,6 +3615,10 @@ async function closeReader() {
     try { await invoke("player_toggle_fullscreen"); } catch {}
   }
   if (wasAnime) {
+    // Webvideo: stop the <video> element explicitly (removing it from the
+    // DOM on the next render is not guaranteed to pause every engine).
+    const pv0 = $("#pl-video");
+    if (pv0) { try { pv0.pause(); pv0.removeAttribute("src"); pv0.load(); } catch {} }
     // Hide the embedded video surface first so it never lingers over the
     // next view if the reader is reopened as manga/novel.
     if (inTauri()) await invoke("player_layout", { x: 0, y: 0, w: 0, h: 0, scale: 1, visible: false }).catch(() => {});
@@ -4075,6 +4079,184 @@ function playerTrackLabel(t, kind) {
   const name = t.title || t.lang || `${kind} ${t.id}`;
   return t.lang && t.title ? `${name} (${esc(t.lang)})` : name;
 }
+/* Webvideo backend (macOS AVPlayer / Linux GStreamer): playback runs in a
+   plain <video> element (no controls attribute — the HTML chrome is the
+   only player UI, exactly like the mpv path on Windows). The backend
+   pushes a `player-media` event (loopback-proxy src + subtitle tracks);
+   these helpers drive the element directly instead of the Tauri player
+   commands, which are no-ops for this backend. */
+function isWebVideoPlayer() {
+  const b = S.player?.backend;
+  return !!b && b !== "mpv";
+}
+function plVideoEl() { return document.querySelector("#pl-video"); }
+function plTogglePause() {
+  if (isWebVideoPlayer()) {
+    const v = plVideoEl();
+    if (v) { if (v.paused) v.play().catch(() => {}); else v.pause(); }
+    return Promise.resolve();
+  }
+  return invoke("player_pause");
+}
+function plSeek(secs) {
+  secs = Math.max(0, Number(secs) || 0);
+  if (isWebVideoPlayer()) {
+    const v = plVideoEl();
+    if (v) { try { v.currentTime = secs; } catch {} }
+    return Promise.resolve();
+  }
+  return invoke("player_seek", { secs });
+}
+function plSetVolume(vol) {
+  const v130 = Math.max(0, Math.min(130, Number(vol) || 0));
+  if (isWebVideoPlayer()) {
+    const v = plVideoEl();
+    if (v) v.volume = Math.min(1, v130 / 130);
+    return Promise.resolve();
+  }
+  return invoke("player_set_volume", { volume: v130 });
+}
+function plSetSpeed(speed) {
+  if (isWebVideoPlayer()) {
+    const v = plVideoEl();
+    if (v) v.playbackRate = speed;
+    return Promise.resolve();
+  }
+  return invoke("player_set_speed", { speed });
+}
+function plSetTrack(kind, id) {
+  if (isWebVideoPlayer()) {
+    applyWebVideoTrack(kind, id);
+    return Promise.resolve();
+  }
+  return invoke("player_set_track", { kind, trackId: id });
+}
+function webVideoSubMap(v) {
+  // Synthetic track ids: 1001.. external <track> files (payload order),
+  // 2001.. tracks embedded in the stream, 3001.. embedded audio tracks.
+  const ext = new Set((v._plExtTracks || []).map((t) => t.track).filter(Boolean));
+  const embedded = [];
+  for (let i = 0; i < v.textTracks.length; i++) {
+    const t = v.textTracks[i];
+    if (!ext.has(t)) embedded.push(t);
+  }
+  const map = new Map();
+  (v._plExtTracks || []).forEach((e, i) => { if (e.track) map.set(1001 + i, e.track); });
+  embedded.forEach((t, i) => map.set(2001 + i, t));
+  return map;
+}
+function applyWebVideoTrack(kind, id) {
+  const rd = S.reader; const v = plVideoEl();
+  if (!v || !rd) return;
+  rd.playerState = rd.playerState || {};
+  if (kind === "sub") {
+    const map = webVideoSubMap(v);
+    const chosen = id >= 0 ? map.get(Number(id)) : null;
+    for (const t of v.textTracks) { try { t.mode = (t === chosen) ? "showing" : "disabled"; } catch {} }
+    rd.playerState.sid = chosen ? Number(id) : -1;
+  } else if (kind === "audio" && v.audioTracks) {
+    const idx = Number(id) - 3001;
+    for (let i = 0; i < v.audioTracks.length; i++) v.audioTracks[i].enabled = (i === idx);
+    rd.playerState.aid = Number(id);
+  }
+  rebuildWebVideoTrackList(rd, v);
+  patchPlayerChrome(rd);
+}
+function rebuildWebVideoTrackList(rd, v) {
+  const list = [];
+  let embeddedCount = 0;
+  for (let i = 0; i < v.textTracks.length; i++) {
+    const t = v.textTracks[i];
+    const extIdx = (v._plExtTracks || []).findIndex((e) => e.track === t);
+    if (extIdx >= 0) {
+      const meta = v._plExtTracks[extIdx] || {};
+      list.push({ id: 1001 + extIdx, type: "sub", lang: meta.lang || t.language || "", title: meta.label || t.label || "", selected: t.mode === "showing" });
+    } else {
+      list.push({ id: 2001 + embeddedCount++, type: "sub", lang: t.language || "", title: t.label || t.language || "", selected: t.mode === "showing" });
+    }
+  }
+  if (v.audioTracks) for (let i = 0; i < v.audioTracks.length; i++) {
+    const t = v.audioTracks[i];
+    list.push({ id: 3001 + i, type: "audio", lang: t.language || "", title: t.label || "", selected: !!t.enabled });
+  }
+  rd.playerState = { ...(rd.playerState || {}), trackList: list };
+}
+function bindWebVideoEvents(v) {
+  if (v._plBound) return;
+  v._plBound = true;
+  const rdNow = () => { const r = S.reader; return r && r.kind === "anime" ? r : null; };
+  const savePos = (rd, ended) => {
+    const ch = rd.chapters[rd.idx];
+    if (!ch) return;
+    invoke("set_episode_progress", { chapterId: ch.id, secs: Math.floor(Number(v.currentTime) || 0), durationSecs: Math.floor(Number(v.duration) || Number(rd.playerState?.duration) || 0), ended: !!ended, mangaId: rd.mangaId }).catch(() => {});
+  };
+  v.addEventListener("loadedmetadata", () => {
+    const rd = rdNow(); if (!rd) return;
+    rd.playerState = { ...(rd.playerState || {}), duration: v.duration || 0 };
+    const target = Number(v._plSeekTarget) || 0;
+    if (target > 0.5) { try { v.currentTime = target; } catch {} }
+    v._plSeekTarget = 0;
+    rebuildWebVideoTrackList(rd, v);
+    patchPlayerChrome(rd);
+  });
+  v.addEventListener("durationchange", () => { const rd = rdNow(); if (rd) { rd.playerState = { ...(rd.playerState || {}), duration: v.duration || 0 }; patchPlayerChrome(rd); } });
+  v.addEventListener("timeupdate", () => {
+    const rd = rdNow(); if (!rd) return;
+    const pos = v.currentTime || 0;
+    rd.playerState = { ...(rd.playerState || {}), timePos: pos };
+    const nowSecs = Math.floor(pos);
+    if (rd._plLastSaved == null || Math.abs(nowSecs - rd._plLastSaved) >= 2) { rd._plLastSaved = nowSecs; savePos(rd, false); }
+    patchPlayerChrome(rd);
+  });
+  v.addEventListener("play", () => { const rd = rdNow(); if (rd) { rd.playerState = { ...(rd.playerState || {}), paused: false }; patchPlayerChrome(rd); } });
+  v.addEventListener("pause", () => { const rd = rdNow(); if (rd) { rd.playerState = { ...(rd.playerState || {}), paused: true, timePos: v.currentTime || 0 }; savePos(rd, false); patchPlayerChrome(rd); } });
+  v.addEventListener("seeked", () => { const rd = rdNow(); if (rd) { rd.playerState = { ...(rd.playerState || {}), timePos: v.currentTime || 0 }; savePos(rd, false); patchPlayerChrome(rd); } });
+  v.addEventListener("volumechange", () => { const rd = rdNow(); if (rd) { rd.playerState = { ...(rd.playerState || {}), volume: Math.round(v.volume * 130) }; patchPlayerChrome(rd); } });
+  v.addEventListener("ratechange", () => { const rd = rdNow(); if (rd) { rd.playerState = { ...(rd.playerState || {}), speed: v.playbackRate || 1 }; patchPlayerChrome(rd); } });
+  v.addEventListener("ended", () => { const rd = rdNow(); if (rd) { rd.playerState = { ...(rd.playerState || {}), ended: true, paused: true }; savePos(rd, true); patchPlayerChrome(rd); } });
+  v.addEventListener("error", () => {
+    const rd = rdNow();
+    if (!rd || !v.src || v._plErrShown) return;
+    v._plErrShown = true;
+    rd.error = "Could not play this video — the system media engine (AVPlayer/GStreamer) does not support this stream's container or codec.";
+    rd.loading = false;
+    renderReader();
+  });
+  if (v.textTracks) v.textTracks.addEventListener("change", () => { const rd = rdNow(); if (rd) { rebuildWebVideoTrackList(rd, v); patchPlayerChrome(rd); } });
+  if (v.audioTracks) v.audioTracks.addEventListener("change", () => { const rd = rdNow(); if (rd) { rebuildWebVideoTrackList(rd, v); patchPlayerChrome(rd); } });
+  v.addEventListener("dblclick", () => { const rd = rdNow(); if (rd) togglePlayerFullscreen(rd); });
+}
+function syncWebVideo(rd) {
+  if (!isWebVideoPlayer() || !rd || rd.kind !== "anime") return;
+  const media = rd._plMedia;
+  const v = plVideoEl();
+  if (!media || !v) return;
+  const seq = String(rd._plMediaSeq || 0);
+  if (v.dataset.plSeq === seq) return;
+  const fresh = rd._plMediaAppliedSeq !== rd._plMediaSeq;
+  const seekTarget = fresh ? (Number(media.startSecs) || 0) : (Number(rd.playerState?.timePos) || 0);
+  v.querySelectorAll("track").forEach((t) => t.remove());
+  v._plExtTracks = [];
+  for (const s of media.subTracks || []) {
+    const tr = document.createElement("track");
+    tr.kind = "subtitles";
+    tr.label = s.label || "Subtitle";
+    tr.srclang = s.lang || "und";
+    tr.src = s.url;
+    v.appendChild(tr);
+    v._plExtTracks.push({ track: tr.track || null, label: s.label || "", lang: s.lang || "" });
+  }
+  v.dataset.plSeq = seq;
+  rd._plMediaAppliedSeq = rd._plMediaSeq;
+  v._plSeekTarget = seekTarget;
+  v._plErrShown = false;
+  bindWebVideoEvents(v);
+  v.removeAttribute("src");
+  v.src = media.src;
+  v.load();
+  const pr = v.play();
+  if (pr && pr.catch) pr.catch(() => {});
+}
 function fmtPlayerSpeed(speed) {
   const s = Number(speed);
   if (!Number.isFinite(s) || s <= 0) return "1×";
@@ -4136,13 +4318,13 @@ function openPlayerSettingsMenu(anchor, rd) {
   }));
   pop.querySelectorAll("[data-player-track]").forEach((b) => b.addEventListener("click", async () => {
     closePlayerSettingsPop();
-    await invoke("player_set_track", { kind: b.dataset.playerTrack, trackId: +b.dataset.trackId }).catch((err) => toast(String(err), { err: true }));
+    await plSetTrack(b.dataset.playerTrack, +b.dataset.trackId).catch((err) => toast(String(err), { err: true }));
   }));
   pop.querySelectorAll("[data-player-speed]").forEach((b) => b.addEventListener("click", async () => {
     const speed = Number(b.dataset.playerSpeed);
     closePlayerSettingsPop();
     rd.playerState = { ...(rd.playerState || {}), speed };
-    await invoke("player_set_speed", { speed }).catch((err) => toast(String(err), { err: true }));
+    await plSetSpeed(speed).catch((err) => toast(String(err), { err: true }));
   }));
 }
 function patchPlayerChrome(rd) {
@@ -4180,7 +4362,7 @@ function patchPlayerChrome(rd) {
     b.className = "btn small primary"; b.id = "pl-skip";
     b.title = `Skip to ${fmtSecs(activeTs.end)}`;
     b.innerHTML = `Skip ${esc(activeTs.name || activeTs.kind || "segment")} ${icon("skipNext")}`;
-    b.addEventListener("click", () => invoke("player_seek", { secs: Number(activeTs.end || 0) }).catch(() => {}));
+    b.addEventListener("click", () => plSeek(Number(activeTs.end || 0)).catch(() => {}));
     $(".player-chrome")?.before(b);
   }
   // Fullscreen slim bar: patch in place too (never a full re-render).
@@ -4293,7 +4475,7 @@ function fsBarHtml(rd, ps, ch, pos, dur, pct) {
 function bindFsBar(root, rd) {
   $("#fs-back", root)?.addEventListener("click", () => closeReader());
   $("#fs-exit", root)?.addEventListener("click", () => togglePlayerFullscreen(rd));
-  $("#fs-playpause", root)?.addEventListener("click", async () => { await invoke("player_pause").catch((e) => toast(String(e), { err: true })); wakeFsBar(); });
+  $("#fs-playpause", root)?.addEventListener("click", async () => { await plTogglePause().catch((e) => toast(String(e), { err: true })); wakeFsBar(); });
   $("#fs-prevch", root)?.addEventListener("click", () => { gotoChapter(rd.idx + 1, false); wakeFsBar(); });
   $("#fs-nextch", root)?.addEventListener("click", () => { gotoChapter(rd.idx - 1, false); wakeFsBar(); });
   const curFsPos = () => {
@@ -4302,12 +4484,12 @@ function bindFsBar(root, rd) {
     if (Number.isFinite(fromSlider)) return fromSlider;
     return Number(rd.playerState?.timePos ?? 0) || 0;
   };
-  $("#fs-back10", root)?.addEventListener("click", async () => { await invoke("player_seek", { secs: Math.max(0, curFsPos() - 10) }).catch(() => {}); wakeFsBar(); });
-  $("#fs-fwd10", root)?.addEventListener("click", async () => { await invoke("player_seek", { secs: curFsPos() + 10 }).catch(() => {}); wakeFsBar(); });
+  $("#fs-back10", root)?.addEventListener("click", async () => { await plSeek(Math.max(0, curFsPos() - 10)).catch(() => {}); wakeFsBar(); });
+  $("#fs-fwd10", root)?.addEventListener("click", async () => { await plSeek(curFsPos() + 10).catch(() => {}); wakeFsBar(); });
   $("#fs-settings", root)?.addEventListener("click", (e) => { openPlayerSettingsMenu(e.currentTarget, rd); wakeFsBar(); });
   const volEl = $("#fs-vol", root);
-  volEl?.addEventListener("input", (e) => { rd._plVolHold = +e.target.value; invoke("player_set_volume", { volume: +e.target.value }).catch(() => {}); wakeFsBar(); });
-  volEl?.addEventListener("change", async (e) => { rd._plVolHold = null; await invoke("player_set_volume", { volume: +e.target.value }).catch(() => {}); wakeFsBar(); });
+  volEl?.addEventListener("input", (e) => { rd._plVolHold = +e.target.value; plSetVolume(+e.target.value).catch(() => {}); wakeFsBar(); });
+  volEl?.addEventListener("change", async (e) => { rd._plVolHold = null; await plSetVolume(+e.target.value).catch(() => {}); wakeFsBar(); });
   const seekEl = $("#fs-seek", root);
   bindSeekThumb(seekEl);
   seekEl?.addEventListener("input", (e) => {
@@ -4316,7 +4498,7 @@ function bindFsBar(root, rd) {
     $$(".player-time").forEach((el) => { el.textContent = `${fmtSecs(+e.target.value)}${dur > 0 ? ` / ${fmtSecs(dur)}` : ""}`; });
     wakeFsBar();
   });
-  seekEl?.addEventListener("change", async (e) => { rd._plSeekHold = null; await invoke("player_seek", { secs: +e.target.value }).catch(() => {}); wakeFsBar(); });
+  seekEl?.addEventListener("change", async (e) => { rd._plSeekHold = null; await plSeek(+e.target.value).catch(() => {}); wakeFsBar(); });
   wakeFsBar();
 }
 function renderPlayerReader(root, rd) {
@@ -4324,6 +4506,10 @@ function renderPlayerReader(root, rd) {
   const ch = rd.chapters[rd.idx] || {};
   const canPrev = rd.idx + 1 < rd.chapters.length;
   const canNext = rd.idx > 0;
+  // Webvideo: pause the outgoing <video> before its DOM is replaced (and
+  // capture its position, so a re-render resumes where it left off).
+  const oldV = $("#pl-video");
+  if (oldV) { try { if (Number.isFinite(oldV.currentTime)) rd.playerState = { ...(rd.playerState || {}), timePos: oldV.currentTime }; oldV.pause(); } catch {} }
   const ps = rd.playerState || {};
   const pos = Number(ps.timePos ?? ch.progressSecs ?? 0);
   const dur = Number(ps.duration ?? ch.durationSecs ?? 0);
@@ -4353,7 +4539,7 @@ function renderPlayerReader(root, rd) {
             ${installed ? `<button class="btn" id="rd-retry">${icon("refresh")} Retry</button>` : `<button class="btn primary" id="rd-player-install">${icon("download")} Install player</button>`}</div>`
         : rd.loading
           ? `<div class="reader-loading"><span class="spinner lg"></span><span>Starting player…</span></div>`
-          : `<div class="player-host" id="player-host"></div>
+          : `<div class="player-host" id="player-host">${isWebVideoPlayer() ? `<video id="pl-video" playsinline preload="auto"></video>` : ""}</div>
              ${skipHtml}
              <div class="player-chrome">
                <button class="btn small" id="pl-playpause" data-paused="${!!ps.paused}" title="Play / pause (Space)">${icon(ps.paused ? "play" : "pause")} ${ps.paused ? "Play" : "Pause"}</button>
@@ -4381,9 +4567,9 @@ function renderPlayerReader(root, rd) {
     if (Number.isFinite(fromSlider)) return fromSlider;
     return Number(rd.playerState?.timePos ?? 0) || 0;
   };
-  $("#pl-playpause", root)?.addEventListener("click", async () => { await invoke("player_pause").catch((e) => toast(String(e), { err: true })); });
-  $("#pl-back10", root)?.addEventListener("click", async () => { await invoke("player_seek", { secs: Math.max(0, curPos() - 10) }).catch(() => {}); });
-  $("#pl-fwd10", root)?.addEventListener("click", async () => { await invoke("player_seek", { secs: curPos() + 10 }).catch(() => {}); });
+  $("#pl-playpause", root)?.addEventListener("click", async () => { await plTogglePause().catch((e) => toast(String(e), { err: true })); });
+  $("#pl-back10", root)?.addEventListener("click", async () => { await plSeek(Math.max(0, curPos() - 10)).catch(() => {}); });
+  $("#pl-fwd10", root)?.addEventListener("click", async () => { await plSeek(curPos() + 10).catch(() => {}); });
   const seekEl = $("#pl-seek", root);
   bindSeekThumb(seekEl);
   seekEl?.addEventListener("input", (e) => {
@@ -4391,10 +4577,10 @@ function renderPlayerReader(root, rd) {
     const label = fmtSecs(+e.target.value) + (dur > 0 ? ` / ${fmtSecs(dur)}` : "");
     $$(".player-time").forEach((el) => { el.textContent = label; });
   });
-  seekEl?.addEventListener("change", async (e) => { rd._plSeekHold = null; await invoke("player_seek", { secs: +e.target.value }).catch(() => {}); });
+  seekEl?.addEventListener("change", async (e) => { rd._plSeekHold = null; await plSeek(+e.target.value).catch(() => {}); });
   const volEl = $("#pl-vol", root);
-  volEl?.addEventListener("input", (e) => { rd._plVolHold = +e.target.value; invoke("player_set_volume", { volume: +e.target.value }).catch(() => {}); });
-  volEl?.addEventListener("change", async (e) => { rd._plVolHold = null; await invoke("player_set_volume", { volume: +e.target.value }).catch(() => {}); });
+  volEl?.addEventListener("input", (e) => { rd._plVolHold = +e.target.value; plSetVolume(+e.target.value).catch(() => {}); });
+  volEl?.addEventListener("change", async (e) => { rd._plVolHold = null; await plSetVolume(+e.target.value).catch(() => {}); });
   $("#pl-fullscreen", root)?.addEventListener("click", () => togglePlayerFullscreen(rd));
   $("#pl-settings", root)?.addEventListener("click", (e) => openPlayerSettingsMenu(e.currentTarget, rd));
   bindFsBar(root, rd);
@@ -4407,12 +4593,15 @@ function renderPlayerReader(root, rd) {
   if (rd._plVolHold != null && volEl && document.activeElement !== volEl) volEl.value = rd._plVolHold;
 
   $("#pl-skip", root)?.addEventListener("click", async () => {
-    if (activeTs) await invoke("player_seek", { secs: Number(activeTs.end || 0) }).catch(() => {});
+    if (activeTs) await plSeek(Number(activeTs.end || 0)).catch(() => {});
   });
   // Position the native embedded-video window over #player-host (and keep
   // it tracking on window resizes). rAF: rect is valid after layout.
   bindPlayerLayout();
   requestAnimationFrame(() => syncPlayerLayout());
+  // Webvideo: (re)attach the pending player-media payload to the fresh
+  // <video> element (a no-op for the mpv backend / when already applied).
+  syncWebVideo(rd);
 }
 
 // (tracker tokens are rendered in Settings; see TRACKER_SVCS below)
@@ -4783,7 +4972,7 @@ async function renderSettings() {
       <p class="hint">Light-novel plugins (LNReader JavaScript) run in a small Node sidecar this app downloads and manages — nothing is bundled in the installer; click Install below to download it (~30 MB) once. Plugins are third-party code running locally; they only get network + storage access inside their own folder.</p>
       <div id="set-ln-body">${lnSettingsHtml(S.lnServer || {}, s)}</div>
       <div class="section-title" id="set-sec-anime" style="margin-top:26px">${icon("play")} Anime</div>
-      <p class="hint">Anime extensions are installed from Browse → Extensions and run on the managed extension server (the TachiPi fork, which hosts Aniyomi AnimeSource APKs). If you run your own upstream Suwayomi-Server instead, it is manga-only: installed anime sources wait (tagged “needs server”) until an anime-capable server is running. The mpv player and ffmpeg used for playback and episode downloads are downloaded on request below; nothing video-related is bundled.</p>
+      <p class="hint">Anime extensions are installed from Browse → Extensions and run on the managed extension server (the TachiPi fork, which hosts Aniyomi AnimeSource APKs). If you run your own upstream Suwayomi-Server instead, it is manga-only: installed anime sources wait (tagged “needs server”) until an anime-capable server is running. Playback uses mpv on Windows (downloaded below), AVPlayer on macOS and GStreamer on Linux (both built into the OS); ffmpeg for playback thumbnails and episode downloads is downloaded on request below; nothing video-related is bundled.</p>
       <div class="field"><label>WebView extractors</label><label class="chk"><input type="checkbox" id="set-eng-webview" ${S.engine?.webviewOn ? "checked" : ""}> Allow sources to use a WebView</label></div>
       <div id="set-player-body">${playerSettingsHtml(S.player || {})}</div>
       <div class="section-title" style="margin-top:26px">Extension repositories
@@ -5104,27 +5293,31 @@ function lnSettingsHtml(ln, s) {
 function playerSettingsHtml(pl) {
   const st = { notInstalled: "Not installed", installing: pl.message || "Installing…", ready: "Installed", failed: pl.message || "Failed" }[pl.state] || pl.state || "—";
   const color = pl.state === "ready" ? "var(--good)" : pl.state === "failed" ? "var(--bad)" : pl.state === "installing" ? "var(--warn)" : "var(--muted)";
-  const source = pl.source || "pinned mpv + ffmpeg, downloaded in-app";
+  const backend = pl.backend || "mpv";
+  const webvideo = backend !== "mpv";
+  const source = pl.source || (backend === "avplayer" ? "AVPlayer (built into macOS) · ffmpeg downloaded in-app" : backend === "gstreamer" ? "GStreamer (system media engine) · ffmpeg downloaded in-app" : "pinned mpv + ffmpeg, downloaded in-app");
   const hint = pl.installHint || "";
   const ua = (typeof navigator !== "undefined" && navigator.userAgent) || "";
   const isLinux = ua.includes("Linux");
   const isMac = ua.includes("Mac");
-  // canInstall comes from the backend (has_pinned_mpv): Windows, macOS and
-  // Linux x86_64/aarch64 all download the pinned mpv + ffmpeg bundle
-  // in-app, so every supported platform gets the same Install button.
+  // canInstall comes from the backend (has_pinned_player): Windows
+  // downloads the pinned mpv + ffmpeg bundle; macOS/Linux players are
+  // built into the OS/webview (AVPlayer/GStreamer), so their Install
+  // button fetches ffmpeg only. Either way every supported platform
+  // gets the same Install button.
   // (Fallback when the payload lacks the flag: show the button — the
   // backend is the authority and always sends it.)
   const canInstall = pl.canInstall !== undefined ? !!pl.canInstall : true;
   let btnHtml = "";
-  if (!pl.installed && pl.state !== "installing") {
+  if (!(webvideo ? pl.ffmpegInstalled : pl.installed) && pl.state !== "installing") {
     if (canInstall) {
       // Download sizes differ by payload (mpv zip + BtbN ffmpeg zip on
-      // Windows; mpv bundle/AppImage + ffmpeg on macOS/Linux).
-      const size = isMac ? "75" : isLinux ? "95" : "240";
+      // Windows; ffmpeg only on macOS/Linux — their players are built in).
+      const size = backend === "avplayer" ? "30" : backend === "gstreamer" ? "85" : isMac ? "75" : isLinux ? "95" : "240";
       btnHtml = `<button class="btn primary small" id="set-player-install">${icon("download")} Install player (about ${size} MB)</button>`
         + (hint ? ` <span class="faint small">${esc(hint)}</span>` : "");
     } else {
-      btnHtml = `<span class="faint small">${esc(hint || "mpv/ffmpeg not found - install with your package manager")}</span>`;
+      btnHtml = `<span class="faint small">${esc(hint || (webvideo ? "ffmpeg not found - install with your package manager" : "mpv/ffmpeg not found - install with your package manager"))}</span>`;
     }
   }
   return `<div class="field"><label>Player</label><span style="color:${color}">${esc(st)}</span>
@@ -5132,7 +5325,7 @@ function playerSettingsHtml(pl) {
     <div class="field"><label>Source</label><span class="faint small code">${esc(source)}</span></div>
     <div class="field"><label></label>
       ${btnHtml}
-      ${pl.state === "installing" ? `<span class="faint small">Downloading mpv + ffmpeg…</span>` : ""}
+      ${pl.state === "installing" ? `<span class="faint small">${webvideo ? "Downloading ffmpeg…" : "Downloading mpv + ffmpeg…"}</span>` : ""}
     </div>
     <div class="field"><label>Log file</label><span class="code">${esc(pl.logPath || "")}</span></div>`;
 }
@@ -6146,13 +6339,13 @@ async function boot() {
       // Modified chords are not player keys (Cmd/Ctrl+F/K/arrows must not
       // trigger pause/seek/fullscreen — on macOS those are app/OS chords).
       if (e.ctrlKey || e.metaKey || e.altKey) return;
-      const seekBy = (d) => invoke("player_seek", { secs: Math.max(0, (Number(rd.playerState?.timePos || 0) || 0) + d) }).catch(() => {});
-      if (e.key === " " || e.key.toLowerCase() === "k") { e.preventDefault(); invoke("player_pause").catch(() => {}); return; }
+      const seekBy = (d) => plSeek(Math.max(0, (Number(rd.playerState?.timePos || 0) || 0) + d)).catch(() => {});
+      if (e.key === " " || e.key.toLowerCase() === "k") { e.preventDefault(); plTogglePause().catch(() => {}); return; }
       if (e.key.toLowerCase() === "f") { e.preventDefault(); togglePlayerFullscreen(rd); return; }
       if (e.key === "ArrowLeft") { e.preventDefault(); seekBy(-10); return; }
       if (e.key === "ArrowRight") { e.preventDefault(); seekBy(10); return; }
-      if (e.key === "ArrowUp") { e.preventDefault(); invoke("player_set_volume", { volume: Math.min(130, (Number(rd.playerState?.volume ?? 100) || 100) + 10) }).catch(() => {}); return; }
-      if (e.key === "ArrowDown") { e.preventDefault(); invoke("player_set_volume", { volume: Math.max(0, (Number(rd.playerState?.volume ?? 100) || 100) - 10) }).catch(() => {}); return; }
+      if (e.key === "ArrowUp") { e.preventDefault(); plSetVolume(Math.min(130, (Number(rd.playerState?.volume ?? 100) || 100) + 10)).catch(() => {}); return; }
+      if (e.key === "ArrowDown") { e.preventDefault(); plSetVolume(Math.max(0, (Number(rd.playerState?.volume ?? 100) || 100) - 10)).catch(() => {}); return; }
       return;
     }
     if (rd.mode !== "paged") return;
@@ -6255,6 +6448,16 @@ async function boot() {
     if (imgEl && imgEl.complete) requestAnimationFrame(resend);
     else if (imgEl) { imgEl.addEventListener("load", () => requestAnimationFrame(resend), { once: true }); requestAnimationFrame(resend); }
     else resend();
+  });
+  // Webvideo (macOS AVPlayer / Linux GStreamer): the backend resolved the
+  // stream and registered it with the loopback proxy; point the <video>
+  // element at it (applying any pending payload the render then picks up).
+  await listen("player-media", (media) => {
+    const rd = S.reader;
+    if (!rd || rd.kind !== "anime" || !media?.src) return;
+    rd._plMedia = media;
+    rd._plMediaSeq = (rd._plMediaSeq || 0) + 1;
+    syncWebVideo(rd);
   });
   await listen("player-progress", (ev) => {
     // NEVER let an event-handler exception kill control bindings: bulkhead

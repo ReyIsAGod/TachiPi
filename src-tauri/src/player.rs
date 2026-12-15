@@ -1,17 +1,29 @@
-﻿//! Anime playback via a pinned mpv build downloaded ONLY through the
-//! in-app Install button (like Suwayomi/Syncthing — nothing bundled).
-//! Every supported platform downloads the same way: Windows the official
-//! x86_64 CI zip, macOS the official arm/intel CI zip, and Linux the pinned
-//! anylinux AppImage (mpv ships no upstream Linux binary). A system mpv on
-//! PATH is always accepted as a fallback, so package-manager users keep
-//! working. Windows embeds via `--wid` child HWND and Linux via `--wid`
-//! child X11 window (the app forces GTK's X11 backend when XWayland is
-//! available, so this also works inside Wayland sessions); macOS runs mpv
-//! as a borderless always-on-top window positioned over the player stage
-//! (the standalone mpv cocoa VO has no embedding API), as does Linux when
-//! no X11 display exists at all.
-//! Drive mpv with JSON IPC over a named pipe (Windows) / unix socket; emit
-//! `player-changed` events to the frontend.
+﻿//! Anime playback, per platform:
+//!
+//! - **Windows:** a pinned mpv build downloaded ONLY through the in-app
+//!   Install button (like Suwayomi/Syncthing — nothing bundled), embedded
+//!   via `--wid` into a child HWND and driven with JSON IPC over a named
+//!   pipe. A system mpv on PATH is accepted as a fallback.
+//! - **macOS:** AVPlayer — macOS's built-in media engine, reached through
+//!   the WKWebView `<video>` element (WebKit renders media with
+//!   AVFoundation). There is no player to download; the Install button
+//!   fetches the pinned ffmpeg instead (thumbnails/downloads).
+//! - **Linux:** GStreamer — the system media engine, reached through
+//!   WebKitGTK's `<video>` element (WebKitGTK renders media with a
+//!   GStreamer pipeline). Same ffmpeg-only install as macOS, and no X11
+//!   embedding dance: the video is a normal DOM element, so Wayland and
+//!   X11 sessions behave identically.
+//!
+//! The macOS/Linux ("webvideo") path serves every stream through a
+//! loopback HTTP proxy (`web_proxy` below) that attaches the source's
+//! request headers (which a `<video>` element cannot set itself),
+//! rewrites HLS playlists to proxy URLs, and converts SRT/ASS subtitle
+//! files to WebVTT. The frontend's HTML chrome is the only player UI on
+//! every platform — `<video>` never gets a `controls` attribute, and mpv
+//! is spawned `--osc=no` — so the UI is identical everywhere. Separate
+//! external *audio* files cannot be muxed into a `<video>` element and
+//! are ignored on the webvideo path (embedded audio/subtitle tracks of
+//! the stream itself still work via the element's text/audio tracks).
 use anyhow::{anyhow, Result};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -21,21 +33,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Pinned Windows mpv build (official `git-release` rolling tag). macOS
+/// and Linux no longer download mpv: they play through the system media
+/// engines (AVPlayer / GStreamer) — see `backend_for_os`.
 const MPV_SHA_WIN64: &str = "14db374263824eb7dd3a3e475750d70cb715f7b91c1f9005a882b6246fae3305";
-/// Pinned macOS mpv builds (same official `git-release` rolling tag; the
-/// macOS 15 variants run on every supported macOS, unlike the 26/27 builds).
-const MPV_SHA_MACOS_ARM: &str = "3173d657848a5039bb4f5e7f9370fbfbfe99063fdce5119e8005375b769c4165";
-const MPV_SHA_MACOS_INTEL: &str = "15e8dd668ee9a07edfd59b17a4897553c2e473b0eb9bb85940043b31dcbbcebd";
-/// Pinned Linux mpv AppImage (`pkgforge-dev/mpv-AppImage`, built by
-/// quick-sharun). The upstream mpv project publishes no Linux executable,
-/// so this is the portable build the in-app Install button downloads. The
-/// AppImage uses uruntime, which runs without FUSE (it extracts itself when
-/// FUSE/window mounting is unavailable), so it works on minimal desktops.
-const MPV_LINUX_TAG: &str = "v0.42.0@2026-12-11_1797008334";
-const MPV_LINUX_ASSET_X64: &str = "mpv-v0.42.0-anylinux-x86_64.AppImage";
-const MPV_LINUX_ASSET_ARM64: &str = "mpv-v0.42.0-anylinux-aarch64.AppImage";
-const MPV_SHA_LINUX_X64: &str = "837b501955a2717e58cdf1575b2e488badd0935f35abcfd98607d6b33df0cf36";
-const MPV_SHA_LINUX_ARM64: &str = "8092eab51eac974ca9adf3754123e746f113521780021e02163037da6dd8b1dd";
 /// Pinned ffmpeg (BtbN `latest` tag build; rolling — SHA verified at install).
 pub const FFMPEG_SHA_WIN64: &str = "57a5e49acc6388a2316baeef5ff964c9145e917c71cdc652802b2dec0038f5f0";
 pub const FFMPEG_ASSET_WIN64: &str = "ffmpeg-master-latest-win64-gpl.zip";
@@ -118,6 +119,45 @@ fn set(s: &Arc<Mutex<Status>>, v: Status) {
     *s.lock().unwrap() = v;
 }
 
+/// One upstream source registered with the webvideo loopback proxy.
+#[derive(Clone)]
+struct WebSource {
+    url: String,
+    headers: Vec<(String, String)>,
+    kind: WebSourceKind,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum WebSourceKind {
+    /// A playable stream/file URL (proxied byte-for-byte, HLS playlists rewritten).
+    Media,
+    /// A subtitle file (SRT/ASS converted to WebVTT on serve).
+    Subtitle,
+    /// A local file path (downloaded episode) served with Range support.
+    LocalFile,
+}
+
+#[derive(Clone)]
+struct WebNow {
+    url: String,
+    headers: Vec<(String, String)>,
+}
+
+/// Payload handed to the frontend (as the `player-media` event) after a
+/// webvideo open: what to put in the `<video>` element.
+#[derive(Clone)]
+pub struct WebOpenInfo {
+    pub src: String,
+    pub sub_tracks: Vec<WebSubTrack>,
+    pub start_secs: f64,
+}
+
+#[derive(Clone)]
+pub struct WebSubTrack {
+    pub url: String,
+    pub label: String,
+}
+
 pub struct PlayerManager {
     pub status: Arc<Mutex<Status>>,
     child: Arc<Mutex<Option<Child>>>,
@@ -167,6 +207,21 @@ pub struct PlayerManager {
     // Status-keyed + 10s-TTL binary-resolution caches (see mpv_binary).
     mpv_cache: Arc<Mutex<Option<(Status, Instant, Option<PathBuf>)>>>,
     ffmpeg_cache: Arc<Mutex<Option<(Status, Instant, Option<PathBuf>)>>>,
+    /// Webvideo (macOS/Linux) loopback-proxy registry: token -> upstream
+    /// source to fetch (with its request headers) on the element's behalf.
+    web_sources: Arc<Mutex<std::collections::HashMap<String, WebSource>>>,
+    /// Loopback proxy port (0 = not spawned yet; spawned lazily on the
+    /// first webvideo open).
+    web_proxy_port: Arc<Mutex<u16>>,
+    /// Current webvideo stream (url + headers) for ffmpeg thumbnails.
+    web_now: Arc<Mutex<Option<WebNow>>>,
+    /// Pending `player-media` payload for commands.rs to emit right after
+    /// a webvideo `open()` (src + subtitle tracks + start position).
+    web_pending: Arc<Mutex<Option<WebOpenInfo>>>,
+    /// Event sink registered by commands.rs on webvideo open (carries
+    /// `player-thumb` payloads produced by ffmpeg seek thumbnails).
+    event_sink: Arc<Mutex<Option<Arc<dyn Fn(serde_json::Value) + Send + Sync>>>>,
+    thumb_counter: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl PlayerManager {
@@ -190,6 +245,12 @@ impl PlayerManager {
             popup_hidden: Arc::new(AtomicBool::new(false)),
             mpv_cache: Arc::new(Mutex::new(None)),
             ffmpeg_cache: Arc::new(Mutex::new(None)),
+            web_sources: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            web_proxy_port: Arc::new(Mutex::new(0)),
+            web_now: Arc::new(Mutex::new(None)),
+            web_pending: Arc::new(Mutex::new(None)),
+            event_sink: Arc::new(Mutex::new(None)),
+            thumb_counter: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         };
         if m.installed() {
             *m.status.lock().unwrap() = Status::Ready;
@@ -222,8 +283,8 @@ impl PlayerManager {
     }
 
     /// mpv inside the managed player dir (the pinned download from the
-    /// in-app Install button). The macOS bundle keeps its Contents layout
-    /// so its Info.plist/icon survive (see `stage_macos_mpv_bundle`).
+    /// in-app Install button; Windows only — macOS/Linux use the system
+    /// media engines, so this is only consulted there).
     pub fn managed_mpv_binary(&self) -> Option<PathBuf> {
         let name = if cfg!(windows) { "mpv.exe" } else { "mpv" };
         let d = self.install_dir();
@@ -332,8 +393,28 @@ impl PlayerManager {
         }
         None
     }
+    /// Player backend for this OS: "mpv" (Windows), "avplayer" (macOS),
+    /// "gstreamer" (Linux). See `backend_for_os`.
+    pub fn backend(&self) -> &'static str {
+        backend_for_os(std::env::consts::OS)
+    }
+
+    /// Whether the player is ready to play: mpv present on Windows; the
+    /// system media engine (AVPlayer/GStreamer via the webview) needs no
+    /// install at all on macOS/Linux.
     pub fn installed(&self) -> bool {
-        self.mpv_binary().is_some()
+        if self.backend() == "mpv" {
+            self.mpv_binary().is_some()
+        } else {
+            true
+        }
+    }
+
+    /// Whether ffmpeg is available (managed download or system PATH). On
+    /// macOS/Linux the Install button fetches ffmpeg only, so the Settings
+    /// UI keys the button off this rather than `installed()`.
+    pub fn ffmpeg_installed(&self) -> bool {
+        self.ffmpeg_binary().is_some()
     }
 
     pub fn install(&self) {
@@ -379,6 +460,10 @@ impl PlayerManager {
         }
         #[cfg(not(unix))]
         let _ = old_ipc;
+        // Webvideo state: forget the current stream (the proxy registry
+        // itself is kept — tokens are per-open and the map stays tiny).
+        *self.web_now.lock().unwrap() = None;
+        *self.web_pending.lock().unwrap() = None;
         self.popup_hidden.store(false, Ordering::SeqCst);
         // NOTE: last_standalone is deliberately kept across stop_child (the
         // episode-switch path): open() reuses it as the standalone window's
@@ -448,6 +533,12 @@ impl PlayerManager {
     /// mpv instead, so the method is unreferenced there.
     #[cfg_attr(windows, allow(dead_code))]
     pub fn layout_standalone(&self, bounds: Option<(i32, i32, i32, i32)>) -> Result<()> {
+        // Webvideo (macOS/Linux): the <video> element lives in the DOM and
+        // is laid out by the frontend itself — there is no separate window
+        // to position.
+        if self.backend() != "mpv" {
+            return Ok(());
+        }
         // Always remember the latest real rect, even while a popup has the
         // window hidden: that is where it must reappear.
         if let Some(b) = bounds {
@@ -503,6 +594,12 @@ impl PlayerManager {
     /// embedded child HWND is clipped instead (see `set_overlay_cutout`).
     #[cfg_attr(windows, allow(dead_code))]
     pub fn set_popup_hidden(&self, hidden: bool) {
+        // Webvideo: popups are ordinary DOM over the <video> element, so
+        // there is no native window to hide/restore.
+        if self.backend() != "mpv" {
+            self.popup_hidden.store(hidden, Ordering::SeqCst);
+            return;
+        }
         let was = self.popup_hidden.swap(hidden, Ordering::SeqCst);
         if hidden == was || self.ipc_name().is_empty() {
             return;
@@ -565,27 +662,28 @@ impl PlayerManager {
     }
 }
 
-/// Pinned mpv asset for an OS/arch pair (filename, SHA-256). Pure so every
-/// platform branch can be unit-tested from any host.
+/// Player backend for an OS: Windows keeps the pinned mpv process; macOS
+/// plays through AVPlayer (AVFoundation, via WKWebView's `<video>`);
+/// Linux through GStreamer (via WebKitGTK's `<video>`). Anything else
+/// falls back to mpv. Pure so the UI/tests can branch on it anywhere.
+pub fn backend_for_os(os: &str) -> &'static str {
+    match os {
+        "macos" => "avplayer",
+        "linux" => "gstreamer",
+        _ => "mpv",
+    }
+}
+
+/// Pinned mpv asset for an OS/arch pair (filename, SHA-256) — Windows
+/// only now (macOS/Linux use their system media engines). Pure so the
+/// branch can be unit-tested from any host.
 fn mpv_asset_for(os: &str, arch: &str) -> Result<(&'static str, &'static str)> {
     match (os, arch) {
         ("windows", "x86_64") => Ok((
             "mpv-v0.42.0-dev-g97f1d5071-47133079861-x86_64-pc-windows-msvc.zip",
             MPV_SHA_WIN64,
         )),
-        ("macos", "aarch64") => Ok((
-            "mpv-v0.42.0-dev-g97f1d5071-47133079861-macos-15-arm.zip",
-            MPV_SHA_MACOS_ARM,
-        )),
-        ("macos", "x86_64") => Ok((
-            "mpv-v0.42.0-dev-g97f1d5071-47133079861-macos-15-intel.zip",
-            MPV_SHA_MACOS_INTEL,
-        )),
-        ("linux", "x86_64") => Ok((MPV_LINUX_ASSET_X64, MPV_SHA_LINUX_X64)),
-        ("linux", "aarch64") => Ok((MPV_LINUX_ASSET_ARM64, MPV_SHA_LINUX_ARM64)),
-        (o, a) => Err(anyhow!(
-            "there is no pinned mpv build for {o}/{a}; install mpv with your package manager or set TACHIPI_MPV_BINARY"
-        )),
+        (o, a) => Err(anyhow!("there is no pinned mpv build for {o}/{a}")),
     }
 }
 
@@ -593,22 +691,29 @@ fn mpv_asset() -> Result<(&'static str, &'static str)> {
     mpv_asset_for(std::env::consts::OS, std::env::consts::ARCH)
 }
 
-/// Download URL for a pinned mpv asset. Windows/macOS use mpv's official
-/// `git-release` CI assets; Linux uses the pinned anylinux AppImage release
-/// (uruntime, so no FUSE needed). `TACHIPI_MPV_URL` overrides both.
-fn mpv_download_url_for(os: &str, file: &str) -> String {
-    match os {
-        "linux" => format!(
-            "https://github.com/pkgforge-dev/mpv-AppImage/releases/download/{MPV_LINUX_TAG}/{file}"
-        ),
-        _ => format!("https://github.com/mpv-player/mpv/releases/download/git-release/{file}"),
-    }
+/// Download URL for a pinned mpv asset (mpv's official `git-release` CI
+/// assets). `TACHIPI_MPV_URL` overrides it.
+fn mpv_download_url_for(_os: &str, file: &str) -> String {
+    format!("https://github.com/mpv-player/mpv/releases/download/git-release/{file}")
 }
 
-/// Does this OS/arch triplet have a pinned downloadable mpv? Mirrors
-/// `mpv_asset_for`; used by the UI to decide whether to show Install.
+/// Does this OS/arch triplet have a pinned downloadable mpv? Windows
+/// only: macOS/Linux play through AVPlayer/GStreamer (see
+/// `has_pinned_player`).
 pub fn has_pinned_mpv(os: &str, arch: &str) -> bool {
     mpv_asset_for(os, arch).is_ok()
+}
+
+/// Does this OS/arch have something the in-app Install button can fetch?
+/// Windows: the pinned mpv (+ ffmpeg) bundle. macOS/Linux: the pinned
+/// ffmpeg (the AVPlayer/GStreamer engines are built into the OS/webview).
+/// Used by the UI to decide whether to show Install.
+pub fn has_pinned_player(os: &str, arch: &str) -> bool {
+    if backend_for_os(os) == "mpv" {
+        has_pinned_mpv(os, arch)
+    } else {
+        ffmpeg_asset_for(os, arch).is_some()
+    }
 }
 
 /// Locate an executable by name on PATH (plus the usual install prefixes a
@@ -720,9 +825,9 @@ pub fn system_binary_hint(os: &str, name: &str) -> String {
 pub fn player_source_hint() -> &'static str {
     match std::env::consts::OS {
         "windows" => "pinned mpv + ffmpeg, downloaded in-app",
-        "macos" => "pinned mpv + ffmpeg, downloaded in-app",
-        "linux" => "pinned mpv (AppImage) + ffmpeg, downloaded in-app",
-        _ => "system mpv + ffmpeg from your PATH",
+        "macos" => "AVPlayer (built into macOS) · ffmpeg downloaded in-app",
+        "linux" => "GStreamer (system media engine) · ffmpeg downloaded in-app",
+        _ => "system player from your PATH",
     }
 }
 
@@ -779,12 +884,50 @@ fn unpack_zip(archive: &Path, tmp: &Path) -> Result<()> {
 }
 
 fn do_install(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
+    if backend_for_os(std::env::consts::OS) == "mpv" {
+        do_install_mpv(root, status)
+    } else {
+        do_install_ffmpeg_only(root, status)
+    }
+}
+
+/// macOS/Linux install: the player engines (AVPlayer/GStreamer) are built
+/// into the OS/webview, so the Install button only fetches the pinned
+/// ffmpeg (episode thumbnails, downloads, casting). The managed player
+/// dir is deliberately not wiped first (it may hold a previous ffmpeg);
+/// the copy below overwrites it.
+fn do_install_ffmpeg_only(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
     fs::create_dir_all(root)?;
     let install = root.join("player");
     let tmp = root.join("player-tmp");
-    // Platforms without a pinned asset (e.g. an unusual Linux arch) can
-    // still install if the user has a system mpv: stage the scripts and
-    // report Ready, exactly like a managed install.
+    let has_pinned = ffmpeg_asset_for(std::env::consts::OS, std::env::consts::ARCH).is_some() || std::env::var("TACHIPI_FFMPEG_URL").is_ok();
+    if !has_pinned {
+        if system_ffmpeg_binary().is_some() {
+            set(status, Status::Installing { msg: "Almost done…".into(), frac: 1.0 });
+            return Ok(());
+        }
+        return Err(anyhow!(
+            "there is no pinned ffmpeg build for {}/{}; install ffmpeg with your package manager or set TACHIPI_FFMPEG_URL",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ));
+    }
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp)?;
+    fs::create_dir_all(&install)?;
+    install_ffmpeg_package(&install, &tmp, status, 0.0, 0.85)?;
+    let _ = fs::remove_dir_all(&tmp);
+    set(status, Status::Installing { msg: "Almost done…".into(), frac: 1.0 });
+    Ok(())
+}
+
+fn do_install_mpv(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
+    fs::create_dir_all(root)?;
+    let install = root.join("player");
+    let tmp = root.join("player-tmp");
+    // Platforms without a pinned asset can still install if the user has
+    // a system mpv: stage the scripts and report Ready, exactly like a
+    // managed install.
     let (mpv_file, mpv_sha) = match mpv_asset() {
         Ok(a) => a,
         Err(e) => {
@@ -799,86 +942,78 @@ fn do_install(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
     };
     let mpv_url = std::env::var("TACHIPI_MPV_URL")
         .unwrap_or_else(|_| mpv_download_url_for(std::env::consts::OS, mpv_file));
-    // ffmpeg: pinned download on EVERY platform (BtbN on Windows/Linux,
-    // eugeneware static on macOS — BtbN ships no macOS build), SHA-256
-    // verified exactly like mpv. A TACHIPI_FFMPEG_URL override skips the
-    // pin. Tuples with no pinned ffmpeg (none of the mpv-supported ones
-    // today) skip the download and fall back to a system ffmpeg.
-    let ffmpeg_override = std::env::var("TACHIPI_FFMPEG_URL").ok();
-    let ffmpeg_pinned = ffmpeg_asset_for(std::env::consts::OS, std::env::consts::ARCH);
-    let download_ffmpeg = ffmpeg_override.is_some() || ffmpeg_pinned.is_some();
-    let (ffmpeg_url, ffmpeg_want_sha, ffmpeg_kind) = match (&ffmpeg_override, &ffmpeg_pinned) {
-        (Some(u), _) => (u.clone(), None, ffmpeg_kind_for_url(u)),
-        (None, Some((u, s, k))) => (u.clone(), Some(*s), *k),
-        (None, None) => (String::new(), None, FfmpegKind::Zip),
-    };
     let _ = fs::remove_dir_all(&tmp);
     let _ = fs::remove_dir_all(&install);
     fs::create_dir_all(&tmp)?;
     fs::create_dir_all(&install)?;
 
-    // mpv (pinned, SHA-256 verified)
-    let mpv_pkg = tmp.join(if cfg!(target_os = "linux") { "mpv.AppImage" } else { "mpv.zip" });
+    // mpv (pinned, SHA-256 verified; Windows only — see backend_for_os)
+    let mpv_pkg = tmp.join("mpv.zip");
     download(&mpv_url, &mpv_pkg, status, 0.0, 0.35)?;
     if sha256_file(&mpv_pkg)? != mpv_sha {
         return Err(anyhow!("downloaded mpv package failed its SHA-256 check — please try again"));
     }
     set(status, Status::Installing { msg: "Unpacking mpv…".into(), frac: 0.35 });
-    #[cfg(target_os = "linux")]
-    {
-        // AppImage: keep it as the executable (its uruntime mounts or
-        // self-extracts the bundled mpv, no FUSE required). Mark it
-        // executable — zip/tar extraction is not involved, but some HTTP
-        // clients/temporary mounts drop the mode bits.
-        stage_linux_mpv_appimage(&mpv_pkg, &install)?;
-    }
-    #[cfg(not(target_os = "linux"))]
     {
         let mpv_tmp = tmp.join("mpv");
         unpack_zip(&mpv_pkg, &mpv_tmp)?;
-        #[cfg(target_os = "macos")]
-        stage_macos_mpv_bundle(&mpv_tmp, &install)?;
-        #[cfg(not(target_os = "macos"))]
-        {
-            // flatten single top folder if present
-            let mpv_top = single_top(&mpv_tmp);
-            let mpv_name = if cfg!(windows) { "mpv.exe" } else { "mpv" };
-            for name in [mpv_name, "mpv.com"] {
-                let src = find_file(&mpv_top, name).unwrap_or_else(|| mpv_top.join(name));
-                if src.exists() {
-                    let _ = fs::copy(&src, install.join(name));
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = fs::set_permissions(install.join(name), fs::Permissions::from_mode(0o755));
-                    }
+        // flatten single top folder if present
+        let mpv_top = single_top(&mpv_tmp);
+        let mpv_name = if cfg!(windows) { "mpv.exe" } else { "mpv" };
+        for name in [mpv_name, "mpv.com"] {
+            let src = find_file(&mpv_top, name).unwrap_or_else(|| mpv_top.join(name));
+            if src.exists() {
+                let _ = fs::copy(&src, install.join(name));
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(install.join(name), fs::Permissions::from_mode(0o755));
                 }
             }
-            if !install.join(mpv_name).exists() {
-                return Err(anyhow!("the downloaded mpv package has an unexpected layout"));
-            }
         }
-        #[cfg(target_os = "macos")]
-        {
-            let bin = install.join("mpv.app").join("Contents").join("MacOS").join("mpv");
-            if !bin.exists() {
-                return Err(anyhow!("the downloaded mpv package has an unexpected layout"));
-            }
+        if !install.join(mpv_name).exists() {
+            return Err(anyhow!("the downloaded mpv package has an unexpected layout"));
         }
     }
 
-    if download_ffmpeg {
+    install_ffmpeg_package(&install, &tmp, status, 0.45, 0.9)?;
+    stage_player_scripts(&install);
+    let _ = fs::remove_dir_all(&tmp);
+    set(status, Status::Installing { msg: "Almost done…".into(), frac: 1.0 });
+    Ok(())
+}
+
+/// Downloads, SHA-256-verifies (unless a `TACHIPI_FFMPEG_URL` override is
+/// set) and unpacks the pinned ffmpeg into `<install>/ffmpeg` (Windows/
+/// Linux) or `<install>/ffmpeg` (macOS bare binary). No pinned build and
+/// no override = nothing to do (callers fall back to a system ffmpeg).
+/// `lo`/`hi` map the download onto the installer's progress fraction.
+fn install_ffmpeg_package(install: &Path, tmp: &Path, status: &Arc<Mutex<Status>>, lo: f32, hi: f32) -> Result<()> {
+    // ffmpeg: pinned download on every platform (BtbN on Windows/Linux,
+    // eugeneware static on macOS — BtbN ships no macOS build), SHA-256
+    // verified exactly like the bundle's other half.
+    let ffmpeg_override = std::env::var("TACHIPI_FFMPEG_URL").ok();
+    let ffmpeg_pinned = ffmpeg_asset_for(std::env::consts::OS, std::env::consts::ARCH);
+    if ffmpeg_override.is_none() && ffmpeg_pinned.is_none() {
+        return Ok(());
+    }
+    let (ffmpeg_url, ffmpeg_want_sha, ffmpeg_kind) = match (&ffmpeg_override, &ffmpeg_pinned) {
+        (Some(u), _) => (u.clone(), None, ffmpeg_kind_for_url(u)),
+        (None, Some((u, s, k))) => (u.clone(), Some(*s), *k),
+        (None, None) => (String::new(), None, FfmpegKind::Zip),
+    };
+    {
         // ffmpeg (SHA-256 verified unless a dev override URL is set)
-        set(status, Status::Installing { msg: "Downloading ffmpeg…".into(), frac: 0.45 });
+        set(status, Status::Installing { msg: "Downloading ffmpeg…".into(), frac: lo });
         let ff_pkg = tmp.join("ffmpeg.pkg");
-        download(&ffmpeg_url, &ff_pkg, status, 0.45, 0.9)?;
+        download(&ffmpeg_url, &ff_pkg, status, lo, hi)?;
         if let Some(want) = ffmpeg_want_sha {
             let got = sha256_file(&ff_pkg)?;
             if got != want {
                 return Err(anyhow!("downloaded ffmpeg package failed its SHA-256 check (expected {want}, got {got}) — please try again"));
             }
         }
-        set(status, Status::Installing { msg: "Unpacking ffmpeg…".into(), frac: 0.92 });
+        set(status, Status::Installing { msg: "Unpacking ffmpeg…".into(), frac: (hi + 1.0) / 2.0 });
         match ffmpeg_kind {
             FfmpegKind::Zip => {
                 let ff_tmp = tmp.join("ffmpeg");
@@ -933,9 +1068,6 @@ fn do_install(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
             }
         }
     }
-    stage_player_scripts(&install);
-    let _ = fs::remove_dir_all(&tmp);
-    set(status, Status::Installing { msg: "Almost done…".into(), frac: 1.0 });
     Ok(())
 }
 
@@ -969,10 +1101,6 @@ fn stage_player_scripts(install: &Path) {
     let _ = fs::write(scripts.join("thumbfast.lua"), body);
 }
 
-/// Linux: keep the signed/pinned AppImage as the player executable and
-/// mark it executable. The bundled uruntime mounts the image through FUSE
-/// when available and transparently falls back to self-extraction when it
-/// is not, so no extra unpack step (or distro package) is required.
 /// Linux: unpack the pinned BtbN ffmpeg .tar.xz (bundled static liblzma
 /// via the target-gated xz2 dep — no system xz/liblzma needed).
 #[cfg(target_os = "linux")]
@@ -1004,94 +1132,6 @@ fn stage_macos_ffmpeg_gz(archive: &Path, install: &Path) -> Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn stage_linux_mpv_appimage(src: &Path, install: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let dest = install.join("mpv.AppImage");
-    fs::copy(src, &dest)?;
-    fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))?;
-    if !dest.is_file() {
-        return Err(anyhow!("the downloaded mpv package has an unexpected layout"));
-    }
-    Ok(())
-}
-
-/// macOS: the official zip contains `mpv.app` (bundle) or a bare `mpv`
-/// tree. Copy the whole bundle into the install dir (keeping Info.plist +
-/// icon so macOS activation/focus behaves), make the binary executable,
-/// and ad-hoc re-sign: extracting a zip strips the original code
-/// signature, and an unsigned arm64 binary will not run at all.
-#[cfg(target_os = "macos")]
-fn stage_macos_mpv_bundle(extracted: &Path, install: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    if let Some(app) = find_dir_named(extracted, "mpv.app") {
-        let dest = install.join("mpv.app");
-        copy_tree(&app, &dest)?;
-        let bin = dest.join("Contents").join("MacOS").join("mpv");
-        let _ = fs::set_permissions(&bin, fs::Permissions::from_mode(0o755));
-        let _ = Command::new("/usr/bin/codesign")
-            .args(["--force", "--sign", "-", "--deep"])
-            .arg(&dest)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        return Ok(());
-    }
-    if let Some(src) = find_file(extracted, "mpv") {
-        let dest = install.join("mpv");
-        fs::copy(&src, &dest)?;
-        let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o755));
-        let _ = Command::new("/usr/bin/codesign")
-            .args(["--force", "--sign", "-"])
-            .arg(&dest)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        return Ok(());
-    }
-    Err(anyhow!("the downloaded mpv package has an unexpected layout"))
-}
-
-#[cfg(target_os = "macos")]
-fn find_dir_named(dir: &Path, name: &str) -> Option<PathBuf> {
-    let direct = dir.join(name);
-    if direct.is_dir() {
-        return Some(direct);
-    }
-    if let Ok(rd) = fs::read_dir(dir) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                if let Some(f) = find_dir_named(&p, name) {
-                    return Some(f);
-                }
-            }
-        }
-    }
-    None
-}
-
-#[cfg(target_os = "macos")]
-fn copy_tree(src: &Path, dest: &Path) -> Result<()> {
-    fs::create_dir_all(dest)?;
-    for e in fs::read_dir(src)?.flatten() {
-        let p = e.path();
-        let out = dest.join(e.file_name());
-        if p.is_dir() {
-            copy_tree(&p, &out)?;
-        } else {
-            fs::copy(&p, &out)?;
-        }
-        if let Ok(md) = e.metadata() {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&out, fs::Permissions::from_mode(md.permissions().mode()));
-        }
-    }
     Ok(())
 }
 
@@ -1155,6 +1195,12 @@ impl PlayerManager {
     /// must pass them through `source::filter_mpv_args` first. `sub_tracks` /
     /// `audio_tracks` are external track URLs added on load.
     pub fn open(&self, url: &str, headers: &[(String, String)], mpv_args: &[(String, String)], sub_tracks: &[String], audio_tracks: &[String], start_secs: f64, parent_hwnd: Option<isize>, bounds: Option<(i32, i32, i32, i32)>) -> Result<()> {
+        // macOS/Linux: AVPlayer/GStreamer via the webview <video> element —
+        // no mpv process, no embedded-host window, no IPC. `mpv_args` are
+        // mpv-specific extension options and have no equivalent there.
+        if self.backend() != "mpv" {
+            return self.open_webvideo(url, headers, sub_tracks, audio_tracks, start_secs);
+        }
         let bin = self.mpv_binary().ok_or_else(|| anyhow!("mpv player is not installed — install it from Settings → Anime"))?;
         // Kill the previous mpv but KEEP the host window (see stop_child).
         self.stop_child();
@@ -1332,6 +1378,13 @@ impl PlayerManager {
     }
 
     pub fn command(&self, cmd: &[serde_json::Value]) -> Result<()> {
+        // Webvideo (macOS/Linux): the frontend drives the <video> element
+        // directly (play/pause/seek/volume/rate/tracks), so every
+        // mpv-IPC-shaped helper below (pause_toggle, seek, set_volume,
+        // set_speed, set_track, toggle_fullscreen) is a no-op there.
+        if self.backend() != "mpv" {
+            return Ok(());
+        }
         let ipc = self.ipc_name();
         if ipc.is_empty() {
             return Err(anyhow!("player is not running"));
@@ -1450,6 +1503,11 @@ impl PlayerManager {
     /// Todo.md). The render JSON comes back via the observer as a
     /// `tachipi-thumb-render` script message (see commands.rs).
     pub fn thumbnail(&self, secs: f64) -> Result<()> {
+        // Webvideo (macOS/Linux): no Thumbfast/mpv — extract the frame
+        // with ffmpeg instead (see thumbnail_web).
+        if self.backend() != "mpv" {
+            return self.thumbnail_web(secs);
+        }
         // mpv normalizes script names by turning "-" into "_" (the bridge
         // script loads as "tachipi_bridge"); addressing "tachipi-bridge"
         // silently drops the message.
@@ -1464,6 +1522,586 @@ impl PlayerManager {
         ])
     }
 
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(bytes.len() * 4 / 3 + 4);
+    for ch in bytes.chunks(3) {
+        let b0 = ch[0] as u32;
+        let b1 = *ch.get(1).unwrap_or(&0) as u32;
+        let b2 = *ch.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        s.push(T[(n >> 18) as usize & 63] as char);
+        s.push(T[(n >> 12) as usize & 63] as char);
+        s.push(if ch.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        s.push(if ch.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    s
+}
+
+// ---------- webvideo backend (macOS AVPlayer / Linux GStreamer) ----------
+//
+// The webview <video> element cannot set request headers, follow HLS
+// segment URLs relative to a playlist, or render SRT/ASS subtitle files,
+// so every webvideo stream is served by this loopback proxy: the element
+// loads http://127.0.0.1:<port>/<token>, the proxy fetches the upstream
+// URL with the source's headers attached (Range forwarded), rewrites HLS
+// playlists to per-segment proxy URLs, and converts subtitle files to
+// WebVTT. Local (downloaded) video files are served from disk with Range
+// support. Loopback-only, like the image server; tokens are unguessable
+// enough for a same-user loopback service.
+
+type WebSources = Arc<Mutex<std::collections::HashMap<String, WebSource>>>;
+
+fn next_web_token() -> String {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!("{:x}{:x}", std::process::id(), N.fetch_add(1, Ordering::SeqCst))
+}
+
+fn register_web_source_in(sources: &WebSources, url: &str, headers: &[(String, String)], kind: WebSourceKind) -> String {
+    let token = next_web_token();
+    sources.lock().unwrap().insert(token.clone(), WebSource { url: url.to_string(), headers: headers.to_vec(), kind });
+    token
+}
+
+fn web_client() -> reqwest::blocking::Client {
+    static C: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    C.get_or_init(|| reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(30)).timeout(None).build().expect("http client")).clone()
+}
+
+/// Resolves a possibly-relative HLS URI against the playlist URL. Pure.
+fn resolve_web_url(base: &str, rel: &str) -> String {
+    let rel = rel.trim();
+    if rel.is_empty() {
+        return base.to_string();
+    }
+    if rel.starts_with("http://") || rel.starts_with("https://") {
+        return rel.to_string();
+    }
+    let Some(scheme_end) = base.find("://") else { return rel.to_string() };
+    let scheme = &base[..scheme_end];
+    let after = &base[scheme_end + 3..];
+    let authority_end = after.find('/').unwrap_or(after.len());
+    let authority = &after[..authority_end];
+    if let Some(rest) = rel.strip_prefix("//") {
+        return format!("{scheme}://{rest}");
+    }
+    if rel.starts_with('/') {
+        return format!("{scheme}://{authority}{rel}");
+    }
+    let path = &after[authority_end.min(after.len())..];
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let dir = match path.rfind('/') {
+        Some(i) => &path[..=i],
+        None => "/",
+    };
+    let joined = format!("{dir}{rel}");
+    let mut segs: Vec<&str> = vec![];
+    for seg in joined.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segs.pop();
+            }
+            s => segs.push(s),
+        }
+    }
+    format!("{scheme}://{authority}/{}", segs.join("/"))
+}
+
+/// Rewrites every URI in an HLS playlist (segment lines and `URI="…"`
+/// attributes) to a proxy URL carrying the playlist's own headers.
+fn rewrite_hls_playlist(text: &str, base_url: &str, headers: &[(String, String)], port: u16, sources: &WebSources) -> String {
+    let mut out = String::with_capacity(text.len() + 512);
+    for line in text.lines() {
+        if let Some(s) = line.find("URI=\"") {
+            let vs = s + 5;
+            if let Some(e_rel) = line[vs..].find('"') {
+                let abs = resolve_web_url(base_url, &line[vs..vs + e_rel]);
+                let tok = register_web_source_in(sources, &abs, headers, WebSourceKind::Media);
+                out.push_str(&format!("{}URI=\"http://127.0.0.1:{port}/{tok}\"{}\n", &line[..s], &line[vs + e_rel + 1..]));
+                continue;
+            }
+        }
+        if line.starts_with('#') || line.trim().is_empty() {
+            out.push_str(line);
+            out.push('\n');
+        } else {
+            let abs = resolve_web_url(base_url, line.trim());
+            let tok = register_web_source_in(sources, &abs, headers, WebSourceKind::Media);
+            out.push_str(&format!("http://127.0.0.1:{port}/{tok}\n"));
+        }
+    }
+    out
+}
+
+/// Inclusive (start, end) byte range for a `Range: bytes=…` header over a
+/// file of `len` bytes. Pure.
+fn parse_range_header(value: &str, len: u64) -> Option<(u64, u64)> {
+    let v = value.trim().strip_prefix("bytes=")?;
+    let spec = v.split(',').next()?.trim();
+    let (s, e) = spec.split_once('-')?;
+    if s.is_empty() {
+        let n: u64 = e.trim().parse().ok()?;
+        if n == 0 || len == 0 {
+            return None;
+        }
+        return Some((len.saturating_sub(n), len - 1));
+    }
+    let start: u64 = s.trim().parse().ok()?;
+    if start >= len {
+        return None;
+    }
+    let end = if e.trim().is_empty() { len - 1 } else { e.trim().parse::<u64>().ok()? };
+    Some((start, end.min(len - 1)))
+}
+
+fn srt_to_vtt(srt: &str) -> String {
+    let srt = srt.trim_start_matches('\u{feff}');
+    let mut out = String::from("WEBVTT\n\n");
+    for line in srt.lines() {
+        if line.contains(" --> ") {
+            out.push_str(&line.replace(',', "."));
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn ass_ts_to_vtt(ts: &str) -> Option<String> {
+    // ASS timestamps are H:MM:SS.cc (centiseconds).
+    let (hms, cs) = ts.split_once('.')?;
+    let mut it = hms.split(':');
+    let h: u64 = it.next()?.parse().ok()?;
+    let m: u64 = it.next()?.parse().ok()?;
+    let s: u64 = it.next()?.parse().ok()?;
+    if it.next().is_some() {
+        return None;
+    }
+    let cs: u64 = cs.parse().ok()?;
+    Some(format!("{h:02}:{m:02}:{s:02}.{:03}", cs * 10))
+}
+
+fn ass_text_to_plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '{' => {
+                for c2 in chars.by_ref() {
+                    if c2 == '}' {
+                        break;
+                    }
+                }
+            }
+            '\\' => match chars.next() {
+                Some('N') | Some('n') => out.push('\n'),
+                Some('h') => out.push(' '),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            },
+            _ => out.push(c),
+        }
+    }
+    out.trim().to_string()
+}
+
+fn ass_to_vtt(ass: &str) -> String {
+    let (mut start_i, mut end_i, mut text_i) = (0usize, 1usize, 2usize);
+    let mut in_events = false;
+    let mut cues: Vec<String> = vec![];
+    for raw in ass.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') {
+            in_events = line.eq_ignore_ascii_case("[Events]");
+            continue;
+        }
+        if !in_events {
+            continue;
+        }
+        if let Some(fmt) = line.strip_prefix("Format:") {
+            for (i, f) in fmt.split(',').map(|f| f.trim()).enumerate() {
+                if f.eq_ignore_ascii_case("Start") {
+                    start_i = i;
+                } else if f.eq_ignore_ascii_case("End") {
+                    end_i = i;
+                } else if f.eq_ignore_ascii_case("Text") {
+                    text_i = i;
+                }
+            }
+            continue;
+        }
+        if let Some(d) = line.strip_prefix("Dialogue:") {
+            let need = start_i.max(end_i).max(text_i) + 1;
+            let parts: Vec<&str> = d.splitn(need, ',').collect();
+            if parts.len() < need {
+                continue;
+            }
+            if let (Some(s), Some(e)) = (ass_ts_to_vtt(parts[start_i].trim()), ass_ts_to_vtt(parts[end_i].trim())) {
+                cues.push(format!("{s} --> {e}\n{}\n", ass_text_to_plain(parts[text_i].trim())));
+            }
+        }
+    }
+    if cues.is_empty() {
+        return String::new();
+    }
+    format!("WEBVTT\n\n{}", cues.join("\n"))
+}
+
+fn convert_subtitle_text(text: &str, url: &str) -> String {
+    let path = url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+    if path.ends_with(".ass") || path.ends_with(".ssa") {
+        let v = ass_to_vtt(text);
+        if !v.is_empty() {
+            return v;
+        }
+    } else if path.ends_with(".srt") {
+        return srt_to_vtt(text);
+    }
+    text.to_string()
+}
+
+fn sub_label(url: &str, idx: usize) -> String {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let name = path.rsplit('/').next().unwrap_or("");
+    let name = name.rsplit('\\').next().unwrap_or(name);
+    let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name);
+    if stem.is_empty() {
+        format!("Subtitle {}", idx + 1)
+    } else {
+        stem.to_string()
+    }
+}
+
+fn write_simple_status(stream: &mut impl Write, code: u16, reason: &str) {
+    let _ = write!(stream, "HTTP/1.1 {code} {reason}\r\nContent-Length: 0\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
+}
+
+fn local_media_content_type(path: &str) -> &'static str {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_ascii_lowercase();
+    if name.ends_with(".mp4") || name.ends_with(".m4v") {
+        "video/mp4"
+    } else if name.ends_with(".mkv") {
+        "video/x-matroska"
+    } else if name.ends_with(".webm") {
+        "video/webm"
+    } else if name.ends_with(".mov") {
+        "video/quicktime"
+    } else if name.ends_with(".mp3") {
+        "audio/mpeg"
+    } else if name.ends_with(".m4a") {
+        "audio/mp4"
+    } else if name.ends_with(".ogg") || name.ends_with(".oga") {
+        "audio/ogg"
+    } else if name.ends_with(".ts") || name.ends_with(".m2ts") {
+        "video/mp2t"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn serve_local_file(stream: &mut impl Write, path: &str, range: Option<&str>, head_only: bool) {
+    let mut f = match File::open(path) {
+        Ok(f) => f,
+        Err(_) => {
+            write_simple_status(stream, 404, "Not Found");
+            return;
+        }
+    };
+    let len = match f.metadata() {
+        Ok(m) => m.len(),
+        Err(_) => {
+            write_simple_status(stream, 500, "Internal Server Error");
+            return;
+        }
+    };
+    if len == 0 {
+        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: 0\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n", local_media_content_type(path));
+        return;
+    }
+    let (start, end, status) = match range.and_then(|r| parse_range_header(r, len)) {
+        Some((s, e)) => (s, e, 206u16),
+        None => (0, len - 1, 200u16),
+    };
+    let count = end - start + 1;
+    let reason = if status == 206 { "Partial Content" } else { "OK" };
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {}\r\nContent-Length: {count}\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n",
+        local_media_content_type(path)
+    );
+    if status == 206 {
+        head.push_str(&format!("Content-Range: bytes {start}-{end}/{len}\r\n"));
+    }
+    head.push_str("\r\n");
+    if stream.write_all(head.as_bytes()).is_err() || head_only {
+        return;
+    }
+    use std::io::Seek;
+    if f.seek(std::io::SeekFrom::Start(start)).is_err() {
+        return;
+    }
+    let mut remaining = count;
+    let mut buf = vec![0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = remaining.min(buf.len() as u64) as usize;
+        match f.read(&mut buf[..want]) {
+            Ok(0) => break,
+            Ok(n) => {
+                if stream.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+                remaining -= n as u64;
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = stream.flush();
+}
+
+fn serve_remote_source(stream: &mut impl Write, source: &WebSource, range: Option<&str>, head_only: bool, port: u16, sources: &WebSources) {
+    let mut req = web_client().get(&source.url);
+    for (k, v) in &source.headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    if let Some(r) = range {
+        req = req.header("Range", r);
+    }
+    let resp = match req.send() {
+        Ok(r) => r,
+        Err(_) => {
+            write_simple_status(stream, 502, "Bad Gateway");
+            return;
+        }
+    };
+    let status = resp.status();
+    let ctype = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let upstream_path = source.url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+    let is_playlist = ctype.contains("mpegurl") || upstream_path.ends_with(".m3u8");
+    if source.kind == WebSourceKind::Subtitle && status.is_success() {
+        let text = resp.text().unwrap_or_default();
+        let body = convert_subtitle_text(&text, &source.url);
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/vtt; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        if !head_only {
+            let _ = stream.write_all(body.as_bytes());
+        }
+        return;
+    }
+    if is_playlist && status.is_success() {
+        let text = resp.text().unwrap_or_default();
+        let body = rewrite_hls_playlist(&text, &source.url, &source.headers, port, sources);
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        if !head_only {
+            let _ = stream.write_all(body.as_bytes());
+        }
+        return;
+    }
+    let reason = status.canonical_reason().unwrap_or("");
+    let mut head = format!("HTTP/1.1 {} {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n", status.as_u16(), reason);
+    for (name, value) in resp.headers() {
+        let n = name.as_str().to_ascii_lowercase();
+        if ["content-type", "content-length", "content-range", "accept-ranges"].contains(&n.as_str()) {
+            if let Ok(v) = value.to_str() {
+                head.push_str(&format!("{}: {}\r\n", name, v));
+            }
+        }
+    }
+    head.push_str("\r\n");
+    if stream.write_all(head.as_bytes()).is_err() || head_only {
+        return;
+    }
+    let mut resp = resp;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match resp.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if stream.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = stream.flush();
+}
+
+fn handle_web_proxy_conn(mut stream: std::net::TcpStream, sources: WebSources, port: u16) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_nodelay(true);
+    let mut reader = match stream.try_clone() {
+        Ok(s) => BufReader::new(s),
+        Err(_) => return,
+    };
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).is_err() {
+        return;
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_string();
+    let path = parts.next().unwrap_or("").to_string();
+    let mut range: Option<String> = None;
+    for _ in 0..100 {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let t = line.trim();
+        if t.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = t.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("Range") {
+                range = Some(v.trim().to_string());
+            }
+        }
+    }
+    let token = path.trim_start_matches('/').split('?').next().unwrap_or("").to_string();
+    let source = { sources.lock().unwrap().get(&token).cloned() };
+    let Some(source) = source else {
+        write_simple_status(&mut stream, 404, "Not Found");
+        return;
+    };
+    let head_only = method.eq_ignore_ascii_case("HEAD");
+    match source.kind {
+        WebSourceKind::LocalFile => serve_local_file(&mut stream, &source.url, range.as_deref(), head_only),
+        _ => serve_remote_source(&mut stream, &source, range.as_deref(), head_only, port, &sources),
+    }
+}
+
+impl PlayerManager {
+    /// Spawns the loopback webvideo proxy on first use (127.0.0.1, OS-assigned
+    /// port) and returns its port. The listener serves for the app's lifetime.
+    fn ensure_web_proxy(&self) -> Result<u16> {
+        if let Ok(p) = self.web_proxy_port.lock() {
+            if *p != 0 {
+                return Ok(*p);
+            }
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| anyhow!("webvideo proxy bind failed: {e}"))?;
+        let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+        if port == 0 {
+            return Err(anyhow!("webvideo proxy bind failed"));
+        }
+        *self.web_proxy_port.lock().unwrap() = port;
+        let sources = self.web_sources.clone();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(stream) = conn else { continue };
+                let sources = sources.clone();
+                std::thread::spawn(move || handle_web_proxy_conn(stream, sources, port));
+            }
+        });
+        Ok(port)
+    }
+
+    fn register_web_source(&self, url: &str, headers: &[(String, String)], kind: WebSourceKind) -> String {
+        register_web_source_in(&self.web_sources, url, headers, kind)
+    }
+
+    fn web_proxy_url(&self, token: &str) -> String {
+        let port = *self.web_proxy_port.lock().unwrap();
+        format!("http://127.0.0.1:{port}/{token}")
+    }
+
+    /// macOS/Linux open: register the stream (+ subtitle files) with the
+    /// loopback proxy and stash the `player-media` payload for
+    /// commands.rs to emit. Playback itself happens in the frontend's
+    /// `<video>` element (AVPlayer/GStreamer) — no child process exists.
+    fn open_webvideo(&self, url: &str, headers: &[(String, String)], sub_tracks: &[String], audio_tracks: &[String], start_secs: f64) -> Result<()> {
+        self.stop_child();
+        let _ = self.ensure_web_proxy()?;
+        let kind = if Path::new(url).is_file() { WebSourceKind::LocalFile } else { WebSourceKind::Media };
+        let token = self.register_web_source(url, headers, kind);
+        let src = self.web_proxy_url(&token);
+        let mut subs: Vec<WebSubTrack> = vec![];
+        for (i, u) in sub_tracks.iter().enumerate() {
+            if u.trim().is_empty() {
+                continue;
+            }
+            let t = self.register_web_source(u, headers, WebSourceKind::Subtitle);
+            subs.push(WebSubTrack { url: self.web_proxy_url(&t), label: sub_label(u, i) });
+        }
+        if !audio_tracks.is_empty() {
+            // A <video> element cannot mux a separate audio file (see the
+            // module docs); note it in the player log and move on.
+            if let Some(parent) = self.log_path().parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(self.log_path()) {
+                let _ = writeln!(f, "[tachipi] webvideo: ignoring {} external audio track(s) (system media engine cannot mux separate audio)", audio_tracks.len());
+            }
+        }
+        *self.web_now.lock().unwrap() = Some(WebNow { url: url.to_string(), headers: headers.to_vec() });
+        *self.web_pending.lock().unwrap() = Some(WebOpenInfo { src, sub_tracks: subs, start_secs });
+        Ok(())
+    }
+
+    /// The `player-media` payload stashed by the last webvideo `open()`.
+    pub fn take_web_open_info(&self) -> Option<WebOpenInfo> {
+        self.web_pending.lock().unwrap().take()
+    }
+
+    /// Registers the event sink for webvideo-originated events (currently
+    /// `player-thumb` payloads from ffmpeg seek thumbnails).
+    pub fn set_event_sink(&self, f: Arc<dyn Fn(serde_json::Value) + Send + Sync>) {
+        *self.event_sink.lock().unwrap() = Some(f);
+    }
+
+    /// Webvideo seekbar thumbnail: extract one frame at `secs` with ffmpeg
+    /// (managed or system) from the current stream — headers attached —
+    /// and emit it as a `player-thumb` payload through the event sink.
+    /// Best-effort: no ffmpeg / extraction failure just means no preview.
+    fn thumbnail_web(&self, secs: f64) -> Result<()> {
+        let Some(now) = self.web_now.lock().unwrap().clone() else { return Ok(()) };
+        let Some(ffmpeg) = self.ffmpeg_binary() else { return Ok(()) };
+        let n = self.thumb_counter.fetch_add(1, Ordering::SeqCst);
+        let out = std::env::temp_dir().join(format!("tachipi-thumb-{}-{}.png", std::process::id(), n));
+        let sink = self.event_sink.lock().unwrap().clone();
+        std::thread::spawn(move || {
+            let header_arg = if now.headers.is_empty() {
+                None
+            } else {
+                Some(now.headers.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\r\n") + "\r\n")
+            };
+            let mut cmd = Command::new(&ffmpeg);
+            cmd.arg("-loglevel").arg("error").arg("-ss").arg(format!("{:.3}", secs.max(0.0)));
+            if let Some(h) = &header_arg {
+                cmd.arg("-http_header").arg(h);
+            }
+            cmd.arg("-i").arg(&now.url).arg("-frames:v").arg("1").arg("-y").arg(&out);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            let ok = cmd.status().map(|s| s.success()).unwrap_or(false);
+            if ok {
+                if let Ok(bytes) = fs::read(&out) {
+                    if let Some(sink) = &sink {
+                        sink(serde_json::json!({ "png": format!("data:image/png;base64,{}", base64_encode(&bytes)) }));
+                    }
+                }
+            }
+            let _ = fs::remove_file(&out);
+        });
+        Ok(())
+    }
 }
 
 /// Convert a Thumbfast raw-BGRA thumbnail file to a PNG data URL.
@@ -1489,27 +2127,17 @@ pub fn bgra_file_to_png_data_url(path: &str, w: u32, h: u32) -> Option<String> {
             use std::io::Cursor;
             img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
         }
-        let b64 = (|| {
-            const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-            let mut s = String::with_capacity(png.len() * 4 / 3 + 4);
-            for ch in png.chunks(3) {
-                let b0 = ch[0] as u32;
-                let b1 = *ch.get(1).unwrap_or(&0) as u32;
-                let b2 = *ch.get(2).unwrap_or(&0) as u32;
-                let n = (b0 << 16) | (b1 << 8) | b2;
-                s.push(T[(n >> 18) as usize & 63] as char);
-                s.push(T[(n >> 12) as usize & 63] as char);
-                s.push(if ch.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
-                s.push(if ch.len() > 2 { T[n as usize & 63] as char } else { '=' });
-            }
-            s
-        })();
-        Some(format!("data:image/png;base64,{b64}"))
+        Some(format!("data:image/png;base64,{}", base64_encode(&png)))
 }
 
 impl PlayerManager {
     /// Clear the current Thumbfast preview (hover ended).
     pub fn thumbnail_clear(&self) -> Result<()> {
+        // Webvideo: the preview popup is plain DOM the frontend hides
+        // itself on hover-end; there is no overlay to clear in a player.
+        if self.backend() != "mpv" {
+            return Ok(());
+        }
         self.command(&[
             serde_json::json!("script-message-to"),
             serde_json::json!("thumbfast"),
@@ -1580,6 +2208,11 @@ where
 {
     std::thread::spawn(move || {
         let Some(mgr) = mgr.upgrade() else { return };
+        // Webvideo (macOS/Linux) has no mpv IPC to observe: the frontend
+        // drives the <video> element and reports progress itself.
+        if mgr.backend() != "mpv" {
+            return;
+        }
         // Session captured at spawn: once a new episode opens (or playback
         // stops) this observer must go silent — otherwise a late
         // time-pos/eof from the OLD episode seeks/saves the NEW one.
@@ -1947,36 +2580,6 @@ fn destroy_video_host_impl(slot: &Arc<Mutex<isize>>) {
 //   inside it (the X11 analogue of the Windows region cutout, which also
 //   clips host + descendants). Without libXext shaping is skipped and the
 //   popup simply paints under playback (playback itself is unaffected).
-
-/// Pure: should the app run GTK on X11 (via XWayland) so the main window
-/// is an X11 window the Linux player can embed into? Only inside a Wayland
-/// session that also provides XWayland (DISPLAY set), only when the user
-/// has not already chosen a GDK backend, and never when the embedded
-/// player was explicitly disabled.
-#[cfg(any(target_os = "linux", test))]
-fn linux_should_force_x11(gdk_backend: Option<&str>, wayland_display: Option<&str>, display: Option<&str>, disabled: bool) -> bool {
-    !disabled && gdk_backend.is_none() && wayland_display.is_some() && display.is_some()
-}
-
-/// Linux startup: force GTK's X11 backend when that is what makes the
-/// embedded (child-window) player possible — the same end state Windows
-/// gets from its native HWND hosting. No-op on X11 sessions (already X11),
-/// when the user picked a backend, when XWayland is unavailable, or when
-/// TACHIPI_DISABLE_X11_EMBED is set (native Wayland + standalone player).
-#[cfg(target_os = "linux")]
-pub fn prepare_linux_display_backend() {
-    let nonempty = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-    let disabled = std::env::var_os("TACHIPI_DISABLE_X11_EMBED").is_some();
-    if linux_should_force_x11(
-        nonempty("GDK_BACKEND").as_deref(),
-        nonempty("WAYLAND_DISPLAY").as_deref(),
-        nonempty("DISPLAY").as_deref(),
-        disabled,
-    ) {
-        std::env::set_var("GDK_BACKEND", "x11");
-        eprintln!("[tachipi] using the X11 (XWayland) backend so the mpv player embeds in the window like on Windows; set TACHIPI_DISABLE_X11_EMBED=1 to use native Wayland instead");
-    }
-}
 
 /// Rectangles (host-local px) that stay visible after cutting `cut`
 /// (host-local px) out of a `w`x`h` host: the full host when there is no
@@ -2349,32 +2952,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pinned_mpv_assets_cover_windows_macos_and_linux() {
+    fn pinned_mpv_is_windows_only_and_backends_map_by_os() {
         let win = mpv_asset_for("windows", "x86_64").unwrap();
         assert!(win.0.ends_with("-x86_64-pc-windows-msvc.zip"));
         assert_eq!(win.1, MPV_SHA_WIN64);
+        // macOS/Linux no longer download mpv (AVPlayer/GStreamer instead).
+        assert!(mpv_asset_for("macos", "aarch64").is_err());
+        assert!(mpv_asset_for("macos", "x86_64").is_err());
+        assert!(mpv_asset_for("linux", "x86_64").is_err());
+        assert!(mpv_asset_for("linux", "aarch64").is_err());
 
-        let mac_arm = mpv_asset_for("macos", "aarch64").unwrap();
-        assert!(mac_arm.0.ends_with("-macos-15-arm.zip"));
-        assert_eq!(mac_arm.1, MPV_SHA_MACOS_ARM);
-
-        let mac_intel = mpv_asset_for("macos", "x86_64").unwrap();
-        assert!(mac_intel.0.ends_with("-macos-15-intel.zip"));
-        assert_eq!(mac_intel.1, MPV_SHA_MACOS_INTEL);
-
-        let linux_x64 = mpv_asset_for("linux", "x86_64").unwrap();
-        assert_eq!(linux_x64.0, MPV_LINUX_ASSET_X64);
-        assert_eq!(linux_x64.1, MPV_SHA_LINUX_X64);
-
-        let linux_arm = mpv_asset_for("linux", "aarch64").unwrap();
-        assert_eq!(linux_arm.0, MPV_LINUX_ASSET_ARM64);
-        assert_eq!(linux_arm.1, MPV_SHA_LINUX_ARM64);
+        assert_eq!(backend_for_os("windows"), "mpv");
+        assert_eq!(backend_for_os("macos"), "avplayer");
+        assert_eq!(backend_for_os("linux"), "gstreamer");
+        assert_eq!(backend_for_os("freebsd"), "mpv");
     }
 
     #[test]
-    fn ffmpeg_assets_cover_every_mpv_platform() {
-        // The Install button is mpv + ffmpeg everywhere: every tuple with
-        // a pinned mpv must also have a pinned ffmpeg (kind per package).
+    fn ffmpeg_assets_cover_every_player_platform() {
+        // The Install button fetches a pinned ffmpeg on every platform
+        // (with mpv on Windows, alone on macOS/Linux): every installable
+        // tuple must have one (kind per package).
         for (os, arch, kind) in [
             ("windows", "x86_64", FfmpegKind::Zip),
             ("linux", "x86_64", FfmpegKind::TarXz),
@@ -2382,7 +2980,7 @@ mod tests {
             ("macos", "aarch64", FfmpegKind::GzBinary),
             ("macos", "x86_64", FfmpegKind::GzBinary),
         ] {
-            assert!(has_pinned_mpv(os, arch), "{os}/{arch} mpv");
+            assert!(has_pinned_player(os, arch), "{os}/{arch} player install");
             let (url, sha, k) = ffmpeg_asset_for(os, arch).unwrap_or_else(|| panic!("{os}/{arch} ffmpeg"));
             assert_eq!(k, kind, "{os}/{arch}");
             assert!(url.starts_with("https://"), "{os}/{arch}: {url}");
@@ -2398,7 +2996,8 @@ mod tests {
     }
 
     #[test]
-    fn has_pinned_mpv_matches_the_asset_table() {
+    fn has_pinned_player_matches_the_asset_table() {
+        // Installable everywhere: Windows via mpv, macOS/Linux via ffmpeg.
         for (os, arch) in [
             ("windows", "x86_64"),
             ("macos", "aarch64"),
@@ -2406,20 +3005,18 @@ mod tests {
             ("linux", "x86_64"),
             ("linux", "aarch64"),
         ] {
-            assert!(has_pinned_mpv(os, arch), "{os}/{arch} should be installable");
+            assert!(has_pinned_player(os, arch), "{os}/{arch} should be installable");
         }
-        assert!(!has_pinned_mpv("windows", "aarch64"));
-        assert!(!has_pinned_mpv("linux", "arm"));
-        assert!(!has_pinned_mpv("freebsd", "x86_64"));
+        assert!(has_pinned_mpv("windows", "x86_64"));
+        assert!(!has_pinned_mpv("macos", "aarch64"));
+        assert!(!has_pinned_mpv("linux", "x86_64"));
+        assert!(!has_pinned_player("windows", "aarch64"));
+        assert!(!has_pinned_player("linux", "arm"));
+        assert!(!has_pinned_player("freebsd", "x86_64"));
     }
 
     #[test]
-    fn linux_uses_the_appimage_release_and_others_the_mpv_ci_release() {
-        let lin = mpv_download_url_for("linux", MPV_LINUX_ASSET_X64);
-        assert!(lin.starts_with("https://github.com/pkgforge-dev/mpv-AppImage/releases/download/"));
-        assert!(lin.ends_with(MPV_LINUX_ASSET_X64));
-        assert!(lin.contains(MPV_LINUX_TAG));
-
+    fn windows_mpv_uses_the_official_ci_release() {
         let win = mpv_download_url_for("windows", "x.zip");
         assert_eq!(
             win,
@@ -2431,9 +3028,13 @@ mod tests {
     fn source_and_install_hints_name_the_right_package_manager() {
         assert!(system_binary_hint("linux", "ffmpeg").contains("apt install ffmpeg"));
         assert!(system_binary_hint("macos", "ffmpeg").contains("brew install ffmpeg"));
-        // The Linux player is now a pinned in-app download, not a system
-        // requirement, so the Settings copy must say so.
-        assert!(player_source_hint().contains("pinned mpv"));
+        // Settings copy names this platform's actual player engine.
+        let want = match backend_for_os(std::env::consts::OS) {
+            "avplayer" => "AVPlayer",
+            "gstreamer" => "GStreamer",
+            _ => "pinned mpv",
+        };
+        assert!(player_source_hint().contains(want), "{}", player_source_hint());
     }
 
     #[test]
@@ -2456,17 +3057,138 @@ mod tests {
     }
 
     #[test]
-    fn linux_x11_forcing_requires_wayland_plus_xwayland() {
-        // Wayland session with XWayland providing DISPLAY: force X11.
-        assert!(linux_should_force_x11(None, Some(":0"), Some(":0"), false));
-        // Pure Wayland without XWayland: cannot force (no X server).
-        assert!(!linux_should_force_x11(None, Some(":0"), None, false));
-        // X11 session already: nothing to force.
-        assert!(!linux_should_force_x11(None, None, Some(":0"), false));
-        // User already chose a backend: respect it.
-        assert!(!linux_should_force_x11(Some("wayland"), Some(":0"), Some(":0"), false));
-        // Explicit opt-out wins.
-        assert!(!linux_should_force_x11(None, Some(":0"), Some(":0"), true));
+    fn web_url_resolution_handles_hls_relatives() {
+        let base = "https://cdn.example.com/a/b/pl.m3u8?tok=1";
+        assert_eq!(resolve_web_url(base, "seg1.ts"), "https://cdn.example.com/a/b/seg1.ts");
+        assert_eq!(resolve_web_url(base, "/root.ts"), "https://cdn.example.com/root.ts");
+        assert_eq!(resolve_web_url(base, "https://other.com/x.ts"), "https://other.com/x.ts");
+        assert_eq!(resolve_web_url(base, "//other.com/x.ts"), "https://other.com/x.ts");
+        assert_eq!(resolve_web_url(base, "../up.ts"), "https://cdn.example.com/a/up.ts");
+        assert_eq!(resolve_web_url(base, "./seg.ts"), "https://cdn.example.com/a/b/seg.ts");
+    }
+
+    #[test]
+    fn range_header_parsing_covers_open_and_suffix_ends() {
+        assert_eq!(parse_range_header("bytes=10-19", 100), Some((10, 19)));
+        assert_eq!(parse_range_header("bytes=90-", 100), Some((90, 99)));
+        assert_eq!(parse_range_header("bytes=-5", 100), Some((95, 99)));
+        assert_eq!(parse_range_header("bytes=200-", 100), None);
+        assert_eq!(parse_range_header("items=0-1", 100), None);
+        assert_eq!(parse_range_header("bytes=0-9999", 100), Some((0, 99)));
+    }
+
+    #[test]
+    fn srt_and_ass_convert_to_webvtt() {
+        let vtt = srt_to_vtt("1\n00:01:02,500 --> 00:01:05,000\nHello\n");
+        assert!(vtt.starts_with("WEBVTT"), "{vtt}");
+        assert!(vtt.contains("00:01:02.500 --> 00:01:05.000"), "{vtt}");
+        assert!(vtt.contains("Hello"), "{vtt}");
+
+        let ass = "[Script Info]\nTitle: x\n[Events]\nFormat: Layer, Start, End, Style, Text\nDialogue: 0,0:01:02.50,00:01:05.00,Default,Hello, world {\\pos(10,10)}\\NSecond line\nDialogue: 0,1:02:03.07,1:02:04.00,Default,Bye\\hthere\n";
+        let vtt = ass_to_vtt(ass);
+        assert!(vtt.starts_with("WEBVTT"), "{vtt}");
+        assert!(vtt.contains("00:01:02.500 --> 00:01:05.000"), "{vtt}");
+        assert!(vtt.contains("Hello, world"), "{vtt}");
+        assert!(vtt.contains("Second line"), "{vtt}");
+        assert!(!vtt.contains("pos("), "{vtt}");
+        assert!(vtt.contains("01:02:03.070 --> 01:02:04.000"), "{vtt}");
+        assert!(vtt.contains("Bye there"), "{vtt}");
+    }
+
+    #[test]
+    fn sub_labels_come_from_filenames() {
+        assert_eq!(sub_label("https://x/a/My Subs.ass?dl=1", 0), "My Subs");
+        assert_eq!(sub_label("https://x/", 2), "Subtitle 3");
+    }
+
+    #[test]
+    fn web_proxy_rewrites_hls_serves_subtitles_and_ranges() {
+        use std::io::{Read as _, Write as _};
+        // Fake upstream origin: playlist / segment / subtitle by path.
+        let up = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let up_port = up.local_addr().unwrap().port();
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
+        let seen_outer = seen.clone();
+        std::thread::spawn(move || {
+            for conn in up.incoming() {
+                let Ok(mut s) = conn else { continue };
+                let seen_inner = seen_outer.clone();
+                std::thread::spawn(move || {
+                    let mut req = String::new();
+                    let mut buf = vec![0u8; 4096];
+                    for _ in 0..10 {
+                        match s.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                req.push_str(&String::from_utf8_lossy(&buf[..n]));
+                                if req.contains("\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    seen_inner.lock().unwrap().push(req.clone());
+                    let (ct, body): (&str, &[u8]) = if req.contains("/pl.m3u8") {
+                        ("application/vnd.apple.mpegurl", b"#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:10,\nseg1.ts\n")
+                    } else if req.contains(".srt") {
+                        ("application/x-subrip", b"1\n00:01:02,500 --> 00:01:05,000\nHello\n")
+                    } else {
+                        ("video/mp4", b"SEGMENTBYTES")
+                    };
+                    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = s.write_all(body);
+                });
+            }
+        });
+        // The proxy under test, served exactly like ensure_web_proxy does.
+        let sources: WebSources = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = proxy.local_addr().unwrap().port();
+        let sp = sources.clone();
+        std::thread::spawn(move || {
+            for conn in proxy.incoming() {
+                let Ok(stream) = conn else { continue };
+                let s2 = sp.clone();
+                std::thread::spawn(move || handle_web_proxy_conn(stream, s2, proxy_port));
+            }
+        });
+        let hdrs = vec![("X-Test".to_string(), "1".to_string())];
+        let pl_tok = register_web_source_in(&sources, &format!("http://127.0.0.1:{up_port}/pl.m3u8"), &hdrs, WebSourceKind::Media);
+        let sub_tok = register_web_source_in(&sources, &format!("http://127.0.0.1:{up_port}/sub.srt"), &hdrs, WebSourceKind::Subtitle);
+        fn fetch(port: u16, path: &str, extra: &str) -> (String, Vec<u8>) {
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+            write!(s, "GET {path} HTTP/1.1\r\nHost: x\r\n{extra}\r\n").unwrap();
+            let mut raw = Vec::new();
+            let _ = s.read_to_end(&mut raw);
+            let split = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4).unwrap_or(raw.len());
+            (String::from_utf8_lossy(&raw[..split]).to_string(), raw[split..].to_vec())
+        }
+        // Playlist: URIs rewritten to proxy URLs, headers forwarded upstream.
+        let (head, body) = fetch(proxy_port, &format!("/{pl_tok}"), "");
+        assert!(head.contains("200"), "{head}");
+        let pl = String::from_utf8_lossy(&body).to_string();
+        assert!(pl.contains(&format!("URI=\"http://127.0.0.1:{proxy_port}/")), "{pl}");
+        assert!(!pl.contains("\nseg1.ts"), "{pl}");
+        let seg_url = pl.lines().find(|l| l.starts_with("http://127.0.0.1:")).expect("rewritten segment line");
+        let seg_path = format!("/{}", seg_url.rsplit('/').next().unwrap());
+        let (head2, body2) = fetch(proxy_port, &seg_path, "");
+        assert!(head2.contains("200") && body2 == b"SEGMENTBYTES", "{head2} {:?}", String::from_utf8_lossy(&body2));
+        let seen_reqs = seen.lock().unwrap().clone();
+        assert!(seen_reqs.iter().any(|r| r.to_ascii_lowercase().contains("x-test: 1")), "upstream must receive source headers: {seen_reqs:?}");
+        // Subtitle: SRT converted to WebVTT on serve.
+        let (head3, body3) = fetch(proxy_port, &format!("/{sub_tok}"), "");
+        let sub = String::from_utf8_lossy(&body3).to_string();
+        assert!(head3.contains("200") && sub.starts_with("WEBVTT") && sub.contains("00:01:02.500"), "{head3} {sub}");
+        // Local file: Range request.
+        let fpath = std::env::temp_dir().join(format!("tachipi-webproxy-test-{}.mp4", std::process::id()));
+        let data: Vec<u8> = (0..=255u8).collect();
+        fs::write(&fpath, &data).unwrap();
+        let file_tok = register_web_source_in(&sources, fpath.to_str().unwrap(), &[], WebSourceKind::LocalFile);
+        let (head4, body4) = fetch(proxy_port, &format!("/{file_tok}"), "Range: bytes=10-19\r\n");
+        let _ = fs::remove_file(&fpath);
+        assert!(head4.contains("206") && head4.contains("Content-Range: bytes 10-19/256"), "{head4}");
+        assert_eq!(body4, data[10..=19].to_vec());
     }
 }
 

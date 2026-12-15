@@ -3049,15 +3049,41 @@ pub async fn player_open(state: State<'_, Arc<S>>, manga_id: i64, chapter_id: i6
         // (at the old whole-window rect: the "app is black" bug). The host
         // starts 1x1; the frontend's first player_layout right after the
         // player render carries the real #player-host rect and shows it.
-        if let Some(parent) = hwnd {
+        // (Webvideo — macOS/Linux AVPlayer/GStreamer — has no native host
+        // window: the <video> element is plain DOM inside #player-host.)
+        if st.player.backend() == "mpv" {
+            if let Some(parent) = hwnd {
             let player = st.player.clone();
             let (tx, rx) = std::sync::mpsc::channel::<isize>();
             let _ = app.run_on_main_thread(move || {
                 let _ = tx.send(player.ensure_video_host(parent));
             });
             let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+            }
         }
         st.player.open(&video.url, &video.headers, &mpv_args, &sub_urls, &audio_urls, start, hwnd, None)?;
+        if st.player.backend() != "mpv" {
+            // Webvideo (macOS AVPlayer / Linux GStreamer): no mpv observer —
+            // hand the frontend its media payload (loopback-proxy src +
+            // subtitle tracks + start position) and route ffmpeg seek
+            // thumbnails (player.thumbnail_web) to `player-thumb` events.
+            use tauri::Emitter;
+            let app3 = app.clone();
+            st.player.set_event_sink(std::sync::Arc::new(move |v| {
+                let _ = app3.emit("player-thumb", v);
+            }));
+            if let Some(info) = st.player.take_web_open_info() {
+                let _ = app.emit(
+                    "player-media",
+                    serde_json::json!({
+                        "src": info.src,
+                        "startSecs": info.start_secs,
+                        "backend": st.player.backend(),
+                        "subTracks": info.sub_tracks.iter().map(|t| serde_json::json!({ "url": t.url, "label": t.label })).collect::<Vec<_>>(),
+                    }),
+                );
+            }
+        }
         let mgr = st.player.clone();
         let app2 = st.app.clone();
         let dbtx = st.dbtx.clone();
@@ -3272,10 +3298,12 @@ pub async fn player_layout(state: State<'_, Arc<S>>, x: f64, y: f64, w: f64, h: 
     let st = state.inner().clone();
     let app = st.app.clone();
     // Windows: move/resize the embedded child HWND (must run on the UI
-    // thread). macOS/Linux: mpv is a separate borderless top-level window;
-    // translate the webview-relative rect into screen physical px and drive
-    // mpv's runtime `geometry` property off the main thread (IPC may block
-    // while mpv starts, and that must never freeze the UI).
+    // thread). macOS/Linux webvideo (AVPlayer/GStreamer): the <video>
+    // element is laid out by the DOM, so layout_standalone below no-ops.
+    // The standalone-mpv fallback there translates the webview-relative
+    // rect into screen physical px and drives mpv's runtime `geometry`
+    // property off the main thread (IPC may block while mpv starts, and
+    // that must never freeze the UI).
     #[cfg(windows)]
     {
         let app2 = app.clone();
@@ -3423,7 +3451,8 @@ pub async fn player_overlay_cutout(state: State<'_, Arc<S>>, x: f64, y: f64, w: 
     // macOS (and Linux standalone fallback): the player is a separate
     // top-level window that cannot be hole-punched, so a popup over the
     // video (player-settings popover) minimizes it for as long as it is
-    // open. Off the UI thread: IPC may block while mpv starts.
+    // open. Off the UI thread: IPC may block while mpv starts. (Webvideo
+    // backends no-op in set_popup_hidden: popups are plain DOM there.)
     #[cfg(not(windows))]
     {
         let _ = (x, y, w, h, scale);

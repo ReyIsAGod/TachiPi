@@ -538,9 +538,16 @@ pub struct PlayerDto {
     pub source: String,
     /// Platform-specific install hint when not installed.
     pub install_hint: String,
-    /// Whether this OS/arch has a pinned mpv the in-app Install button can
-    /// download (Windows/macOS, plus Linux x86_64/aarch64).
+    /// Whether this OS/arch has a pinned download the in-app Install
+    /// button can fetch (mpv+ffmpeg on Windows, ffmpeg only on
+    /// macOS/Linux whose players are built into the OS/webview).
     pub can_install: bool,
+    /// Player backend for this OS: "mpv" (Windows), "avplayer" (macOS),
+    /// "gstreamer" (Linux).
+    pub backend: String,
+    /// Whether ffmpeg is available. On macOS/Linux this (not `installed`)
+    /// gates the Install button, which fetches ffmpeg only.
+    pub ffmpeg_installed: bool,
 }
 
 impl PlayerDto {
@@ -552,19 +559,24 @@ impl PlayerDto {
             PlayerStatus::Failed(e) => ("failed".to_string(), e, 0.0),
         };
         let os = std::env::consts::OS;
+        let backend = crate::player::backend_for_os(os).to_string();
         let installed = mgr.installed();
-        let can_install = crate::player::has_pinned_mpv(os, std::env::consts::ARCH);
+        let ffmpeg_installed = mgr.ffmpeg_installed();
+        let can_install = crate::player::has_pinned_player(os, std::env::consts::ARCH);
         let source = crate::player::player_source_hint().to_string();
-        // The Install button downloads the pinned mpv + ffmpeg bundle on
-        // every supported platform (exactly like Windows always did), so
-        // no system-binary hint is needed when it can install. Only
-        // platforms without a pinned build point at the package manager.
-        let install_hint = if installed || can_install {
+        // The Install button downloads the pinned bundle on every
+        // supported platform (mpv+ffmpeg on Windows, ffmpeg only on
+        // macOS/Linux), so no system-binary hint is needed when it can
+        // install. Only platforms without a pinned build point at the
+        // package manager.
+        let install_hint = if backend == "mpv" {
+            if installed || can_install { String::new() } else { crate::player::system_binary_hint(os, "mpv") }
+        } else if ffmpeg_installed || can_install {
             String::new()
         } else {
-            crate::player::system_binary_hint(os, "mpv")
+            crate::player::system_binary_hint(os, "ffmpeg")
         };
-        Self { state, message, frac, installed, log_path: mgr.log_path().to_string_lossy().to_string(), source, install_hint, can_install }
+        Self { state, message, frac, installed, log_path: mgr.log_path().to_string_lossy().to_string(), source, install_hint, can_install, backend, ffmpeg_installed }
     }
 }
 
