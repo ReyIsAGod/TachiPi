@@ -21,7 +21,7 @@ use tauri::State;
 
 pub type CmdResult<T> = Result<T, String>;
 
-async fn run_blocking<T, F>(f: F) -> CmdResult<T>
+pub(crate) async fn run_blocking<T, F>(f: F) -> CmdResult<T>
 where
     F: FnOnce() -> Result<T> + Send + 'static,
     T: Send + 'static,
