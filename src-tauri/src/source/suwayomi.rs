@@ -70,9 +70,56 @@ fn gql_client() -> &'static reqwest::blocking::Client {
 /// "No such host is known (anichan.net)") — each is really "this extension /
 /// this source site can't run here", which we now say plainly (keeping the
 /// host/package detail). Unknown errors pass through untouched.
+fn extract_host(msg: &str) -> Option<String> {
+    // "(db.videasy.to)" parenthesized at the end, or "UnknownHostException: db.videasy.to".
+    if let Some(rest) = msg.rsplit('(').next() {
+        if let Some(h) = rest.strip_suffix(')') {
+            let h = h.trim();
+            if h.contains('.') && !h.contains(char::is_whitespace) {
+                return Some(h.to_string());
+            }
+        }
+    }
+    let low = msg.to_lowercase();
+    for marker in ["unknownhostexception:", "failed to resolve ", "resolve "] {
+        if let Some(i) = low.find(marker) {
+            let tail = msg[i + marker.len()..].trim();
+            let tok = tail
+                .split(|c: char| c.is_whitespace() || c == ':' || c == '"')
+                .next()
+                .unwrap_or("");
+            if tok.contains('.') {
+                return Some(tok.trim_matches('"').to_string());
+            }
+        }
+    }
+    None
+}
+
+fn http_error_code(low: &str) -> Option<u16> {
+    for p in ["http error ", "http status ", "status code ", "http "] {
+        if let Some(i) = low.find(p) {
+            let tail = &low[i + p.len()..];
+            let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if digits.len() == 3 {
+                if let Ok(c) = digits.parse() {
+                    return Some(c);
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn friendly_server_error(msg: &str) -> String {
     let low = msg.to_lowercase();
     let clean = |s: &str| s.trim().trim_matches('"').to_string();
+    // Our own GraphQL endpoint unreachable (transport-level reqwest error).
+    if (low.contains("127.0.0.1") || low.contains("localhost"))
+        && (low.contains("connection refused") || low.contains("error sending request"))
+    {
+        return "Couldn't reach the extension server — is it running? Start it in Settings → Extension servers.".into();
+    }
     if low.contains("unsupported anime extension generation") {
         let gen = msg.split("generation").nth(1).and_then(|r| r.trim().split_whitespace().next()).unwrap_or("?");
         // Quote the server's own supported set (it says "supports
@@ -105,21 +152,131 @@ pub fn friendly_server_error(msg: &str) -> String {
         // surfacing the raw Kotlin/UninitializedPropertyAccessException.
         return "This source couldn't load this anime — one of its episodes has no playable URL yet (the extension returned it without one). Try another episode or a different source.".into();
     }
+    if low.contains("cloudflare bypass") {
+        return "This source is behind Cloudflare and the server's bypass (FlareSolverr) is off, so the server can't get past it. Run FlareSolverr locally (server.conf: server.flareSolverrEnabled), or pick a different source.".into();
+    }
+    if low.contains("webview solve produced no cookies") || (low.contains("cloudflare") && low.contains("no cookies")) {
+        return "The source's Cloudflare check blocked the server's built-in browser (WebView solve returned no cookies). Try again in a bit, or pick a different source — some sites block automated browsers entirely.".into();
+    }
+    if low.contains("please enter the token")
+        || low.contains("enter api key")
+        || low.contains("token in extension settings")
+        || low.contains("api key in extension settings")
+        || low.contains("manually added if not logged in")
+        || low.contains("not logged in")
+    {
+        return "This source needs a token/API key or a login from its own site. The extension server doesn't expose an editor for extension settings here, so this source can't be used in TachiPi yet — pick a source that doesn't require a key.".into();
+    }
+    if low.contains("unknownhost")
+        || low.contains("hostname resolution")
+        || low.contains("failed to resolve")
+        || low.contains("name or service not known")
+        || low.contains("nodename nor servname")
+        || low.contains("temporary failure in name resolution")
+    {
+        return match extract_host(msg) {
+            Some(h) => format!("The source's site ({h}) couldn't be reached — its domain didn't resolve. It may be down; try again later, or pick a different source."),
+            None => "The source's site couldn't be reached — its domain didn't resolve. It may be down; try again later, or pick a different source.".into(),
+        };
+    }
+    if let Some(rest) = low.split("failed to connect to ").nth(1) {
+        let tok = rest.split_whitespace().next().unwrap_or("");
+        let host = tok.split('/').next().unwrap_or(tok);
+        let host = host.split(':').next().unwrap_or(host);
+        if !host.is_empty() {
+            return format!("Couldn't connect to the source's host ({}) — it refused or dropped the connection. Try again later, or pick a different source or server.", clean(host));
+        }
+    }
+    if low.contains("connection reset") {
+        return "The connection to the source was reset mid-request — usually transient. Try again, or pick a different source or server.".into();
+    }
+    if low.contains("waktu habis") || low.contains("timed out") || low.contains("timeout") {
+        return "The source took too long to respond (timed out). Try again — if it keeps timing out, pick a different server or source.".into();
+    }
+    if let Some(code) = http_error_code(&low) {
+        return match code {
+            403 => "The source's site refused the request (HTTP 403) — usually bot/Cloudflare protection. Try again later, or pick a different source.".into(),
+            400 => "The source's site returned HTTP 400 for this request — the extension may be outdated or the site changed. Try again later, or pick a different source.".into(),
+            404 => "The source's site returned HTTP 404 — that page/episode no longer exists there. Pick a different source or server.".into(),
+            c => format!("The source's site returned HTTP {c}. Try again later, or pick a different source."),
+        };
+    }
+    let core = msg.rsplit(") : ").next().unwrap_or(msg).trim();
+    if core.to_lowercase() == "no result" {
+        return "The source returned no playable videos for this episode — try a different server (hoster), or another source.".into();
+    }
+    if !core.is_empty() && !core.contains(char::is_whitespace) && core.contains('.') && core.len() <= 80 && !core.contains('/') && !core.contains(':') {
+        return format!("The source ({}) couldn't be fetched — the extension reported only its domain, so the site is likely down or blocking the server. Try again later, or pick a different source.", clean(core));
+    }
     msg.to_string()
 }
 
-/// Runs a GraphQL query/mutation and returns `data`. GraphQL-level errors become `Err`.
+/// Runs a GraphQL query/mutation and returns `data`. GraphQL-level errors
+/// become `Err` (friendly-mapped). Read-style fetch operations retry
+/// transient network failures twice (DNS hiccups, resets, source
+/// timeouts); writes like installs are never retried.
 pub fn gql(base: &str, query: &str, vars: Value) -> Result<Value> {
+    let retryable = query.contains("fetch");
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match gql_once(base, query, &vars) {
+            Ok(v) => return Ok(v),
+            Err(raw) => {
+                if retryable && attempt < 3 && is_transient(&raw) {
+                    std::thread::sleep(std::time::Duration::from_millis(if attempt == 1 { 700 } else { 1800 }));
+                    continue;
+                }
+                return Err(anyhow!(friendly_server_error(&raw)));
+            }
+        }
+    }
+}
+
+fn is_transient(raw: &str) -> bool {
+    let low = raw.to_lowercase();
+    [
+        "timed out",
+        "timeout",
+        "waktu habis",
+        "unknownhost",
+        "hostname resolution",
+        "failed to resolve",
+        "name or service not known",
+        "no such host",
+        "nodename nor servname",
+        "temporary failure in name resolution",
+        "failed to connect",
+        "connection reset",
+        "connection refused",
+        "connection closed",
+        "broken pipe",
+        "temporarily unavailable",
+        "http error 502",
+        "http error 503",
+        "http error 429",
+        "http 502",
+        "http 503",
+        "http 429",
+        "network is unreachable",
+    ]
+    .iter()
+    .any(|p| low.contains(p))
+}
+
+fn gql_once(base: &str, query: &str, vars: &Value) -> std::result::Result<Value, String> {
     let resp: Value = gql_client()
         .post(format!("{}/api/graphql", norm(base)))
         .json(&json!({ "query": query, "variables": vars }))
-        .send()?
-        .error_for_status()?
-        .json()?;
+        .send()
+        .map_err(|e| e.to_string())?
+        .error_for_status()
+        .map_err(|e| e.to_string())?
+        .json()
+        .map_err(|e| e.to_string())?;
     if let Some(errs) = resp.get("errors").and_then(|e| e.as_array()).filter(|e| !e.is_empty()) {
         let msg = errs[0]["message"].as_str().unwrap_or("GraphQL error");
-        let msg = msg.lines().next().unwrap_or(msg);
-        return Err(anyhow!(friendly_server_error(msg)));
+        return Err(msg.lines().next().unwrap_or(msg).to_string());
     }
     Ok(resp["data"].clone())
 }
@@ -513,6 +670,38 @@ mod tests {
         let late = friendly_server_error("Exception while fetching data (/fetchAnimeAndEpisodes) : lateinit property url has not been initialized");
         assert!(late.contains("couldn't load this anime") && late.contains("no playable URL"), "{late}");
         assert!(!late.contains("lateinit"), "{late}");
+    }
+
+    #[test]
+    fn user_reported_source_errors_are_friendly() {
+        let cases: &[(&str, &[&str])] = &[
+            ("Exception while fetching data (/fetchSourceAnime) : Cloudflare bypass currently disabled", &["FlareSolverr"]),
+            ("Exception while fetching data (/fetchSourceAnime) : Cloudflare WebView solve produced no cookies for https://cinemacity.cc/f/sort=news_read/order=desc/", &["no cookies"]),
+            ("Exception while fetching data (/fetchSourceAnime) : This is usually a temporary error during hostname resolution and means that the local server did not receive a response from an authoritative server (db.videasy.to)", &["db.videasy.to", "couldn't be reached"]),
+            ("Exception while fetching data (/fetchHosterVideos) : : Waktu habis (10d)", &["timed out"]),
+            ("Exception while fetching data (/fetchSourceAnime) : Please enter the token in extension settings.", &["token/API key"]),
+            ("Exception while fetching data (/fetchSourceAnime) : Please enter api key in extension settings", &["token/API key"]),
+            ("Exception while fetching data (/fetchSourceAnime) : Addons must be manually added if not logged in", &["token/API key"]),
+            ("Exception while fetching data (/fetchSourceAnime) : Failed to connect to flixhub.net/103.123.169.192:443", &["flixhub.net", "Couldn't connect"]),
+            ("Exception while fetching data (/fetchSourceAnime) : HTTP error 400", &["400"]),
+            ("Exception while fetching data (/fetchSourceAnime) : hdmovix.cc", &["hdmovix.cc", "couldn't be fetched"]),
+            ("Exception while fetching data (/fetchSourceAnime) : Cloudflare WebView solve produced no cookies for https://nepu.io/discovery?filter=null&page=1", &["no cookies"]),
+            ("Exception while fetching data (/fetchSourceAnime) : HTTP error 403", &["403"]),
+            ("Exception while fetching data (/fetchSourceAnime) : Connection reset", &["reset"]),
+            ("No result", &["no playable videos"]),
+            ("error sending request for url (http://127.0.0.1:4567/api/graphql): error trying to connect: tcp connect error: Connection refused (os error 10061)", &["extension server", "Settings"]),
+        ];
+        for (raw, needles) in cases {
+            let out = friendly_server_error(raw);
+            for n in *needles {
+                assert!(out.contains(n), "{raw:?} -> {out:?} missing {n}");
+            }
+        }
+        assert!(is_transient("Waktu habis (10d)"));
+        assert!(is_transient("Connection reset"));
+        assert!(is_transient("Failed to connect to flixhub.net/103.123.169.192:443"));
+        assert!(!is_transient("Cannot query field \"x\" on type \"Query\""));
+        assert!(!is_transient("Anime source 7055 not found"));
     }
 
     fn ext(pkg: &str, code: i64, apk: &str) -> ExtInfo {

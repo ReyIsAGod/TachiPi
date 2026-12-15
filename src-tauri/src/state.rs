@@ -115,6 +115,7 @@ impl AppState {
         let dl_dir = db.setting("dl_dir").unwrap_or_else(|| default_downloads_dir().to_string_lossy().to_string());
         let manage = db.setting("manage_server").as_deref() != Some("0");
         let srv = ServerManager::new();
+        srv.set_webview_enabled(db.setting("anime_webview").as_deref() != Some("0"));
         let sync_on = db.setting("sync_enabled").as_deref() == Some("1");
         let sync_m = SyncManager::new();
         sync_m.configure(

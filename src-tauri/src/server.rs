@@ -104,6 +104,8 @@ pub struct ServerManager {
     // A status change (Installing -> Stopped/Running) invalidates.
     java_cache: Arc<Mutex<Option<(Status, Instant, Option<PathBuf>)>>>,
     version_cache: Arc<Mutex<Option<(Status, Instant, Option<String>)>>>,
+    /// Fork CEF WebView switch (`server.kcefEnabled`), applied at spawn.
+    webview_enabled: Arc<AtomicBool>,
 }
 
 fn set(status: &Arc<Mutex<Status>>, s: Status) {
@@ -201,6 +203,7 @@ impl ServerManager {
             root,
             java_cache: Arc::new(Mutex::new(None)),
             version_cache: Arc::new(Mutex::new(None)),
+            webview_enabled: Arc::new(AtomicBool::new(true)),
         };
         if m.installed() {
             *m.status.lock().unwrap() = Status::Stopped;
@@ -391,6 +394,7 @@ impl ServerManager {
             root: self.root.clone(),
             java_cache: self.java_cache.clone(),
             version_cache: self.version_cache.clone(),
+            webview_enabled: self.webview_enabled.clone(),
         }
     }
 
@@ -406,7 +410,7 @@ impl ServerManager {
         self.stop_requested.store(false, Ordering::SeqCst);
         set(&self.status, Status::Starting);
         let (status, child, stop) = (self.status.clone(), self.child.clone(), self.stop_requested.clone());
-        let (install, data, log) = (self.install_dir(), self.data_dir(), self.log_path());
+        let (install, data, log, webview) = (self.install_dir(), self.data_dir(), self.log_path(), self.webview_enabled());
         let base = self.base_url();
         std::thread::spawn(move || {
             if is_up(&base) {
@@ -417,7 +421,7 @@ impl ServerManager {
                 set(&status, Status::Running);
                 return;
             }
-            match spawn_server(&install, &data, &log) {
+            match spawn_server(&install, &data, &log, webview) {
                 Err(e) => set(&status, Status::Failed(format!("Could not start the server: {e}"))),
                 Ok(c) => {
                     *child.lock().unwrap() = Some(c);
@@ -446,6 +450,19 @@ impl ServerManager {
                 }
             }
         });
+    }
+
+    pub fn webview_enabled(&self) -> bool {
+        self.webview_enabled.load(Ordering::SeqCst)
+    }
+
+    pub fn set_webview_enabled(&self, on: bool) {
+        self.webview_enabled.store(on, Ordering::SeqCst);
+    }
+
+    pub fn restart(&self) {
+        self.stop();
+        self.start();
     }
 
     pub fn stop(&self) {
@@ -648,7 +665,7 @@ fn log_tail(log: &Path) -> String {
     format!("Log: {}", lines.into_iter().rev().collect::<Vec<_>>().join(" | "))
 }
 
-fn spawn_server(install: &Path, data: &Path, log: &Path) -> Result<Child> {
+fn spawn_server(install: &Path, data: &Path, log: &Path, webview: bool) -> Result<Child> {
     let java = find_java(install).ok_or_else(|| anyhow!("Java runtime not found in {}", install.display()))?;
     fs::create_dir_all(data)?;
     let out = File::create(log)?;
@@ -661,7 +678,8 @@ fn spawn_server(install: &Path, data: &Path, log: &Path) -> Result<Child> {
         .arg(p("port", &PORT.to_string()))
         .arg(p("initialOpenInBrowserEnabled", "false"))
         .arg(p("systemTrayEnabled", "false"))
-        .arg(p("webUIEnabled", "false"));
+        .arg(p("webUIEnabled", "false"))
+        .arg(p("kcefEnabled", if webview { "true" } else { "false" }));
     // Advanced: extra JVM options, e.g. a custom trust store behind a corporate proxy.
     if let Ok(extra) = std::env::var("TACHIPI_JAVA_OPTS") {
         cmd.args(extra.split_whitespace());

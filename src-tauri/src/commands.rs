@@ -54,7 +54,7 @@ pub async fn app_meta(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Value> 
     let (engine_webview_on, engine_audio_pref, engine_quality_pref) = {
         let db = st.db();
         (
-            db.setting("anime_webview").as_deref() == Some("1"),
+            db.setting("anime_webview").as_deref() != Some("0"),
             crate::state::anime_audio_pref(&db),
             crate::state::anime_quality_pref(&db),
         )
@@ -2808,7 +2808,7 @@ fn engine_dto_blocking(state: &AppState) -> EngineDto {
     let (webview_on, audio_pref, quality_pref) = {
         let db = state.db();
         (
-            db.setting("anime_webview").as_deref() == Some("1"),
+            db.setting("anime_webview").as_deref() != Some("0"),
             crate::state::anime_audio_pref(&db),
             crate::state::anime_quality_pref(&db),
         )
@@ -2838,6 +2838,12 @@ pub async fn set_engine_webview(state: State<'_, Arc<S>>, on: bool) -> CmdResult
     let st = state.inner().clone();
     run_blocking(move || {
         st.db().set_setting("anime_webview", if on { "1" } else { "0" });
+        // The fork reads kcefEnabled only at spawn: push the flag into the
+        // manager and restart a running managed server so it takes effect.
+        st.srv.set_webview_enabled(on);
+        if st.manage_server.load(AO::SeqCst) && st.srv.status() == crate::server::Status::Running {
+            st.srv.restart();
+        }
         Ok(())
     })
     .await
@@ -3999,13 +4005,14 @@ mod tests {
         let (webview_on, audio_pref) = rx.recv_timeout(Duration::from_secs(10)).expect("engine pref fields deadlocked");
         assert!(webview_on);
         assert_eq!(audio_pref, "dub");
-        // Defaults on a bare DB: webview off, audio pref subs.
+        // Defaults on a bare DB: webview on (matches the fork's CEF
+        // default), audio pref subs.
         let db = Db::open_in_memory_for_test();
         let (webview_on, audio_pref) = {
             let guard = &db;
-            (guard.setting("anime_webview").as_deref() == Some("1"), crate::state::anime_audio_pref(guard))
+            (guard.setting("anime_webview").as_deref() != Some("0"), crate::state::anime_audio_pref(guard))
         };
-        assert!(!webview_on);
+        assert!(webview_on);
         assert_eq!(audio_pref, "sub");
     }
 
