@@ -2440,10 +2440,34 @@ pub async fn anime_add_repository(state: State<'_, Arc<S>>, url: String) -> CmdR
     .await
 }
 
+/// Strip the redundant leading "Aniyomi:" every anime repo index puts on
+/// extension names ("Aniyomi: HiAnime"). Browse → Extensions already groups
+/// these under "Anime", so the prefix is noise there. Only the first prefix
+/// goes ("Aniyomi: Re:ANIME" → "Re:ANIME"); names without it — and a bare
+/// "Aniyomi:" with nothing after it — come back trimmed and unchanged.
+fn clean_anime_ext_name(name: &str) -> String {
+    let trimmed = name.trim();
+    match trimmed.get(.."aniyomi:".len()) {
+        Some(head) if head.eq_ignore_ascii_case("aniyomi:") => {
+            let rest = trimmed["aniyomi:".len()..].trim();
+            if rest.is_empty() {
+                trimmed.to_string()
+            } else {
+                rest.to_string()
+            }
+        }
+        _ => trimmed.to_string(),
+    }
+}
+
 /// Parse one Aniyomi `index.min.json` payload (Tachiyomi repo format).
 /// Pure function so the canned official-index shape is unit-tested below.
 fn parse_anime_index(json: &str) -> Result<Vec<AnimeIndexItem>> {
-    Ok(serde_json::from_str(json)?)
+    let mut items: Vec<AnimeIndexItem> = serde_json::from_str(json)?;
+    for it in &mut items {
+        it.name = clean_anime_ext_name(&it.name);
+    }
+    Ok(items)
 }
 
 #[tauri::command]
@@ -2510,7 +2534,9 @@ pub async fn anime_list_available_extensions(state: State<'_, Arc<S>>) -> CmdRes
                 let inst_code = installed.get(&it.pkg);
                 merged.push(AnimeExtDto {
                     pkg: it.pkg.clone(),
-                    name: it.name.clone(),
+                    // Idempotent re-clean: also covers items served from the
+                    // pre-fix repo cache, which bypasses parse_anime_index.
+                    name: clean_anime_ext_name(&it.name),
                     lang: it.lang.clone(),
                     version: it.version.clone(),
                     code: it.code,
@@ -2532,7 +2558,9 @@ pub async fn anime_list_available_extensions(state: State<'_, Arc<S>>) -> CmdRes
                 let parsed: Vec<serde_json::Value> = serde_json::from_str(sources_json).unwrap_or_default();
                 merged.push(AnimeExtDto {
                     pkg: pkg.clone(),
-                    name: name.clone(),
+                    // Rows installed before the name cleanup still carry the
+                    // "Aniyomi:" prefix in the DB; strip it for display.
+                    name: clean_anime_ext_name(name),
                     lang: lang.clone(),
                     version: version.clone(),
                     code: *code,
@@ -4026,12 +4054,33 @@ mod tests {
         let items = parse_anime_index(json).unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].pkg, "eu.kanade.tachiyomi.animeextension.all.googledrive");
+        // Display names lose the redundant "Aniyomi:" repo prefix at parse.
+        assert_eq!(items[0].name, "Google Drive");
+        assert_eq!(items[1].name, "Jellyfin");
         assert_eq!(items[0].code, 15);
         assert_eq!(items[0].sources[0].id, "4222017068256633289");
         assert_eq!(items[1].sources.len(), 2);
         // A malformed payload is an error, not a panic (callers fall back to cache).
         assert!(parse_anime_index("not json").is_err());
         assert!(parse_anime_index("{}").is_err());
+    }
+
+    #[test]
+    fn clean_anime_ext_name_strips_aniyomi_prefix() {
+        assert_eq!(clean_anime_ext_name("Aniyomi: HiAnime"), "HiAnime");
+        // Case-insensitive, space after the colon optional, ends trimmed.
+        assert_eq!(clean_anime_ext_name("aniyomi:Jellyfin"), "Jellyfin");
+        assert_eq!(clean_anime_ext_name("  Aniyomi:  Google Drive  "), "Google Drive");
+        // Only the first prefix goes; later colons are part of the name.
+        assert_eq!(clean_anime_ext_name("Aniyomi: Re:ANIME"), "Re:ANIME");
+        // No prefix / nothing after it / empty: unchanged (trimmed).
+        assert_eq!(clean_anime_ext_name("HiAnime"), "HiAnime");
+        assert_eq!(clean_anime_ext_name("NotAniyomi: Foo"), "NotAniyomi: Foo");
+        assert_eq!(clean_anime_ext_name("Aniyomi"), "Aniyomi");
+        assert_eq!(clean_anime_ext_name("Aniyomi: "), "Aniyomi:");
+        assert_eq!(clean_anime_ext_name(""), "");
+        // Multi-byte leading char must not panic on the prefix slice.
+        assert_eq!(clean_anime_ext_name("Éclair: Foo"), "Éclair: Foo");
     }
 
     #[test]
