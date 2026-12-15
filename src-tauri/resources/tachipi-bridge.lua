@@ -102,6 +102,16 @@ if mp.get_property("platform") ~= "windows" then
     mp.add_forced_key_binding("SPACE", "tachipi-key-pause", function() mp.commandv("cycle", "pause") end)
     mp.add_forced_key_binding("k", "tachipi-key-pause-k", function() mp.commandv("cycle", "pause") end)
     mp.add_forced_key_binding("f", "tachipi-key-fs", function() mp.commandv("script-message", "tachipi-fs") end)
+    -- Esc mirrors the webview: exit fullscreen if fullscreen, else ask the
+    -- frontend to close the player. Forced, so mpv's native Esc handling
+    -- doesn't also fire (that double-toggled/desynced the frontend state).
+    mp.add_forced_key_binding("ESC", "tachipi-key-esc", function()
+        if mp.get_property_bool("fullscreen") then
+            mp.commandv("script-message", "tachipi-fs")
+        else
+            mp.commandv("script-message", "tachipi-esc")
+        end
+    end)
     mp.add_forced_key_binding("LEFT", "tachipi-key-seek-back", function() mp.commandv("seek", "-10", "relative") end)
     mp.add_forced_key_binding("RIGHT", "tachipi-key-seek-fwd", function() mp.commandv("seek", "10", "relative") end)
     mp.add_forced_key_binding("UP", "tachipi-key-vol-up", function() volume_by(10) end)

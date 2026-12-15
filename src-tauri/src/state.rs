@@ -77,6 +77,8 @@ pub struct AppState {
     /// resolution used to open a fresh DB connection and parse every
     /// extension's sources JSON on every call.
     pub ext_pkg_cache: Mutex<Option<(std::time::Instant, std::collections::HashMap<String, String>, Option<String>)>>,
+    /// LAN screencast session state (see cast.rs).
+    pub cast: crate::cast::CastManager,
 }
 
 pub fn default_downloads_dir() -> PathBuf {
@@ -141,6 +143,7 @@ impl AppState {
             page_count_cache: Mutex::new(std::collections::HashMap::new()),
             duration_backfill_inflight: Mutex::new(HashSet::new()),
             ext_pkg_cache: Mutex::new(None),
+            cast: crate::cast::CastManager::new(),
         });
         state.spawn_image_server();
         // Very first launch ever (no setting recorded, no library yet, server

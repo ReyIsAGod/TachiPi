@@ -986,6 +986,44 @@ pub async fn set_downloads_paused(state: State<'_, Arc<S>>, paused: bool) -> Cmd
     Ok(())
 }
 
+// ---- LAN screencast (cast.rs) ----
+
+#[tauri::command]
+pub async fn cast_start(state: State<'_, Arc<S>>) -> CmdResult<crate::cast::CastStatus> {
+    let st = state.inner().clone();
+    crate::cast::start(&st).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn cast_stop(state: State<'_, Arc<S>>) -> CmdResult<crate::cast::CastStatus> {
+    let st = state.inner().clone();
+    Ok(crate::cast::stop(&st))
+}
+
+#[tauri::command]
+pub async fn cast_status(state: State<'_, Arc<S>>) -> CmdResult<crate::cast::CastStatus> {
+    Ok(state.cast.status())
+}
+
+#[tauri::command]
+pub async fn cast_set_fps(state: State<'_, Arc<S>>, fps: u32) -> CmdResult<crate::cast::CastStatus> {
+    let st = state.inner().clone();
+    Ok(crate::cast::set_fps(&st, fps))
+}
+
+/// Find DLNA/UPnP MediaRenderer TVs on the LAN (SSDP, ~3.5s scan).
+#[tauri::command]
+pub async fn cast_discover() -> CmdResult<Vec<crate::cast::DiscoveredDevice>> {
+    run_blocking(crate::cast::discover).await
+}
+
+/// Push the live cast stream URL to a discovered TV (DLNA AVTransport).
+#[tauri::command]
+pub async fn cast_to_device(state: State<'_, Arc<S>>, control_url: String) -> CmdResult<()> {
+    let st = state.inner().clone();
+    run_blocking(move || crate::cast::push_to_device(&st, &control_url)).await
+}
+
 #[tauri::command]
 pub async fn cancel_download(state: State<'_, Arc<S>>, id: u64) -> CmdResult<()> {
     let st = state.inner().clone();
@@ -3002,6 +3040,8 @@ pub async fn player_open(state: State<'_, Arc<S>>, manga_id: i64, chapter_id: i6
                 let name = ev["args"][0].as_str().unwrap_or("");
                 if name == "tachipi-fs" {
                     let _ = app2.emit("player-fs-click", serde_json::json!({}));
+                } else if name == "tachipi-esc" {
+                    let _ = app2.emit("player-esc", serde_json::json!({}));
                 } else if name == "tachipi-thumb-render" {
                     let raw = ev["args"][1].as_str().unwrap_or("");
                     if let Ok(mut data) = serde_json::from_str::<serde_json::Value>(raw) {

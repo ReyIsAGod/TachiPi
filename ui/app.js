@@ -485,6 +485,7 @@ const ICON_OUTLINES = {
   radioUnchecked: '<path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8z"/>',
 };
 const ICON_PATHS2 = {
+  cast: '<path d="M1 18v2h3v-3H1zm0-4h3v-4H1v4zm0-8v3h3V6H1zm4 12v3h16v-3H5zm12-8l-7 6v3l10-8.5L10 2v3z"/>',
   refresh: '<path d="M17.65 6.35A7.958 7.958 0 0 0 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0 1 12 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/>',
   sync: '<path d="M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46A7.93 7.93 0 0 0 20 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74A7.93 7.93 0 0 0 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z"/>',
   label: '<path d="M17.63 5.84C17.27 5.33 16.67 5 16 5L5 5.01C3.9 5.01 3 5.9 3 7v10c0 1.1.9 1.99 2 1.99L16 19c.67 0 1.27-.33 1.63-.84L22 12l-4.37-6.16z"/>',
@@ -4448,6 +4449,7 @@ async function renderHidden() {
 const SETTINGS_SECTIONS = [
   { id: "sidebar", label: "Sidebar" },
   { id: "server", label: "Extension servers" },
+  { id: "cast", label: "Cast to TV" },
   { id: "browse", label: "Browse & search" },
   { id: "sync", label: "Sync" },
   { id: "downloads", label: "Downloads" },
@@ -4530,7 +4532,7 @@ function buildSettingsNav(root) {
 }
 function iconForSection(id) {
   const map = {
-    sidebar: "browse", server: "extension", lightnovels: "menuBook", anime: "play", browse: "public", sync: "sync",
+    sidebar: "browse", server: "extension", cast: "cast", lightnovels: "menuBook", anime: "play", browse: "public", sync: "sync",
     downloads: "download", hidden: "visibilityOff", appearance: "palette",
     updates: "update", reader: "menuBook", keybinds: "keyboard", advanced: "extension", trackers: "label", about: "info",
   };
@@ -4573,7 +4575,7 @@ async function renderSettings() {
   // All four reads in PARALLEL (independent): serial awaits made the
   // tab crawl, especially while a download saturates CPU/IO — the page
   // painted nothing until the slowest finished.
-  const [settings] = await Promise.all([invoke("get_settings"), loadStores(), loadLnRepos(), loadAnimeRepos()]);
+  const [settings, , , , castSt] = await Promise.all([invoke("get_settings"), loadStores(), loadLnRepos(), loadAnimeRepos(), invoke("cast_status").catch(() => null)]);
   S.settings = settings || {};
   const s = S.settings;
   const navRows = S.navOrder.map((key, i) => {
@@ -4634,6 +4636,10 @@ async function renderSettings() {
       <div id="set-ln-repos">${lnReposHtml()}</div>
       <div class="field" style="margin-top:12px"><label>Anime</label><span class="faint small">Aniyomi APK repositories (index.min.json). Installs happen in Browse → Extensions.</span></div>
       <div id="set-anime-repos">${animeReposHtml()}</div>
+    </div>
+    <div class="set-section" data-set-section="cast" id="set-sec-cast"><h2>${icon("cast")} Cast to TV</h2>
+      <p class="hint">Stream this app window live to a smart TV or phone on the same network — open the cast address in any browser there, or scan the QR code. The whole app mirrors exactly as you use it here.</p>
+      <div id="set-cast-body">${castSettingsHtml(castSt)}</div>
     </div>
     <div class="set-section" data-set-section="browse" id="set-sec-browse"><h2>${icon("public")} Browse & search</h2>
       <p class="hint">Pin sources on the Browse page (pin icon) to keep them at the top of the source list. Turn this on to only show global-search results from pinned sources. “Hide series already in library” removes library series from Browse source listings and global search results.</p>
@@ -4842,6 +4848,70 @@ function syncSettingsHtml(sy, s) {
       <button class="btn small primary" id="set-sync-add">Pair device</button></div>
     ${rows}
     <div class="field"><label>Log file</label><span class="code">${esc(sy.logPath || "")}</span></div>`;
+}
+let _lastCastStatus = null;
+let _castDevices = [];
+function castSettingsHtml(st) {
+  if (st) _lastCastStatus = st;
+  const fps = st?.fps === 30 ? 30 : 60;
+  const fpsField = `<div class="field"><label>Frame rate</label><span class="seg" id="set-cast-fps"><button class="${fps === 30 ? "active" : ""}" data-cast-fps="30">30 fps</button><button class="${fps === 60 ? "active" : ""}" data-cast-fps="60">60 fps</button></span><span class="faint small">60 is smoother; 30 uses less CPU/bandwidth.</span></div>`;
+  if (!st || !st.running) {
+    return `${fpsField}<div class="field"><label></label><button class="btn" id="set-cast-start">${icon("cast")} Start casting</button>
+      <span class="faint small">Anyone on your network with the cast address can view while casting is on — stop it when you're done.</span></div>
+      ${st && st.error ? `<p class="hint" style="color:var(--bad)">${esc(st.error)}</p>` : ""}`;
+  }
+  return `<div class="field"><label>Cast address</label><span class="code" style="flex:1;max-width:380px;overflow:hidden;text-overflow:ellipsis">${esc(st.url || "")}</span>
+    <button class="btn small danger" id="set-cast-stop">Stop casting</button></div>
+    ${fpsField}
+    ${st.mdnsUrl ? `<div class="field"><label>Or on the TV directly</label><span class="code">${esc(st.mdnsUrl)}</span><span class="faint small">Type this in the TV's browser — no QR scan or token needed.</span></div>` : ""}
+    ${st.qrSvg ? `<div class="field"><label>Scan with your phone / TV</label><div class="sync-qr">${st.qrSvg}</div></div>` : ""}
+    ${st.audioError ? `<p class="hint" style="color:var(--bad)">${esc(st.audioError)} — sound stays on this computer.</p>` : st.audio ? `<p class="hint">Sound plays on the casting device; this computer is muted while someone is listening.</p>` : ""}
+    <div class="field" style="margin-top:14px"><label>Devices on your network</label><button class="btn small" id="set-cast-discover">${icon("cast")} Find TVs</button></div>
+    <div id="set-cast-devices"><p class="faint" style="padding:8px">Press “Find TVs” to list DLNA TVs on this network, then cast to one directly — nothing to open or type on the TV. (Sound plays on the TV too.)</p></div>
+    ${st.error ? `<p class="hint" style="color:var(--bad)">${esc(st.error)}</p>` : ""}`;
+}
+function castBodyRefresh(root, st) {
+  const host = $("#set-cast-body", root);
+  if (host) { host.innerHTML = castSettingsHtml(st); bindCastButtons(root); }
+}
+function bindCastButtons(root) {
+  $("#set-cast-start", root)?.addEventListener("click", async () => {
+    try { const st = await invoke("cast_start"); castBodyRefresh(root, st); toast("Casting started"); }
+    catch (e) { toast(String(e), { err: true }); castBodyRefresh(root, await invoke("cast_status").catch(() => null)); }
+  });
+  $("#set-cast-stop", root)?.addEventListener("click", async () => {
+    castBodyRefresh(root, await invoke("cast_stop").catch(() => null));
+  });
+  $("#set-cast-fps", root)?.addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-cast-fps]"); if (!b) return;
+    const st = await invoke("cast_set_fps", { fps: +b.dataset.castFps }).catch(() => null);
+    if (st) castBodyRefresh(root, st);
+  });
+  $("#set-cast-discover", root)?.addEventListener("click", async () => {
+    const host = $("#set-cast-devices", root);
+    if (host) host.innerHTML = `<span class="spin-row"><span class="spinner"></span> Searching…</span>`;
+    try { _castDevices = (await invoke("cast_discover")) || []; }
+    catch (e) { _castDevices = []; toast(String(e), { err: true }); }
+    renderCastDevices(root);
+  });
+}
+function renderCastDevices(root) {
+  const host = $("#set-cast-devices", root);
+  if (!host) return;
+  if (!_castDevices.length) {
+    host.innerHTML = `<p class="faint" style="padding:8px">No DLNA TVs found. Make sure the TV is on and on the same network — or open the cast address above in its browser instead.</p>`;
+    return;
+  }
+  host.innerHTML = `<div class="list">${_castDevices.map((d, i) => `<div class="row"><div class="row-main"><strong>${esc(d.name)}</strong></div><button class="btn small primary" data-cast-dev="${i}">${icon("cast")} Cast</button></div>`).join("")}</div>`;
+  host.querySelectorAll("[data-cast-dev]").forEach((b) => b.onclick = async () => {
+    const dev = _castDevices[+b.dataset.castDev];
+    const st = _lastCastStatus;
+    if (!dev || !st?.url) return;
+    b.disabled = true;
+    try { await invoke("cast_to_device", { controlUrl: dev.controlUrl }); toast(`Casting to ${dev.name}`); }
+    catch (e) { toast(String(e), { err: true }); }
+    b.disabled = false;
+  });
 }
 function lnSettingsHtml(ln, s) {
   const st = { notInstalled: "Not installed", installing: ln.message || "Installing…", stopped: "Stopped", starting: "Starting…", running: "Running", failed: ln.message || "Failed" }[ln.state] || ln.state || "—";
@@ -5322,6 +5392,7 @@ function bindSettings(root) {
     S.importing = false; updateImportProgressUi();
     if (btn) btn.disabled = false;
   });
+  bindCastButtons(root);
   bindSettingsTail(root, set);
 }
 async function syncApplyScope(mode, extension, selected) {
@@ -5923,6 +5994,12 @@ async function boot() {
   await listen("player-fs-click", () => {
     const rd = S.reader;
     if (rd && rd.kind === "anime") togglePlayerFullscreen(rd);
+  });
+  // Esc pressed while the standalone mpv window has focus (macOS/Linux):
+  // the bridge forwards it when windowed (fullscreen Esc arrives via
+  // tachipi-fs above) — mirror the webview handler and close the player.
+  await listen("player-esc", () => {
+    if (S.reader && S.reader.kind === "anime") closeReader();
   });
   // Standalone player window (macOS, and Linux without X11 embedding):
   // dragging the app window fires no resize, so without this the separate

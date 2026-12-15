@@ -3,6 +3,7 @@
 //! the web frontend with Tauri commands plus a `tachipi://img` image protocol.
 
 mod backup;
+mod cast;
 mod commands;
 mod covers;
 mod db;
@@ -169,6 +170,12 @@ pub fn run() {
             commands::remove_store,
             commands::get_downloads,
             commands::set_downloads_paused,
+            commands::cast_start,
+            commands::cast_stop,
+            commands::cast_status,
+            commands::cast_set_fps,
+            commands::cast_discover,
+            commands::cast_to_device,
             commands::cancel_download,
             commands::cancel_all_downloads,
             commands::retry_download,
