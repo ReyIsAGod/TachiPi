@@ -27,11 +27,8 @@ use tauri::http::{header, Response};
 use tauri::Manager;
 
 pub fn run() {
-    // Linux: run GTK on X11 (XWayland) when available so the main window
-    // can host the embedded mpv child window exactly like Windows;
-    // no-op on X11 sessions / without XWayland / when opted out.
-    #[cfg(target_os = "linux")]
-    player::prepare_linux_display_backend();
+    // Linux playback is a <video> element (GStreamer via WebKitGTK), so no
+    // display-backend forcing is needed: Wayland and X11 both work as-is.
     // Without a console in release builds, panics would vanish silently; keep them in a file.
     std::panic::set_hook(Box::new(|info| {
         let dir = db::data_dir();

@@ -106,6 +106,13 @@ let proc = null;
   await sleep(600);
   const cleared = await evaluate(cdp, `document.querySelectorAll('.set-section.set-hidden').length`);
   check("settings: clearing search restores all sections", cleared === 0, "hidden=" + cleared);
+  const powerRes = await evaluate(cdp, `(async () => {
+    const adv = document.querySelector('#set-sec-advanced');
+    const chk = document.querySelector('#set-power-user');
+    const kbRow = [...document.querySelectorAll('[data-kb-capture]')].find(b => b.textContent.trim() === 'Ctrl+F');
+    return { advPresent: !!adv, chkPresent: !!chk, chkUnchecked: !!chk && !chk.checked, advHasText: !!adv && adv.textContent.includes('Power user features'), searchBindRow: !!kbRow };
+  })()`);
+  check("settings: power-user checkbox in Advanced (off by default) + search keybind row (Ctrl+F)", powerRes.chkPresent && powerRes.chkUnchecked && powerRes.advHasText && powerRes.searchBindRow, JSON.stringify(powerRes));
   const custom1 = await evaluate(cdp, `(async () => {
     document.querySelector('[data-set-nav="appearance"]')?.click();
     await new Promise(r => setTimeout(r, 500));
@@ -168,7 +175,8 @@ let proc = null;
     };
   })()`);
   check("default dark: custom tokens cleared, gradient restored", back.theme === 'dark' && back.goldInline === '' && back.goldComputed.includes('gradient'), JSON.stringify(back));
-  // New: sidebar theme toggle, "/hidden" shortcut, library field search.
+  // New: sidebar theme toggle, library field search ("/hidden" in the
+  // Library search must NOT open Hidden any more - the command bar does).
   const extras = await evaluate(cdp, `(async () => {
     const toggle = document.querySelector('#theme-toggle');
     const toggleVisible = !!toggle;
@@ -178,25 +186,25 @@ let proc = null;
     const settingsNav = !!document.querySelector('#nav .nav-item[data-tab="settings"]');
     const settingsFoot = !!document.querySelector('.side-foot-btn[data-tab="settings"]');
     const q = document.querySelector('#lib-q');
-    let hiddenOpened = false;
+    let slashHiddenIgnored = false;
     if (q) {
       q.value = '/hidden';
       q.dispatchEvent(new Event('input', { bubbles: true }));
       await new Promise(r => setTimeout(r, 600));
-      hiddenOpened = document.querySelector('#view-hidden.active') !== null;
+      slashHiddenIgnored = document.querySelector('#view-hidden.active') === null;
     }
     const segBtns = [...document.querySelectorAll('#set-theme button')].map(b => b.textContent.trim()).join('|');
     const footBtnLabels = [...document.querySelectorAll('.side-foot-btn .nav-label')].length;
     const hasAdvanced = !!document.querySelector('[data-set-section="advanced"]');
     const hasCoversSec = !!document.querySelector('[data-set-section="covers"]');
     const hasShelvesSec = !!document.querySelector('[data-set-section="shelves"]');
-    return { toggleVisible, afterToggle, hiddenNav, settingsNav, settingsFoot, hiddenOpened, segBtns, footBtnLabels, hasAdvanced, hasCoversSec, hasShelvesSec };
+    return { toggleVisible, afterToggle, hiddenNav, settingsNav, settingsFoot, slashHiddenIgnored, segBtns, footBtnLabels, hasAdvanced, hasCoversSec, hasShelvesSec };
   })()`);
   check("sidebar: theme toggle in default + settings in footer (no hidden entry)", extras.toggleVisible && extras.settingsFoot && !extras.settingsNav && !extras.hiddenNav, JSON.stringify(extras));
   check("appearance: no System option (only Default | New (custom))", extras.segBtns === 'Default|New (custom)', JSON.stringify(extras));
   check("sidebar footer: icons only (no labels in either state)", extras.footBtnLabels === 0, JSON.stringify(extras));
   check("settings: Advanced section holds cover cache + shelves moved there", extras.hasAdvanced && !extras.hasCoversSec && !extras.hasShelvesSec, JSON.stringify(extras));
-  check("hidden: /hidden in library search opens section", extras.hiddenOpened === true, JSON.stringify(extras));
+  check("hidden: /hidden in library search no longer opens section", extras.slashHiddenIgnored === true, JSON.stringify(extras));
   const round2 = await evaluate(cdp, `(async () => {
     const noSelects = document.querySelectorAll('select').length === 0;
     const swatches = document.querySelectorAll('.color-swatch-btn').length;
@@ -932,9 +940,104 @@ let proc = null;
     await renderLibrary();
     closeModal(); closeMenu();
     if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+    if (!S.settings) S.settings = {};
+    S.settings.powerUserFeatures = false;
     document.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true }));
     await new Promise(r => setTimeout(r, 150));
-    const slashOk = document.activeElement && document.activeElement.id === 'lib-q';
+    const slashOffOk = !document.querySelector('#cmd-q') && !(document.activeElement && document.activeElement.id === 'lib-q');
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', ctrlKey: true, bubbles: true, cancelable: true }));
+    await new Promise(r => setTimeout(r, 150));
+    const ctrlFOk = document.activeElement && document.activeElement.id === 'lib-q';
+    if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+    setCollapsed(false);
+    S.settings.powerUserFeatures = true;
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true }));
+    await new Promise(r => setTimeout(r, 200));
+    const cmdInput0 = document.querySelector('#cmd-q');
+    const cmdRect = document.querySelector('#modal-backdrop .modal')?.getBoundingClientRect() || null;
+    const cmdCenterOk = !!cmdRect && Math.abs((cmdRect.left + cmdRect.width / 2) - window.innerWidth / 2) < 24 && Math.abs((cmdRect.top + cmdRect.height / 2) - window.innerHeight / 2) < 24;
+    const cmdOpenOk = !!cmdInput0 && document.activeElement === cmdInput0;
+    if (cmdInput0) { cmdInput0.value = 'toggle sidebar'; cmdInput0.dispatchEvent(new Event('input', { bubbles: true })); }
+    await new Promise(r => setTimeout(r, 200));
+    const cmdListText = (document.querySelector('#cmd-list')?.textContent || '');
+    const cmdFilterOk = cmdListText.includes('sidebar') && !cmdListText.includes('Go to Settings');
+    cmdInput0?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    await new Promise(r => setTimeout(r, 200));
+    const cmdRunOk = !document.querySelector('#cmd-q') && document.body.classList.contains('sidebar-collapsed');
+    setCollapsed(false);
+    // Typing "h" in the command bar surfaces Hidden first; Enter opens it.
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true }));
+    await new Promise(r => setTimeout(r, 200));
+    const cmdH = document.querySelector('#cmd-q');
+    if (cmdH) { cmdH.value = 'h'; cmdH.dispatchEvent(new Event('input', { bubbles: true })); }
+    await new Promise(r => setTimeout(r, 150));
+    const cmdHFirstOk = (document.querySelector('.cmd-item.active')?.textContent || '').includes('Hidden');
+    cmdH?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    await new Promise(r => setTimeout(r, 350));
+    const cmdHiddenHOk = !!document.querySelector('#view-hidden.active') && !document.querySelector('#cmd-q');
+    // Typing the full word "hidden" works too.
+    await gotoTab('library');
+    if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true }));
+    await new Promise(r => setTimeout(r, 200));
+    const cmdHiddenWord = document.querySelector('#cmd-q');
+    if (cmdHiddenWord) { cmdHiddenWord.value = 'hidden'; cmdHiddenWord.dispatchEvent(new Event('input', { bubbles: true })); }
+    await new Promise(r => setTimeout(r, 150));
+    cmdHiddenWord?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    await new Promise(r => setTimeout(r, 350));
+    const cmdHiddenWordOk = !!document.querySelector('#view-hidden.active') && !document.querySelector('#cmd-q');
+    await gotoTab('library');
+    // Triple-clicking the app title no longer opens Hidden either.
+    const brand = document.querySelector('.tb-brand');
+    brand?.click(); brand?.click(); brand?.click();
+    await new Promise(r => setTimeout(r, 350));
+    const brandOk = !document.querySelector('#view-hidden.active');
+    // "c" surfaces Close app first; Enter runs it (inert in this preview
+    // stub - no Tauri window - but the bar must close).
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true }));
+    await new Promise(r => setTimeout(r, 200));
+    const cmdC = document.querySelector('#cmd-q');
+    if (cmdC) { cmdC.value = 'c'; cmdC.dispatchEvent(new Event('input', { bubbles: true })); }
+    await new Promise(r => setTimeout(r, 150));
+    const cmdCFirstOk = (document.querySelector('.cmd-item.active')?.textContent || '').includes('Close app');
+    cmdC?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    await new Promise(r => setTimeout(r, 250));
+    const cmdCloseOk = !document.querySelector('#cmd-q');
+    // The full word "close" surfaces Close app first too (Esc out, no Enter here).
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true }));
+    await new Promise(r => setTimeout(r, 200));
+    const cmdCloseWord = document.querySelector('#cmd-q');
+    if (cmdCloseWord) { cmdCloseWord.value = 'close'; cmdCloseWord.dispatchEvent(new Event('input', { bubbles: true })); }
+    await new Promise(r => setTimeout(r, 150));
+    const cmdCloseWordFirstOk = (document.querySelector('.cmd-item.active')?.textContent || '').includes('Close app');
+    cmdCloseWord?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    await new Promise(r => setTimeout(r, 150));
+    // "u" surfaces Update app first; Enter runs the app-update check
+    // (preview stub invoke returns undefined -> "up to date" modal).
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true }));
+    await new Promise(r => setTimeout(r, 200));
+    const cmdU = document.querySelector('#cmd-q');
+    if (cmdU) { cmdU.value = 'u'; cmdU.dispatchEvent(new Event('input', { bubbles: true })); }
+    await new Promise(r => setTimeout(r, 150));
+    const cmdUFirstOk = (document.querySelector('.cmd-item.active')?.textContent || '').includes('Update app');
+    cmdU?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    await new Promise(r => setTimeout(r, 400));
+    const cmdUpdateOk = (document.querySelector('#cmd-update-host')?.textContent || '').includes('up to date') && !document.querySelector('#cmd-q');
+    closeModal();
+    // The full word "update" surfaces Update app (over Update library);
+    // "update library" still finds the library command first.
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true }));
+    await new Promise(r => setTimeout(r, 200));
+    const cmdUpdateWord = document.querySelector('#cmd-q');
+    if (cmdUpdateWord) { cmdUpdateWord.value = 'update'; cmdUpdateWord.dispatchEvent(new Event('input', { bubbles: true })); }
+    await new Promise(r => setTimeout(r, 150));
+    const cmdUpdateWordFirstOk = (document.querySelector('.cmd-item.active')?.textContent || '').includes('Update app');
+    if (cmdUpdateWord) { cmdUpdateWord.value = 'update library'; cmdUpdateWord.dispatchEvent(new Event('input', { bubbles: true })); }
+    await new Promise(r => setTimeout(r, 150));
+    const cmdUpdateLibOk = (document.querySelector('.cmd-item.active')?.textContent || '').includes('Update library');
+    cmdUpdateWord?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    await new Promise(r => setTimeout(r, 150));
+    S.settings.powerUserFeatures = false;
     S.manga = { id: 5, title: 'Manga One', kind: 'manga', source: 'mangadex', genres: [] };
     S.chapters = [{ id: 51, name: 'Ch. 1', read: false, lastPage: 0, bookmark: false, downloaded: true }];
     S.defaults = { mode: 'paged', rtl: false, dual: false };
@@ -951,10 +1054,10 @@ let proc = null;
     closeReader();
     await new Promise(r => setTimeout(r, 250));
     eval('invoke = orig');
-    return { chromeOk, badgeOk, progOk, progFill, shelfOk, clearedOk, slashOk, readerFsBtn, readerFsOn, readerFsEscaped };
+    return { chromeOk, badgeOk, progOk, progFill, shelfOk, clearedOk, slashOffOk, ctrlFOk, cmdOpenOk, cmdCenterOk, cmdFilterOk, cmdRunOk, cmdHFirstOk, cmdHiddenHOk, cmdHiddenWordOk, brandOk, cmdCFirstOk, cmdCloseOk, cmdCloseWordFirstOk, cmdUFirstOk, cmdUpdateOk, cmdUpdateWordFirstOk, cmdUpdateLibOk, readerFsBtn, readerFsOn, readerFsEscaped };
   })()`);
   check("todo: titlebar/sidebar match library bg; unread badge; progress fill = theme accent", todo3.chromeOk === true && todo3.badgeOk === true && todo3.progOk === true, JSON.stringify(todo3));
-  check("todo: shelf 0 always 'Default comics'; search cleared on nav; '/' focuses search", todo3.shelfOk === true && todo3.clearedOk === true && todo3.slashOk === true, JSON.stringify(todo3));
+  check("todo: shelf 0 always 'Default comics'; search cleared on nav; '/' inert by default, Ctrl+F focuses search, '/' opens centred command bar when power-user on; 'h'/'hidden' in command bar opens Hidden, title triple-click inert; 'c'/'close' surfaces Close app, 'u'/'update' surfaces Update app", todo3.shelfOk === true && todo3.clearedOk === true && todo3.slashOffOk === true && todo3.ctrlFOk === true && todo3.cmdOpenOk === true && todo3.cmdCenterOk === true && todo3.cmdFilterOk === true && todo3.cmdRunOk === true && todo3.cmdHFirstOk === true && todo3.cmdHiddenHOk === true && todo3.cmdHiddenWordOk === true && todo3.brandOk === true && todo3.cmdCFirstOk === true && todo3.cmdCloseOk === true && todo3.cmdCloseWordFirstOk === true && todo3.cmdUFirstOk === true && todo3.cmdUpdateOk === true && todo3.cmdUpdateWordFirstOk === true && todo3.cmdUpdateLibOk === true, JSON.stringify(todo3));
   check("todo: manga reader fullscreen button + Esc exits fullscreen only", todo3.readerFsBtn === true && todo3.readerFsOn === true && todo3.readerFsEscaped === true, JSON.stringify(todo3));
   const todo4 = await evaluate(cdp, `(async () => {
     const orig = invoke;

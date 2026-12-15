@@ -274,6 +274,10 @@ strong { font-weight: 650; }
    reader (no hard-coded blacks — the video content itself stays as-is). */
 .player-stage { display: flex; flex-direction: column; }
 .player-host { flex: 1; min-height: 0; background: var(--bg); }
+/* Webvideo backend (macOS AVPlayer / Linux GStreamer): the media element
+   fills the stage like the embedded mpv surface; it never shows native
+   controls — the HTML chrome remains the only player UI. */
+#pl-video { width: 100%; height: 100%; display: block; background: #000; }
 .player-chrome { display: flex; align-items: center; gap: 10px; padding: 10px 14px; background: var(--bg-2); border-top: 1px solid var(--border); color: var(--text); flex-wrap: wrap; }
 .player-chrome .chk { color: var(--muted); }
 .player-chrome .chk input[type="range"], .player-fs-bar .chk input[type="range"] { cursor: pointer; }
@@ -796,6 +800,25 @@ body.player-fullscreen #view-reader.player-fullscreen { inset: 0; padding: 0; }
 .menu button.item.sort-selected { background: var(--gold-soft); }
 .menu button.item.danger { color: #fca5a5; }
 .menu .sep { height: 1px; background: var(--border); margin: 5px 4px; }
+/* Command bar (power-user "/" palette): the centred modal above carries
+   a search-box-style pill input; every colour hangs off the theme tokens,
+   so it follows the light/dark/custom scheme like the rest of the app. */
+.cmd-search { display: flex; align-items: center; gap: 8px; width: 100%; background: var(--panel);
+  border: 1px solid var(--border); border-radius: 999px; padding: 0 14px; transition: border-color .15s, box-shadow .15s; }
+.cmd-search .ic { color: var(--faint); flex: 0 0 auto; }
+.cmd-search:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--panel-2); }
+.cmd-search input[type="search"] { flex: 1; min-width: 0; border: none; background: transparent; border-radius: 0; padding: 11px 0; font-size: 15px; }
+.cmd-search input[type="search"]:focus { border-color: transparent; box-shadow: none; }
+.cmd-list { margin-top: 10px; max-height: 320px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
+.cmd-item { display: flex; align-items: center; gap: 10px; width: 100%; padding: 9px 12px; border-radius: 10px;
+  background: transparent; border: 1px solid transparent; color: var(--text); font-size: 13.5px; text-align: left; }
+.cmd-item:hover, .cmd-item.active { background: var(--panel-2); border-color: var(--border); }
+.cmd-ic-wrap { display: inline-flex; flex: 0 0 auto; color: var(--muted); }
+.cmd-ic-wrap .ic, .cmd-ic-wrap .nav-svg { width: 18px; height: 18px; }
+.cmd-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cmd-hint { color: var(--faint); font-size: 12px; flex: 0 0 auto; }
+.cmd-empty { color: var(--muted); padding: 10px 4px; }
+.cmd-foot { margin-top: 10px; }
 .lock-icon { font-size: 56px; margin-bottom: 16px; }
 .spin-row { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 13px; }
 @media (prefers-reduced-motion: reduce) { * { animation-duration: .01ms !important; transition-duration: .01ms !important; } }
