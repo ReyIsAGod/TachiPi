@@ -52,6 +52,7 @@ const fmtDate = (ts) => {
    implied by an uppercase char, so it is not stored). Empty key = unbound.
    `null` chapter binds mean "advance automatically at the chapter edge". */
 const KEYBIND_ACTIONS = [
+  { id: "focusSearch", label: "Focus search", hint: "Focus the search box on the current screen (pressing again while it's focused clears it)." },
   { id: "toggleSidebar", label: "Toggle sidebar", hint: "Collapse / expand the sidebar (or the icon rail)." },
   { id: "tabLibrary", label: "Go to Library", hint: "Switch to the Library tab." },
   { id: "tabRecents", label: "Go to Recents", hint: "Switch to the Recents tab." },
@@ -68,9 +69,10 @@ const KEYBIND_ACTIONS = [
 ];
 const KEYBIND_TAB_ORDER = ["library", "recents", "browse", "downloads", "stats"];
 const DEFAULT_KEYBINDS = {
-  // No search bind at all: "/" is the only search key (hardcoded in the
-  // keydown handler, like Space for page turns) — intentionally not
-  // listed in Settings keybinds.
+  // Search is a normal remappable bind (Ctrl+F default, listed in
+  // Settings keybinds). "/" no longer focuses search: with power-user
+  // features on it opens the command bar instead (see openCommandBar).
+  focusSearch: { key: "f", ctrl: true, alt: false, meta: false },
   toggleSidebar: { key: "b", ctrl: true, alt: false, meta: false },
   tabLibrary: { key: "1", ctrl: false, alt: false, meta: false },
   tabRecents: { key: "2", ctrl: false, alt: false, meta: false },
@@ -234,6 +236,152 @@ function focusSearch() {
   const el = searchFieldForCurrentScreen();
   if (el) { el.focus(); el.select?.(); return; }
   if (S.tab === "browse" && !S.reader) openGlobalSearch("");
+}
+
+/* ---- command bar (power-user only, off by default) ----
+   "/" opens a centred, search-like bar (Settings -> Advanced -> Power
+   user features). Commands are plain in-app actions; typing filters by
+   label/hint/keywords, Up/Down + Enter (or a click) runs one. */
+function powerUserFeaturesEnabled() {
+  return !!(S.settings && S.settings.powerUserFeatures);
+}
+/* App-update command: same check + banner as Settings -> About, shown in
+   a modal so Download & install is one click away without navigating. */
+async function checkForAppUpdate() {
+  const back = openModal("App update", `<div id="cmd-update-host"><span class="spin-row"><span class="spinner"></span> Checking GitHub\u2026</span></div>`, [], icon("update"));
+  const host = $("#cmd-update-host", back);
+  try {
+    const rel = await invoke("check_for_updates");
+    if (rel) {
+      S.updateAvailable = rel;
+      renderUpdateBanner(host, rel);
+    } else {
+      S.updateAvailable = null;
+      host.innerHTML = `<p class="muted">You're up to date (TachiPi ${esc(S.meta?.version || "")}).</p>`;
+    }
+  } catch (e) {
+    host.innerHTML = `<p style="color:var(--bad)">Update check failed: ${esc(e)}</p>`;
+  }
+}
+function commandBarCommands() {
+  const cmds = [
+    ...Object.entries(TABS).map(([tab, t]) => ({
+      id: `go-${tab}`, label: `Go to ${t.label}`, hint: "Navigation",
+      keywords: "open switch tab screen", iconHtml: navIcon(tab, false),
+      run: () => gotoTab(tab),
+    })),
+    { id: "focus-search", label: "Focus search", hint: formatBinding(keybinds.focusSearch), keywords: "find search box", iconHtml: icon("search"), run: () => focusSearch() },
+    { id: "global-search", label: "Global search", hint: "Search all sources", keywords: "find series everywhere", iconHtml: icon("public"), run: () => openGlobalSearch("") },
+    { id: "toggle-sidebar", label: S.collapsed ? "Expand sidebar" : "Collapse sidebar", hint: formatBinding(keybinds.toggleSidebar), keywords: "toggle collapse expand rail icon sidebar", iconHtml: icon("dragHandle"), run: () => setCollapsed(!S.collapsed) },
+    {
+      id: "update-app", label: "Update app", hint: "Check for a new TachiPi release", keywords: "upgrade download install version release", aliases: ["u", "update"], iconHtml: icon("update"),
+      run: () => checkForAppUpdate(),
+    },
+    {
+      id: "update-library", label: "Update library", hint: "Fetch new chapters/episodes", keywords: "refresh check updates", iconHtml: icon("refresh"),
+      run: async () => {
+        if (S.updating) return;
+        S.updating = true;
+        try { toast(await invoke("update_library")); } catch (e) { toast(String(e), { err: true }); }
+        S.updating = false;
+        if (S.tab === "library" && !S.manga) renderLibrary();
+      },
+    },
+    {
+      id: "refresh-meta", label: "Refresh metadata & covers", hint: "Advanced maintenance", keywords: "refetch covers prune cache", iconHtml: icon("refresh"),
+      run: async () => {
+        S.importing = true; updateImportProgressUi();
+        try { toast(await invoke("refresh_library_meta")); } catch (e) { toast(String(e), { err: true }); }
+        S.importing = false; updateImportProgressUi();
+      },
+    },
+    { id: "close-app", label: "Close app", hint: "Quit TachiPi", keywords: "quit exit window", aliases: ["c", "close"], iconHtml: icon("close"), run: () => $("#win-close")?.click() },
+  ];
+  // The sidebar foot only carries the theme toggle in the built-in
+  // Default scheme, so the command follows the same rule.
+  const themeBtn = $("#theme-toggle");
+  if (themeBtn) {
+    const toDark = resolvedTheme(S.settings?.theme || S.meta?.theme || "default") === "light";
+    cmds.push({ id: "toggle-theme", label: toDark ? "Switch to dark mode" : "Switch to light mode", hint: "Appearance", keywords: "dark light colour color theme", iconHtml: icon("brightness6"), run: () => themeBtn.click() });
+  }
+  // Hidden has no sidebar entry and no search/titlebar shortcut any more:
+  // typing "h" or "hidden" in the command bar is the way in, so those
+  // exact queries must surface it first (see applyQuery).
+  const hiddenCmd = cmds.find((c) => c.id === "go-hidden");
+  if (hiddenCmd) hiddenCmd.aliases = ["h", "hidden"];
+  return cmds;
+}
+function openCommandBar() {
+  if (!powerUserFeaturesEnabled()) return;
+  const cmds = commandBarCommands();
+  let visible = cmds;
+  let activeIdx = 0;
+  const back = openModal("Commands", `
+    <div class="cmd-bar">
+      <label class="search-box cmd-search">${icon("search")}<input type="search" id="cmd-q" placeholder="Type a command." aria-label="Command"></label>
+      <div class="cmd-list" id="cmd-list" role="listbox" aria-label="Commands"></div>
+      <p class="faint small cmd-foot">Up/Dn navigate &middot; Enter run &middot; Esc close</p>
+    </div>`, [], icon("keyboard"));
+  const input = $("#cmd-q", back);
+  const list = $("#cmd-list", back);
+  function runCommand(cmd) {
+    if (!cmd) return;
+    closeModal();
+    Promise.resolve().then(() => cmd.run()).catch(() => {});
+  }
+  function renderList() {
+    activeIdx = Math.max(0, Math.min(activeIdx, visible.length - 1));
+    list.innerHTML = visible.length ? visible.map((c, i) => `
+      <button type="button" class="cmd-item${i === activeIdx ? " active" : ""}" data-cmd="${esc(c.id)}" role="option" aria-selected="${i === activeIdx}">
+        <span class="cmd-ic-wrap">${c.iconHtml || ""}</span>
+        <span class="cmd-label">${esc(c.label)}</span>
+        <span class="cmd-hint">${esc(c.hint)}</span>
+      </button>`).join("") : `<p class="cmd-empty">No commands match.</p>`;
+    list.querySelectorAll("[data-cmd]").forEach((b) => {
+      const cmd = cmds.find((x) => x.id === b.dataset.cmd);
+      b.addEventListener("mouseenter", () => {
+        const i = visible.indexOf(cmd);
+        if (i >= 0 && i !== activeIdx) { activeIdx = i; renderList(); }
+      });
+      b.addEventListener("click", () => runCommand(cmd));
+    });
+    list.querySelector(".cmd-item.active")?.scrollIntoView({ block: "nearest" });
+  }
+  function applyQuery() {
+    const raw = input.value.trim().toLowerCase();
+    const toks = raw.split(/\s+/).filter(Boolean);
+    visible = !toks.length ? cmds : cmds.filter((c) => {
+      const hay = `${c.label} ${c.hint} ${c.keywords || ""} ${(c.aliases || []).join(" ")}`.toLowerCase();
+      return toks.every((t) => hay.includes(t));
+    });
+    // An exact alias match ("h"/"hidden", "c"/"close", "u"/"update")
+    // outranks the substring matches, so a bare Enter runs that command
+    // instead of some other "h"/"c"/"u" hit.
+    if (raw) {
+      const exact = visible.filter((c) => (c.aliases || []).includes(raw));
+      if (exact.length) visible = [...exact, ...visible.filter((c) => !exact.includes(c))];
+    }
+    activeIdx = 0;
+    renderList();
+  }
+  input.addEventListener("input", applyQuery);
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      if (!visible.length) return;
+      activeIdx = e.key === "ArrowDown" ? (activeIdx + 1) % visible.length : (activeIdx + visible.length - 1) % visible.length;
+      renderList();
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      runCommand(visible[activeIdx]);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      closeModal();
+    }
+  });
+  renderList();
+  input.focus();
+  input.select?.();
 }
 let capturingKeybind = null;
 const debounce = (fn, ms = 220) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
@@ -1036,7 +1184,7 @@ function showView(name) {
 }
 /* Search terms are never remembered across navigation (Todo.md): clearing
    here keeps every search box empty on arrival. Direct navigations that
-   explicitly seed a term (meta search, /hidden, listing search) set their
+   explicitly seed a term (meta search, listing search) set their
    state AFTER calling showView/render, so they are not clobbered. */
 function clearSearchTerms() {
   S.libQuery = ""; S.hiddenQuery = "";
@@ -1446,9 +1594,6 @@ async function renderLibrary() {
   const qInput = $("#lib-q", root);
   qInput.oninput = debounce(() => {
     S.libQuery = qInput.value;
-    // Easter egg: typing "/hidden" in the Library search opens the locked
-    // section (Hidden has no sidebar entry any more).
-    if (S.libQuery.trim().toLowerCase() === "/hidden") { S.libQuery = ""; gotoTab("hidden"); return; }
     renderLibraryBodyOnly();
   }, 160);
   // Sort picker: stays open while picking. Every *new* field defaults to
@@ -4777,6 +4922,8 @@ function settingsTailHtml(s) {
     </div>
     <div class="set-section" data-set-section="advanced" id="set-sec-advanced"><h2>${icon("extension")} Advanced</h2>
       <p class="hint">Maintenance actions: refreshing library metadata (also imports already-downloaded chapters and prunes the cover cache), managing shelves, and the cover cache.</p>
+      <div class="field"><label class="chk chk-first"><input type="checkbox" id="set-power-user" ${s.powerUserFeatures ? "checked" : ""}> Power user features</label>
+        <span class="faint small">Press / anywhere outside the reader to open the command bar and run actions by name. Off by default - search stays on its own keybind (Ctrl+F, remappable in Keybinds).</span></div>
       <div class="field"><label>Metadata</label>
         <button class="btn" id="set-lib-meta">${icon("refresh")} Refresh metadata & covers</button>
         <span id="set-import-progress" class="spin-row"></span>
@@ -5811,6 +5958,12 @@ function bindSettingsTail(root, set) {
     }
   });
   $("#set-updates-releases", root)?.addEventListener("click", () => invoke("open_external", { url: "https://github.com/ReyIsAGod/TachiPi/releases" }));
+  $("#set-power-user", root)?.addEventListener("change", async (e) => {
+    const on = e.target.checked;
+    await set("power_user_features", on ? "1" : "0");
+    if (S.settings) S.settings.powerUserFeatures = on;
+    toast(on ? "Power user features on - press / for the command bar" : "Power user features off");
+  });
   $("#set-lib-meta", root)?.addEventListener("click", async (e) => {
     const btn = e.currentTarget;
     btn.disabled = true; btn.textContent = "Refreshing…";
@@ -5894,14 +6047,6 @@ async function bootRefresh() {
 async function boot() {
   const win = () => window.__TAURI__?.window?.getCurrentWindow();
   $("#sidebar-toggle").addEventListener("click", () => setCollapsed(!S.collapsed));
-  // Easter egg: triple-clicking the brand name opens the locked Hidden section.
-  let brandClicks = 0, brandTimer = null;
-  $(".tb-brand")?.addEventListener("click", () => {
-    brandClicks++;
-    clearTimeout(brandTimer);
-    brandTimer = setTimeout(() => { brandClicks = 0; }, 450);
-    if (brandClicks >= 3) { brandClicks = 0; gotoTab("hidden"); }
-  });
   $("#win-min")?.addEventListener("click", () => win()?.minimize());
   $("#win-max")?.addEventListener("click", async () => {
     const w = win(); if (!w) return;
@@ -5933,11 +6078,22 @@ async function boot() {
       setCollapsed(!S.collapsed);
       return;
     }
-    // "/" is the ONLY search key (no keybind entry for search). Never while typing,
-    // with modifiers, in a modal/menu, or inside the reader.
-    if (!S.reader && e.key === "/" && !e.ctrlKey && !e.altKey && !e.metaKey
-      && !isTypingTarget(e) && !document.querySelector("#modal-backdrop")) {
-      if (searchFieldForCurrentScreen()) { e.preventDefault(); focusSearch(); return; }
+    // Search focus is a remappable keybind (Ctrl+F by default). It fires
+    // even from another field (the browser-find replacement), but not
+    // inside a modal (its own fields own the key there) or the reader.
+    if (!S.reader && !document.querySelector("#modal-backdrop") && keybindMatches(e, "focusSearch")) {
+      e.preventDefault();
+      focusSearch();
+      return;
+    }
+    // "/" opens the command bar - power-user only (off by default; see
+    // Settings -> Advanced). Never while typing, with modifiers, in a
+    // modal/menu, or inside the reader.
+    if (powerUserFeaturesEnabled() && !S.reader && e.key === "/" && !e.ctrlKey && !e.altKey && !e.metaKey
+      && !isTypingTarget(e) && !document.querySelector("#modal-backdrop") && !document.querySelector("#ctx-menu")) {
+      e.preventDefault();
+      openCommandBar();
+      return;
     }
     if (S.reader) return; // reader handles its own keys (registered separately below)
     if (e.key === "Escape") { closeModal(); closeMenu(); }
