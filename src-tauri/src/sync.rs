@@ -10,7 +10,12 @@
 //! sync with the chapter downloads folder, so Android (Syncthing app) and
 //! this PC converge on the TachiyomiJ2K layout without manual plumbing. The
 //! GUI/API listens on 127.0.0.1 only, authenticated by the API key Syncthing
-//! generates into its own config.xml.
+//! generates into its own config.xml. Sync traffic itself is LAN-only TCP:
+//! QUIC, relays, global discovery and NAT traversal are disabled and paired
+//! devices are restricted to private/LAN addresses (see
+//! `set_options_lan_only` / `set_devices_lan_only`), so a peer must be
+//! reachable on the local network — syncing over the internet is impossible
+//! by construction, not just by firewall policy.
 use anyhow::{anyhow, Result};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -27,6 +32,20 @@ pub const VERSION: &str = "v2.2.0";
 /// listen/discovery ports for sync itself are unaffected. A collision here
 /// still surfaces as a failed start with the log tail.
 pub const GUI_PORT: u16 = 8385;
+/// Private/link-local networks a paired device may connect from or to.
+/// Enforced per device via Syncthing's `allowedNetworks` (config.xml and
+/// REST): Syncthing rejects incoming connections from, and never dials,
+/// addresses outside these ranges for that device — public IPs, relay
+/// addresses and CGNAT included — even if discovery or a manually entered
+/// address somehow produced one.
+pub const LAN_ONLY_NETWORKS: &[&str] = &["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10"];
+/// Fallback sync listen address when a config has no TCP listen address to
+/// preserve (e.g. only Syncthing's `default`, which expands to TCP + QUIC +
+/// relay). Existing TCP ports are otherwise kept as-is: `syncthing generate`
+/// picks a random free port, and forcing 22000 could collide with a
+/// user-run Syncthing on the same machine (the same reason GUI_PORT is not
+/// 8384); LAN peers learn the actual port via local discovery anyway.
+pub const LAN_ONLY_LISTEN: &str = "tcp://0.0.0.0:22000";
 pub const FOLDER_ID: &str = "tachipi-downloads";
 pub const META_FOLDER_ID: &str = "tachipi-sync";
 /// Marker dropped by the optional installer component ("Enable built-in
@@ -678,11 +697,25 @@ impl SyncManager {
     fn rest_add_device(&self, id: &str) -> Result<()> {
         let existing = self.rest_get("/rest/config/devices").unwrap_or(serde_json::json!([]));
         let arr = existing.as_array().cloned().unwrap_or_default();
-        if arr.iter().any(|d| d.get("deviceID").and_then(|v| v.as_str()).map(|x| x.eq_ignore_ascii_case(id)).unwrap_or(false)) {
-            return Ok(());
+        if let Some(dev) = arr.iter().find(|d| d.get("deviceID").and_then(|v| v.as_str()).map(|x| x.eq_ignore_ascii_case(id)).unwrap_or(false)) {
+            // Already paired (possibly before LAN-only was enforced): pin it
+            // now rather than leaving the old unrestricted entry in place.
+            let mut dev = dev.clone();
+            let mut addrs: Vec<String> = dev
+                .get("addresses")
+                .and_then(|a| a.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str()).filter(|a| lan_only_address(a)).map(|a| a.trim().to_string()).collect())
+                .unwrap_or_default();
+            if addrs.is_empty() {
+                addrs.push("dynamic".to_string());
+            }
+            dev["addresses"] = serde_json::json!(addrs);
+            dev["allowedNetworks"] = serde_json::json!(LAN_ONLY_NETWORKS);
+            return self.rest_put(&format!("/rest/config/devices/{id}"), &dev);
         }
         self.rest_put(&format!("/rest/config/devices/{id}"), &serde_json::json!({
             "deviceID": id, "name": "Remote device", "addresses": ["dynamic"],
+            "allowedNetworks": LAN_ONLY_NETWORKS,
             "compression": "metadata", "introducer": false, "autoAcceptFolders": false,
         }))
     }
@@ -764,7 +797,11 @@ fn spawn_engine(exe: &Path, home: &Path, log: &Path) -> Result<Child> {
     let out = File::create(log)?;
     let err = out.try_clone()?;
     let mut cmd = Command::new(exe);
-    cmd.args(["-H"]).arg(home).args(["serve", "--no-browser"])
+    // --no-upgrade + no proxy env: the pinned binary syncs over the LAN only
+    // (see set_options_lan_only) and must never replace itself or route sync
+    // connections through a proxy learned from the environment.
+    cmd.args(["-H"]).arg(home).args(["serve", "--no-browser", "--no-upgrade"])
+        .env_remove("ALL_PROXY").env_remove("all_proxy")
         .stdin(Stdio::null()).stdout(Stdio::from(out)).stderr(Stdio::from(err));
     #[cfg(windows)]
     {
@@ -775,9 +812,12 @@ fn spawn_engine(exe: &Path, home: &Path, log: &Path) -> Result<Child> {
 }
 
 /// Generates config on first run, then reconciles the managed folder (id,
-/// label, path, device shares) and this device's name with the settings.
-/// A running engine picks up config.xml edits on its own — Syncthing watches
-/// the file — while a stopped one just reads it at launch.
+/// label, path, device shares) and this device's name with the settings,
+/// and pins the networking to LAN-only TCP (see `set_options_lan_only` and
+/// `set_devices_lan_only`) — this is also what migrates a config generated
+/// by an older build with Syncthing's WAN defaults. A running engine picks
+/// up config.xml edits on its own — Syncthing watches the file — while a
+/// stopped one just reads it at launch.
 fn ensure_config(exe: &Path, home: &Path, meta: &Path, dl_folder: &Path, share_files: bool, remotes: &[String], name: &str) -> Result<()> {
     fs::create_dir_all(home)?;
     let cfg = home.join("config.xml");
@@ -804,6 +844,8 @@ fn ensure_config(exe: &Path, home: &Path, meta: &Path, dl_folder: &Path, share_f
     xml = ensure_folder_xml(&xml, META_FOLDER_ID, "TachiPi sync data", &device_id, meta, remotes);
     xml = ensure_folder_xml(&xml, FOLDER_ID, FOLDER_LABEL, &device_id, dl_folder, if share_files { remotes } else { &[] });
     xml = set_gui_address(&xml);
+    xml = set_options_lan_only(&xml);
+    xml = set_devices_lan_only(&xml, &device_id);
     fs::write(&cfg, xml)?;
     // Best effort: Syncthing needs the marker to treat each folder as ready.
     for dir in [meta, dl_folder] {
@@ -1010,6 +1052,204 @@ pub fn set_gui_address(xml: &str) -> String {
     } else {
         format!("{}{}{}", &xml[..s], want, &xml[e..])
     }
+}
+
+/// True for a TCP sync/listen address (`tcp://`, `tcp4://`, `tcp6://`).
+fn is_tcp_address(value: &str) -> bool {
+    let v = value.trim().to_ascii_lowercase();
+    v.starts_with("tcp://") || v.starts_with("tcp4://") || v.starts_with("tcp6://")
+}
+
+/// True for an address a paired device may use under LAN-only sync: `dynamic`
+/// (resolves via local discovery only, global discovery being disabled) or a
+/// direct TCP address (the per-device `allowedNetworks` still gate which IPs
+/// may actually be dialed). QUIC, relay (`dynamic+https://…`) and everything
+/// else are dropped.
+fn lan_only_address(value: &str) -> bool {
+    value.trim() == "dynamic" || is_tcp_address(value)
+}
+
+/// End offset (exclusive) of the element whose opening `<tag…` starts at
+/// `open`, for both paired (`<tag>…</tag>`) and self-closing forms.
+fn element_span(s: &str, open: usize, tag: &str) -> Option<usize> {
+    let gt = s[open..].find('>')? + open;
+    if s[open..=gt].ends_with("/>") {
+        return Some(gt + 1);
+    }
+    let close = format!("</{tag}>");
+    Some(s[gt..].find(&close)? + gt + close.len())
+}
+
+/// Removes the element `[start, end)` as a whole line (leading indentation
+/// and one trailing newline included) so repeated enforcement passes stay
+/// byte-stable instead of accumulating blank lines.
+fn remove_element_line(s: &str, start: usize, end: usize) -> String {
+    let mut prefix_end = start;
+    while prefix_end > 0 && matches!(s.as_bytes()[prefix_end - 1], b' ' | b'\t') {
+        prefix_end -= 1;
+    }
+    if prefix_end > 0 && !s[..prefix_end].ends_with('\n') {
+        prefix_end = start; // other content on this line: keep indentation
+    }
+    let mut suffix_start = end;
+    if s[suffix_start..].starts_with("\r\n") {
+        suffix_start += 2;
+    } else if s[suffix_start..].starts_with('\n') {
+        suffix_start += 1;
+    }
+    format!("{}{}", &s[..prefix_end], &s[suffix_start..])
+}
+
+/// Removes every `<tag>…</tag>` element from `s` (whole-line, see above).
+fn remove_tag_lines(s: &str, tag: &str) -> String {
+    let open = format!("<{tag}");
+    let mut out = s.to_string();
+    while let Some(at) = out.find(&open) {
+        let Some(end) = element_span(&out, at, tag) else { break };
+        out = remove_element_line(&out, at, end);
+    }
+    out
+}
+
+/// Pins `<options>` to LAN-only TCP sync: TCP listen only (no QUIC, no relay
+/// endpoint — Syncthing's `default` expands to all three), global discovery
+/// off, relays off, NAT traversal (UPnP/NAT-PMP, and with it STUN) off,
+/// local discovery on (it is the LAN broadcast/multicast mechanism `dynamic`
+/// addresses resolve through), and no self-upgrade/crash-report phone-home
+/// from the pinned binary. Existing TCP listen ports are preserved (see
+/// [`LAN_ONLY_LISTEN`]). Idempotent.
+pub fn set_options_lan_only(xml: &str) -> String {
+    let Some((os, oe)) = find_tag_span(xml, "options") else {
+        // Generated configs always carry <options>; this is only a safety
+        // net for hand-trimmed ones (missing fields would otherwise fall
+        // back to the WAN-enabled defaults).
+        let block = format!(
+            "\n    <options>\n        <listenAddress>{LAN_ONLY_LISTEN}</listenAddress>\n        <globalAnnounceEnabled>false</globalAnnounceEnabled>\n        <localAnnounceEnabled>true</localAnnounceEnabled>\n        <relaysEnabled>false</relaysEnabled>\n        <natEnabled>false</natEnabled>\n        <autoUpgradeIntervalH>0</autoUpgradeIntervalH>\n        <crashReportingEnabled>false</crashReportingEnabled>\n    </options>\n"
+        );
+        return match xml.find("</configuration>") {
+            Some(at) => format!("{}{}{}", &xml[..at], block, &xml[at..]),
+            None => format!("{xml}{block}"),
+        };
+    };
+    let mut block = xml[os..oe].to_string();
+    // TCP listen addresses only, de-duplicated, existing ports preserved.
+    let mut kept: Vec<String> = vec![];
+    {
+        let mut from = 0;
+        while let Some(rel) = block[from..].find("<listenAddress") {
+            let at = from + rel;
+            let Some(end) = element_span(&block, at, "listenAddress") else { break };
+            let inner = block[at..end].split('>').nth(1).unwrap_or_default().split('<').next().unwrap_or_default();
+            let v = inner.trim().to_string();
+            if is_tcp_address(&v) && !kept.iter().any(|k| k == &v) {
+                kept.push(v);
+            }
+            from = end;
+        }
+    }
+    block = remove_tag_lines(&block, "listenAddress");
+    if kept.is_empty() {
+        kept.push(LAN_ONLY_LISTEN.to_string());
+    }
+    if let Some(gt) = block.find('>') {
+        let text: String = kept.iter().map(|v| format!("\n        <listenAddress>{}</listenAddress>", xml_escape(v))).collect();
+        block.insert_str(gt + 1, &text);
+    }
+    for (tag, value) in [
+        ("globalAnnounceEnabled", "false"),
+        ("localAnnounceEnabled", "true"),
+        ("relaysEnabled", "false"),
+        ("natEnabled", "false"),
+        ("autoUpgradeIntervalH", "0"),
+        ("crashReportingEnabled", "false"),
+    ] {
+        block = if find_tag_span(&block, tag).is_some() {
+            replace_tag_inner(&block, tag, value)
+        } else if let Some(at) = block.find("</options>") {
+            let head = block[..at].trim_end_matches([' ', '\t']);
+            format!("{head}        <{tag}>{value}</{tag}>\n    {}", &block[at..])
+        } else {
+            block
+        };
+    }
+    format!("{}{}{}", &xml[..os], block, &xml[oe..])
+}
+
+/// Restricts every configuration-level device to LAN-only connections:
+/// non-TCP/non-`dynamic` addresses (QUIC, relay endpoints) are dropped and
+/// (except for this device itself) `allowedNetworks` is pinned to
+/// [`LAN_ONLY_NETWORKS`], which Syncthing enforces both when dialing a
+/// device and when accepting connections from it. The `<defaults>` template
+/// device (empty id) gets the same treatment so devices later created from
+/// it inherit the restriction. Folder `<device>` refs (no `<address>`
+/// child) are left untouched. Idempotent.
+pub fn set_devices_lan_only(xml: &str, self_id: &str) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut from = 0;
+    loop {
+        let Some(rel) = xml[from..].find("<device") else {
+            out.push_str(&xml[from..]);
+            break;
+        };
+        let at = from + rel;
+        let Some(gt_rel) = xml[at..].find('>') else {
+            out.push_str(&xml[from..]);
+            break;
+        };
+        let gt = at + gt_rel;
+        let Some(close_rel) = xml[gt..].find("</device>") else {
+            out.push_str(&xml[from..]);
+            break;
+        };
+        let end = gt + close_rel + "</device>".len();
+        out.push_str(&xml[from..at]);
+        let span = &xml[at..end];
+        if span.contains("<address>") || span.contains("<address ") {
+            let id = attr_value(&xml[at..gt], "id").unwrap_or_default();
+            let is_self = !id.is_empty() && id.eq_ignore_ascii_case(self_id);
+            out.push_str(&lan_only_device_span(span, is_self));
+        } else {
+            out.push_str(span);
+        }
+        from = end;
+    }
+    out
+}
+
+fn lan_only_device_span(span: &str, is_self: bool) -> String {
+    let mut s = remove_tag_lines(span, "allowedNetwork");
+    // Drop every non-LAN address (QUIC, relay endpoints, …), one at a time.
+    loop {
+        let mut bad: Option<(usize, usize)> = None;
+        let mut from = 0;
+        while let Some(rel) = s[from..].find("<address") {
+            let at = from + rel;
+            let Some(end) = element_span(&s, at, "address") else { break };
+            let inner = s[at..end].split('>').nth(1).unwrap_or_default().split('<').next().unwrap_or_default();
+            if !lan_only_address(inner) {
+                bad = Some((at, end));
+                break;
+            }
+            from = end;
+        }
+        let Some((at, end)) = bad else { break };
+        s = remove_element_line(&s, at, end);
+    }
+    if !s.contains("<address>") && !s.contains("<address ") {
+        // Every address was dropped: `dynamic` (i.e. local discovery, the
+        // only discovery left enabled) is the safe default — Syncthing
+        // itself substitutes it for an empty address list.
+        if let Some(gt) = s.find('>') {
+            s.insert_str(gt + 1, "\n        <address>dynamic</address>");
+        }
+    }
+    if !is_self {
+        if let Some(at) = s.rfind("</address>") {
+            let nets: String = LAN_ONLY_NETWORKS.iter().map(|n| format!("\n        <allowedNetwork>{n}</allowedNetwork>")).collect();
+            s.insert_str(at + "</address>".len(), &nets);
+        }
+    }
+    s
 }
 
 pub fn parse_api_key(xml: &str) -> Option<String> {
@@ -1346,5 +1586,136 @@ mod tests {
         let out = set_device_name(&xml, "SELFID-SELFID-SELFID-SELFID-SELFID-SELFID-SELFID-SELFID", "My PC & <Co>");
         assert!(out.contains("name=\"My PC &amp; &lt;Co&gt;\""), "{out}");
         assert!(out.contains("<device id=\"SELFID"), "id attr untouched");
+    }
+
+    /// A config shaped like a real `syncthing generate` output (random TCP
+    /// port, QUIC + relay listeners, WAN defaults on), with one paired
+    /// remote carrying every address kind and an allow-all network, plus a
+    /// `<defaults>` template device whose only address is QUIC.
+    fn lan_sample_xml() -> String {
+        "<configuration version=\"52\">\n    <device id=\"SELFID-SELFID-SELFID-SELFID-SELFID-SELFID-SELFID-SELFID\" name=\"REY\" compression=\"metadata\" introducer=\"false\" skipIntroductionRemovals=\"false\" introducedBy=\"\">\n        <address>dynamic</address>\n        <paused>false</paused>\n    </device>\n    <device id=\"PHONEID-PHONEID-PHONEID-PHONEID-PHONEID-PHONEID-PHONEID-PHONEID\" name=\"Phone\" compression=\"metadata\" introducer=\"false\" skipIntroductionRemovals=\"false\" introducedBy=\"\">\n        <address>quic://192.168.1.20:22000</address>\n        <address>tcp://192.168.1.20:22000</address>\n        <address>dynamic+https://relays.syncthing.net/endpoint</address>\n        <allowedNetwork>0.0.0.0/0</allowedNetwork>\n        <paused>false</paused>\n    </device>\n    <gui enabled=\"true\" tls=\"false\">\n        <address>127.0.0.1:8384</address>\n        <apikey>SECRETKEY123</apikey>\n    </gui>\n    <options>\n        <listenAddress>tcp://0.0.0.0:62358</listenAddress>\n        <listenAddress>dynamic+https://relays.syncthing.net/endpoint</listenAddress>\n        <listenAddress>quic://0.0.0.0:62358</listenAddress>\n        <globalAnnounceEnabled>true</globalAnnounceEnabled>\n        <localAnnounceEnabled>true</localAnnounceEnabled>\n        <relaysEnabled>true</relaysEnabled>\n        <natEnabled>true</natEnabled>\n        <autoUpgradeIntervalH>12</autoUpgradeIntervalH>\n        <crashReportingEnabled>true</crashReportingEnabled>\n    </options>\n    <defaults>\n        <device id=\"\" compression=\"metadata\" introducer=\"false\" skipIntroductionRemovals=\"false\" introducedBy=\"\">\n            <address>quic://0.0.0.0:22000</address>\n            <paused>false</paused>\n        </device>\n    </defaults>\n</configuration>\n".to_string()
+    }
+
+    #[test]
+    fn lan_only_address_predicate() {
+        for ok in ["dynamic", " dynamic ", "tcp://192.168.1.20:22000", "tcp4://10.0.0.2:22000", "tcp6://[fd00::1]:22000"] {
+            assert!(lan_only_address(ok), "{ok}");
+        }
+        for bad in ["", "quic://192.168.1.20:22000", "quic6://[fd00::1]:22000", "relay://relay.example", "dynamic+https://relays.syncthing.net/endpoint", "default"] {
+            assert!(!lan_only_address(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn lan_only_options_pin_tcp_listen_and_disable_wan() {
+        let out = set_options_lan_only(&lan_sample_xml());
+        // Exactly one listen address, the existing TCP port preserved.
+        assert_eq!(out.matches("<listenAddress>").count(), 1, "{out}");
+        assert!(out.contains("<listenAddress>tcp://0.0.0.0:62358</listenAddress>"), "{out}");
+        assert!(!out.contains("<listenAddress>quic://") && !out.contains("<listenAddress>dynamic+https://"), "{out}");
+        for tag in [
+            "<globalAnnounceEnabled>false</globalAnnounceEnabled>",
+            "<relaysEnabled>false</relaysEnabled>",
+            "<natEnabled>false</natEnabled>",
+            "<localAnnounceEnabled>true</localAnnounceEnabled>",
+            "<autoUpgradeIntervalH>0</autoUpgradeIntervalH>",
+            "<crashReportingEnabled>false</crashReportingEnabled>",
+        ] {
+            assert!(out.contains(tag), "missing {tag} in {out}");
+        }
+        assert_eq!(set_options_lan_only(&out), out, "idempotent");
+    }
+
+    #[test]
+    fn lan_only_options_fallback_listen_and_missing_tags() {
+        // `default` expands to TCP+QUIC+relay in Syncthing: no TCP entry to
+        // preserve, so the canonical TCP listen is substituted; absent
+        // option tags are inserted.
+        let xml = "<configuration version=\"52\">\n    <options>\n        <listenAddress>default</listenAddress>\n    </options>\n</configuration>\n";
+        let out = set_options_lan_only(xml);
+        assert_eq!(out.matches("<listenAddress>").count(), 1, "{out}");
+        assert!(out.contains(&format!("<listenAddress>{LAN_ONLY_LISTEN}</listenAddress>")), "{out}");
+        assert!(out.contains("<globalAnnounceEnabled>false</globalAnnounceEnabled>"), "{out}");
+        assert!(out.contains("<relaysEnabled>false</relaysEnabled>"), "{out}");
+        assert!(out.contains("<natEnabled>false</natEnabled>"), "{out}");
+        assert_eq!(set_options_lan_only(&out), out, "idempotent");
+        // No <options> at all: a minimal LAN-only block is inserted.
+        let bare = "<configuration version=\"52\">\n</configuration>\n";
+        let out = set_options_lan_only(bare);
+        assert!(out.contains("<options>"), "{out}");
+        assert!(out.contains(&format!("<listenAddress>{LAN_ONLY_LISTEN}</listenAddress>")), "{out}");
+        assert!(out.contains("<natEnabled>false</natEnabled>"), "{out}");
+        assert_eq!(set_options_lan_only(&out), out, "idempotent");
+    }
+
+    #[test]
+    fn lan_only_devices_drop_quic_relay_and_pin_allowed_networks() {
+        let xml = lan_sample_xml();
+        let self_id = parse_first_device_id(&xml).unwrap();
+        let out = set_devices_lan_only(&xml, &self_id);
+        // Remote: QUIC + relay addresses gone, TCP kept.
+        assert!(!out.contains("<address>quic://"), "{out}");
+        assert!(!out.contains("<address>dynamic+https://"), "{out}");
+        assert!(out.contains("<address>tcp://192.168.1.20:22000</address>"), "{out}");
+        // The old allow-all network is replaced by the LAN ranges on the
+        // remote *and* on the <defaults> template device (whose only
+        // address was QUIC, hence the `dynamic` substitution) — but not on
+        // this device itself.
+        assert!(!out.contains("<allowedNetwork>0.0.0.0/0</allowedNetwork>"), "{out}");
+        for net in LAN_ONLY_NETWORKS {
+            assert_eq!(out.matches(&format!("<allowedNetwork>{net}</allowedNetwork>")).count(), 2, "{net} in {out}");
+        }
+        assert_eq!(out.matches("<address>dynamic</address>").count(), 2, "self + defaults template: {out}");
+        // Non-device sections are untouched by the device pass.
+        assert!(out.contains("<apikey>SECRETKEY123</apikey>"), "{out}");
+        assert_eq!(set_devices_lan_only(&out, &self_id), out, "idempotent");
+        // Both passes together leave no QUIC/relay addressing anywhere.
+        let both = set_devices_lan_only(&set_options_lan_only(&xml), &self_id);
+        assert!(!both.contains("quic://") && !both.contains("relays.syncthing.net"), "{both}");
+    }
+
+    /// Opt-in end-to-end check against a real Syncthing binary: generate a
+    /// config, run the same enforcement `ensure_config` applies, then let
+    /// Syncthing itself re-read/rewrite it (`generate` validates an existing
+    /// config) and confirm the LAN-only settings survived its own
+    /// round-trip. Run with:
+    /// `TACHIPI_SYNCTHING_BIN=/path/to/syncthing cargo test -- --ignored`
+    /// (set `TACHIPI_SYNCTHING_HOME` too to keep the generated home around
+    /// for a manual `serve` smoke test).
+    #[test]
+    #[ignore = "needs a real syncthing binary (TACHIPI_SYNCTHING_BIN)"]
+    fn real_binary_config_is_lan_only() {
+        let Ok(exe) = std::env::var("TACHIPI_SYNCTHING_BIN") else { return };
+        let exe = PathBuf::from(exe);
+        assert!(exe.exists(), "{} does not exist", exe.display());
+        let env_home = std::env::var_os("TACHIPI_SYNCTHING_HOME").map(PathBuf::from);
+        let home = env_home.clone().unwrap_or_else(|| std::env::temp_dir().join(format!("tachipi-syncthing-lan-test-{}", std::process::id())));
+        if env_home.is_none() {
+            let _ = fs::remove_dir_all(&home);
+        }
+        ensure_config(&exe, &home, &home.join("meta"), &home.join("downloads"), false, &[], "").unwrap();
+        let cfg = home.join("config.xml");
+        let assert_lan_only = |xml: &str| {
+            assert_eq!(xml.matches("<listenAddress>").count(), 1, "{xml}");
+            assert!(!xml.contains("quic://"), "{xml}");
+            assert!(!xml.contains("relays.syncthing.net/endpoint"), "{xml}");
+            for tag in [
+                "<globalAnnounceEnabled>false</globalAnnounceEnabled>",
+                "<relaysEnabled>false</relaysEnabled>",
+                "<natEnabled>false</natEnabled>",
+                "<localAnnounceEnabled>true</localAnnounceEnabled>",
+                "<allowedNetwork>10.0.0.0/8</allowedNetwork>",
+            ] {
+                assert!(xml.contains(tag), "missing {tag} in {xml}");
+            }
+        };
+        assert_lan_only(&fs::read_to_string(&cfg).unwrap());
+        // Syncthing's own validation/rewrite round-trip.
+        let status = Command::new(&exe).args(["-H"]).arg(&home).args(["generate"]).stdin(Stdio::null()).status().unwrap();
+        assert!(status.success(), "syncthing generate failed on the enforced config");
+        assert_lan_only(&fs::read_to_string(&cfg).unwrap());
+        if env_home.is_none() {
+            let _ = fs::remove_dir_all(&home);
+        }
     }
 }

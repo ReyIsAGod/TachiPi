@@ -4677,7 +4677,7 @@ async function renderSettings() {
       <span class="faint small">Applies to source listings and global search</span></div>
     </div>
     <div class="set-section" data-set-section="sync" id="set-sec-sync"><h2>${icon("sync")} Sync with other devices</h2>
-      <p class="hint">TachiPi can run a built-in Syncthing engine in the background (downloaded once, about 15&nbsp;MB) and keep your downloads folder in sync with Android or another computer — no separate sync tool to install. It runs only while TachiPi is open, on this computer only.</p>
+      <p class="hint">TachiPi can run a built-in Syncthing engine in the background (downloaded once, about 15&nbsp;MB) and keep your downloads folder in sync with Android or another computer — no separate sync tool to install. It runs only while TachiPi is open, on this computer only. Sync is local-network only (TCP, no internet connections), so the other device must be on the same Wi-Fi/LAN.</p>
       <div class="field"><label class="chk"><input type="checkbox" id="set-sync-enabled" ${s.syncEnabled ? "checked" : ""}> Run the built-in sync engine</label></div>
       <div id="set-sync-body">${syncSettingsHtml(syn, s)}</div>
     </div>
