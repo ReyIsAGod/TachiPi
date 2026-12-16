@@ -159,6 +159,21 @@ impl AppState {
             ext_pkg_cache: Mutex::new(None),
             cast: crate::cast::CastManager::new(),
         });
+        // Unix: the Hidden root became a dot-folder (`.hidden`) so it stays
+        // out of plain `ls`/Finder. Rename a pre-existing plain `hidden`
+        // sibling once (derived roots only — a custom Hidden folder the
+        // user picked is never touched).
+        #[cfg(unix)]
+        {
+            let derived = state.db().setting("hidden_dl_dir").map(|s| s.trim().is_empty()).unwrap_or(true);
+            if derived {
+                let legacy = downloads::legacy_hidden_root_for(&PathBuf::from(state.dl_dir()));
+                let current = state.dl_root_for(true);
+                if legacy != current && legacy.exists() && !current.exists() {
+                    let _ = downloads::move_dir_merge(&legacy, &current);
+                }
+            }
+        }
         // Legacy Hidden series (flagged before partitions existed) still
         // have their downloads under the MAIN downloads root: move each
         // folder into the Hidden root once, so reads/writes all land in
@@ -176,6 +191,9 @@ impl AppState {
                 }
             }
         }
+        // Create the Hidden root up front and keep it hidden at the OS
+        // level (Windows hidden attribute; Unix dot-folder name).
+        let _ = downloads::ensure_hidden_root(&state.dl_root_for(true));
         state.spawn_image_server();
         // Very first launch ever (no setting recorded, no library yet, server
         // not installed): install Suwayomi by default. The existing banner
@@ -272,8 +290,9 @@ impl AppState {
     pub fn refresh_hidden_dl_dir(&self) {
         let custom = self.db().setting("hidden_dl_dir").filter(|s| !s.trim().is_empty());
         if custom.is_none() {
-            let next = downloads::hidden_root_for(&PathBuf::from(self.dl_dir())).to_string_lossy().to_string();
-            *self.hidden_dl_dir.lock().unwrap() = next;
+            let next = downloads::hidden_root_for(&PathBuf::from(self.dl_dir()));
+            *self.hidden_dl_dir.lock().unwrap() = next.to_string_lossy().to_string();
+            let _ = downloads::ensure_hidden_root(&next);
         }
     }
 
@@ -941,9 +960,9 @@ pub fn pump_downloads(state: Arc<AppState>) {
         // (override_pause) may run despite it; everything else waits.
         let Some(j) = q.iter_mut().find(|j| j.state == "queued" && !j.user_paused && (!global_paused || j.override_pause)) else { return };
         j.state = "running".into();
-        (j.id, j.src.clone(), j.mkey.clone(), j.ckey.clone(), j.mdir.clone(), j.dirname.clone(), j.cbz, j.prog.clone(), j.chapter_id)
+        (j.id, j.src.clone(), j.mkey.clone(), j.ckey.clone(), j.mdir.clone(), j.dirname.clone(), j.cbz, j.prog.clone(), j.chapter_id, j.hidden)
     };
-    let (id, src, mk, ck, dir, name, cbz, prog, chapter_id) = job;
+    let (id, src, mk, ck, dir, name, cbz, prog, chapter_id, job_hidden) = job;
     // progress ticker: push snapshots while this job runs, but only when
     // something actually changed (a paused job used to re-serialize and
     // emit the whole queue every 300ms forever).
@@ -986,6 +1005,14 @@ pub fn pump_downloads(state: Arc<AppState>) {
     }
     let st = state.clone();
     std::thread::spawn(move || {
+        // Hidden jobs write under the Hidden root: make sure it exists and
+        // stays hidden at the OS level (it may have been deleted/recreated
+        // since startup).
+        if job_hidden {
+            if let Some(root) = dir.parent().and_then(|p| p.parent()) {
+                let _ = downloads::ensure_hidden_root(root);
+            }
+        }
         let r = if src.is_text() {
             match src.chapter_text(&mk, &ck) {
                 Ok(raw) => {

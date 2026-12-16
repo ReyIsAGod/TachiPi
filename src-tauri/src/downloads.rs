@@ -110,15 +110,65 @@ pub fn ensure_root(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Folder name of the Hidden section's downloads root. On Unix it is a
+/// dot-folder (`.hidden`) so `ls`/Finder hide it by default; on Windows it
+/// is plain `hidden` and hiding is done with the FILE_ATTRIBUTE_HIDDEN
+/// attribute instead (see `hide_dir`).
+#[cfg(unix)]
+pub const HIDDEN_DIR_NAME: &str = ".hidden";
+#[cfg(not(unix))]
+pub const HIDDEN_DIR_NAME: &str = "hidden";
+
 /// The Hidden section's downloads root: the sibling of the regular
 /// downloads folder. `<dl_dir>` = `...\TachiPi\downloads` → `...\TachiPi\hidden`.
 /// A downloads root with no parent component (a bare relative name) keeps
 /// the hidden folder next to it as a relative `hidden`.
 pub fn hidden_root_for(dl_root: &Path) -> PathBuf {
     match dl_root.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(HIDDEN_DIR_NAME),
+        _ => PathBuf::from(HIDDEN_DIR_NAME),
+    }
+}
+
+/// Pre-dot-folder name of the Hidden root (all platforms before the Unix
+/// `.hidden` rename): used once at startup to migrate existing Unix
+/// `hidden` folders.
+#[cfg(unix)]
+pub fn legacy_hidden_root_for(dl_root: &Path) -> PathBuf {
+    match dl_root.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join("hidden"),
         _ => PathBuf::from("hidden"),
     }
+}
+
+/// Marks a folder hidden at the OS level so casual browsing doesn't show
+/// it (TachiPi itself reads/writes it normally). Windows: the hidden file
+/// attribute. Unix: no attribute exists — hiding is by the `.hidden`
+/// folder name, so this is a no-op there (custom-named roots keep the
+/// user's chosen name).
+#[cfg(windows)]
+pub fn hide_dir(path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{GetFileAttributesW, SetFileAttributesW, FILE_FLAGS_AND_ATTRIBUTES, FILE_ATTRIBUTE_HIDDEN};
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    unsafe {
+        let cur = GetFileAttributesW(PCWSTR(wide.as_ptr()));
+        if cur != u32::MAX {
+            let _ = SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(cur | FILE_ATTRIBUTE_HIDDEN.0));
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn hide_dir(_path: &Path) {}
+
+/// `ensure_root` for the Hidden section's root: creates it (with
+/// `.nomedia`) and marks it hidden at the OS level.
+pub fn ensure_hidden_root(root: &Path) -> Result<()> {
+    ensure_root(root)?;
+    hide_dir(root);
+    Ok(())
 }
 
 /// Moves a directory tree into place at `dest`, merging when `dest`
@@ -1231,11 +1281,28 @@ mod tests {
             PathBuf::from(r"C:\Users\me\Documents\TachiPi\hidden")
         );
         #[cfg(unix)]
-        assert_eq!(hidden_root_for(Path::new("/home/me/TachiPi/downloads")), PathBuf::from("/home/me/TachiPi/hidden"));
+        assert_eq!(hidden_root_for(Path::new("/home/me/TachiPi/downloads")), PathBuf::from("/home/me/TachiPi/.hidden"));
         // Component-joined paths behave the same on every platform.
         let root = PathBuf::from("base").join("TachiPi").join("downloads");
-        assert_eq!(hidden_root_for(&root), PathBuf::from("base").join("TachiPi").join("hidden"));
-        assert_eq!(hidden_root_for(Path::new("downloads")), PathBuf::from("hidden"));
+        assert_eq!(hidden_root_for(&root), PathBuf::from("base").join("TachiPi").join(HIDDEN_DIR_NAME));
+        assert_eq!(hidden_root_for(Path::new("downloads")), PathBuf::from(HIDDEN_DIR_NAME));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hide_dir_sets_hidden_attribute() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{GetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
+        let dir = std::env::temp_dir().join(format!("tachipi-hide-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        ensure_hidden_root(&dir).unwrap();
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+        let flags = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+        assert_ne!(flags, u32::MAX, "GetFileAttributesW failed");
+        assert_ne!(flags & FILE_ATTRIBUTE_HIDDEN.0, 0, "hidden attribute not set");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

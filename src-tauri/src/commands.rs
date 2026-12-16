@@ -112,7 +112,11 @@ fn move_series_partition(st: &Arc<AppState>, m: &db::Manga, to_hidden: bool) -> 
     let to = st.manga_dir_for(&m.source, &m.title, to_hidden);
     if let (Some(from), Some(to)) = (from, to) {
         if from.exists() {
-            downloads::ensure_root(&st.dl_root_for(to_hidden))?;
+            if to_hidden {
+                downloads::ensure_hidden_root(&st.dl_root_for(true))?;
+            } else {
+                downloads::ensure_root(&st.dl_root_for(false))?;
+            }
             downloads::move_dir_merge(&from, &to)
                 .map_err(|e| anyhow::anyhow!("moving \"{}\" downloads to the {} folder failed: {e}", m.title, if to_hidden { "hidden" } else { "main" }))?;
         }
@@ -4210,6 +4214,7 @@ pub async fn set_setting(state: State<'_, Arc<S>>, key: String, value: String) -
             "hidden_dl_dir" => {
                 *st.hidden_dl_dir.lock().unwrap() = value.clone();
                 st.db().set_setting("hidden_dl_dir", &value);
+                let _ = downloads::ensure_hidden_root(&PathBuf::from(&value));
             }
             "sync_enabled" => {
                 let on = value == "1" || value == "true";
