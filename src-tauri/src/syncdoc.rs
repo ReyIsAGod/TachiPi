@@ -280,6 +280,12 @@ pub fn merge_into_db(
                 }
             }
             Some(mid) => {
+                // A Hidden series is never synced in either direction: skip
+                // remote merges that happen to name it (its canonical twin
+                // moved into the locked section after the last export).
+                if db.manga(mid).map(|m| m.hidden).unwrap_or(false) {
+                    continue;
+                }
                 if remote_wins {
                     if let Some(&ts) = tombs.get(&s.id) {
                         if ts > s.lib_ts {

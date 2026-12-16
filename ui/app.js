@@ -282,7 +282,7 @@ function commandBarCommands() {
       run: async () => {
         if (S.updating) return;
         S.updating = true;
-        try { toast(await invoke("update_library")); } catch (e) { toast(String(e), { err: true }); }
+        try { toast(await invoke("update_library", { hiddenScope: !!S.hiddenMode })); } catch (e) { toast(String(e), { err: true }); }
         S.updating = false;
         if (S.tab === "library" && !S.manga) renderLibrary();
       },
@@ -291,7 +291,7 @@ function commandBarCommands() {
       id: "refresh-meta", label: "Refresh metadata & covers", hint: "Advanced maintenance", keywords: "refetch covers prune cache", iconHtml: icon("refresh"),
       run: async () => {
         S.importing = true; updateImportProgressUi();
-        try { toast(await invoke("refresh_library_meta")); } catch (e) { toast(String(e), { err: true }); }
+        try { toast(await invoke("refresh_library_meta", { hiddenScope: !!S.hiddenMode })); } catch (e) { toast(String(e), { err: true }); }
         S.importing = false; updateImportProgressUi();
       },
     },
@@ -505,6 +505,11 @@ const S = {
   hiddenUnlocked: false,
   hiddenHasPin: null,
   hiddenItems: [],
+  // True while the user is INSIDE the Hidden section: the same tabs
+  // (Library / Recents / Browse / Downloads) then render the Hidden
+  // partition — its own library, shelves, sources, extensions and
+  // downloads folder. Settings/theme stay shared with the main app.
+  hiddenMode: false,
   manga: null,
   chapters: [],
   mangaLoading: false,
@@ -1099,15 +1104,24 @@ function setCollapsed(c, persist = true) {
   document.body.classList.toggle("sidebar-collapsed", c);
   if (persist) invoke("set_setting", { key: "sidebar_collapsed", value: c ? "1" : "0" }).catch(() => {});
 }
+/* Jobs belonging to the section currently on screen (main vs Hidden). */
+function dlJobsForMode() {
+  return (S.downloads.jobs || []).filter((j) => !!j.hidden === !!S.hiddenMode);
+}
 function renderNav() {
   const nav = $("#nav");
   nav.innerHTML = "";
-  const dlCount = S.downloads.jobs.filter((j) => j.state === "running").length;
-  for (const key of S.navOrder) {
+  const dlCount = dlJobsForMode().filter((j) => j.state === "running").length;
+  // Hidden mode has its OWN fixed sidebar (Library / Recents / Browse /
+  // Downloads) — the main app's nav order/visibility settings don't apply
+  // inside the locked section. Settings is replaced by Lock & exit (see
+  // renderSideFoot); theme stays shared.
+  const tabKeys = S.hiddenMode ? ["library", "recents", "browse", "downloads"] : S.navOrder;
+  for (const key of tabKeys) {
     // Settings lives at the bottom of the sidebar (see renderSideFoot), and
     // Hidden has no sidebar entry at all — neither appears in the main list.
     if (key === "settings" || key === "hidden") continue;
-    if (S.navHidden.has(key)) continue;
+    if (!S.hiddenMode && S.navHidden.has(key)) continue;
     const t = TABS[key];
     if (!t) continue;
     const b = document.createElement("button");
@@ -1160,13 +1174,23 @@ function renderSideFoot() {
   spacer.className = "spacer";
   actions.appendChild(spacer);
   const sb = document.createElement("button");
-  const settingsActive = S.tab === "settings" && !S.manga && !S.reader;
-  sb.className = "side-foot-btn" + (settingsActive ? " active" : "");
-  sb.title = "Settings";
-  sb.setAttribute("aria-label", "Settings");
-  sb.dataset.tab = "settings";
-  sb.innerHTML = `<span class="nav-icon">${navIcon("settings", settingsActive)}</span>`;
-  sb.onclick = () => gotoTab("settings");
+  if (S.hiddenMode) {
+    // Inside Hidden there is no Settings page (settings/theme are shared
+    // with the main app): the foot button locks the section and exits.
+    sb.className = "side-foot-btn";
+    sb.title = "Lock Hidden & exit to the main app";
+    sb.setAttribute("aria-label", "Lock Hidden and exit");
+    sb.innerHTML = `<span class="nav-icon">${navIcon("hidden", false)}</span>`;
+    sb.onclick = () => exitHiddenMode();
+  } else {
+    const settingsActive = S.tab === "settings" && !S.manga && !S.reader;
+    sb.className = "side-foot-btn" + (settingsActive ? " active" : "");
+    sb.title = "Settings";
+    sb.setAttribute("aria-label", "Settings");
+    sb.dataset.tab = "settings";
+    sb.innerHTML = `<span class="nav-icon">${navIcon("settings", settingsActive)}</span>`;
+    sb.onclick = () => gotoTab("settings");
+  }
   actions.appendChild(sb);
   foot.appendChild(actions);
   // Extension-server status (“Extensions ready”, …) sits below the icons.
@@ -1192,7 +1216,46 @@ function clearSearchTerms() {
   S.browseQuery = ""; S.sourceFilter = ""; S.extFilter = "";
   S.settingsQuery = ""; S.chapterQuery = "";
 }
+/* Drops every partition-shaped cache so the next render refetches for the
+   section we're entering (library/shelves/sources/extensions are fetched
+   per-partition; stale main data must never render inside Hidden). */
+function resetPartitionCaches() {
+  S._libValid = false; S.library = []; S.categories = [];
+  S.sources = []; S.curSource = null;
+  S.browseResults = []; S.browseHasNext = false; S.browseSearchHits = null; S.browseSearchQuery = "";
+  S.exts = []; S.lnPlugins = []; S.animeExts = [];
+  S.extLoaded = { comics: false, novels: false, anime: false };
+  S._hiddenLoaded = false;
+  renderLibrary._kind = null;
+}
+async function enterHiddenMode() {
+  S.hiddenMode = true;
+  document.body.classList.add("hidden-mode");
+  resetPartitionCaches();
+  S.tab = "library";
+  renderNav();
+  await gotoTab("library");
+  refreshDownloads();
+}
+async function exitHiddenMode() {
+  await invoke("lock_hidden").catch(() => {});
+  S.hiddenUnlocked = false;
+  S.hiddenMode = false;
+  document.body.classList.remove("hidden-mode");
+  resetPartitionCaches();
+  S.tab = "library";
+  renderNav();
+  toast("Hidden section locked");
+  await gotoTab("library");
+  refreshDownloads();
+}
 async function gotoTab(tab) {
+  // Inside Hidden, Settings/Stats don't exist (their data stays shared
+  // with / owned by the main app) — send the user to the exit button.
+  if (S.hiddenMode && (tab === "settings" || tab === "stats")) {
+    toast("Settings and Stats live in the main app — use the lock button in the sidebar foot to exit Hidden", { err: true });
+    return;
+  }
   S.manga = null; S.reader = null;
   clearSearchTerms();
   // History merged into Recents: stale saved tab/keybinds land there.
@@ -1518,7 +1581,7 @@ const LIB_INVALIDATING_CMDS = new Set([
   "queue_chapter_download", "refresh_library_meta", "refresh_manga",
   "remove_from_library", "rename_category", "restore_backup",
   "set_chapter_bookmark", "set_chapter_progress", "set_episode_progress",
-  "set_favorite", "set_hidden", "set_library_order", "set_manga_audio_pref",
+  "set_favorite", "set_hidden", "set_source_hidden", "set_library_order", "set_manga_audio_pref",
   "set_manga_auto_download", "set_manga_category", "set_manga_quality_pref",
   "set_manga_reader", "set_novel_reader", "update_library",
 ]);
@@ -1527,8 +1590,12 @@ async function refreshLibraryData(force = false) {
   // re-renders reuse S.library/S.categories instantly instead of two
   // IPC round-trips (the full library payload) every time.
   if (!force && S._libValid && S.library) return;
-  // Independent reads - fetch concurrently instead of serially.
-  const [lib, cats] = await Promise.all([invoke("get_library"), invoke("get_categories")]);
+  // Independent reads - fetch concurrently instead of serially. Scoped to
+  // the section on screen (Hidden has its own library + shelves).
+  const [lib, cats] = await Promise.all([
+    invoke("get_library", { hiddenScope: !!S.hiddenMode }),
+    invoke("get_categories", { hiddenScope: !!S.hiddenMode }),
+  ]);
   S.library = lib || [];
   S.categories = cats || [];
   S._libValid = true;
@@ -1578,7 +1645,7 @@ async function renderLibrary() {
   const counts = new Map();
   for (const m of S.library) counts.set(libCategoryOf(m), (counts.get(libCategoryOf(m)) || 0) + 1);
   root.innerHTML = `
-    <div class="view-head"><h1>Library</h1><span class="subtitle">${items.length} series</span><div class="spacer"></div>
+    <div class="view-head"><h1>${S.hiddenMode ? "Hidden · Library" : "Library"}</h1><span class="subtitle">${items.length} series</span><div class="spacer"></div>
       <span class="spin-row" id="lib-progress"></span>
     </div>
     ${libKindPillsHtml()}
@@ -1645,7 +1712,7 @@ async function renderLibrary() {
   bindSelectBtn($("#lib-q-field", root), (v) => { S.libSearchField = v; renderLibrary(); });
   $("#lib-update", root).onclick = async () => {
     S.updating = true; renderLibrary();
-    try { toast(await invoke("update_library")); } catch (e) { toast(String(e), { err: true }); }
+    try { toast(await invoke("update_library", { hiddenScope: !!S.hiddenMode })); } catch (e) { toast(String(e), { err: true }); }
     S.updating = false; await renderLibrary();
   };
   bindLibraryBody(items, manual);
@@ -1680,7 +1747,9 @@ async function renderLibrary() {
 }
 function libraryBodyHtml(items, manual, catLabel) {
   if (S.library.length === 0)
-    return `<div class="empty"><div class="big">${navIcon("library", false, "ic ic-hero")}</div><h3>Your library is empty</h3><p>Use Browse to find a series and add it.</p></div>`;
+    return S.hiddenMode
+      ? `<div class="empty"><div class="big">${navIcon("library", false, "ic ic-hero")}</div><h3>Nothing hidden yet</h3><p>Hide a series from the main app, move a whole source here from Hidden Browse, or add series from this section's own Browse.</p></div>`
+      : `<div class="empty"><div class="big">${navIcon("library", false, "ic ic-hero")}</div><h3>Your library is empty</h3><p>Use Browse to find a series and add it.</p></div>`;
   if (items.length === 0) {
     const label = (LIB_KINDS.find(([k]) => k === S.libKind) || [])[1] || "series";
     const anyKind = S.library.some((m) => libKindOf(m) === S.libKind);
@@ -1868,7 +1937,7 @@ async function openCategoriesModal() {
   $("#cat-create", body).onclick = async () => {
     const v = $("#cat-new", body).value.trim();
     if (!v) return;
-    try { await invoke("create_category", { name: v }); toast("Shelf created"); }
+    try { await invoke("create_category", { name: v, hiddenScope: !!S.hiddenMode }); toast("Shelf created"); }
     catch (err) { toast(String(err), { err: true }); return; }
     openCategoriesModal(); renderLibrary();
   };
@@ -1877,10 +1946,15 @@ async function openCategoriesModal() {
 
 async function renderRecents() {
   const root = $("#view-recents");
-  root.innerHTML = `<div class="view-head"><h1>Recents</h1><div class="spacer"></div><span class="spin-row"><span class="spinner"></span> </span></div>`;
+  const head = S.hiddenMode ? "Hidden · Recents" : "Recents";
+  root.innerHTML = `<div class="view-head"><h1>${head}</h1><div class="spacer"></div><span class="spin-row"><span class="spinner"></span> </span></div>`;
   // History merged in: recently-read series join the same cover-grid UI
   // as a fourth section (the old History tab's list rows are gone).
-  [S.recents, S.history] = await Promise.all([invoke("get_recents"), invoke("get_history")]);
+  // Partition-scoped: Hidden recents only ever show Hidden activity.
+  [S.recents, S.history] = await Promise.all([
+    invoke("get_recents", { hiddenScope: !!S.hiddenMode }),
+    invoke("get_history", { hiddenScope: !!S.hiddenMode }),
+  ]);
   S.recents = S.recents || [];
   S.history = S.history || [];
   const readItems = S.history.map((h) => ({ ...h, label: h.chapter, when: h.readAt }));
@@ -1888,7 +1962,7 @@ async function renderRecents() {
   const readSection = readItems.length
     ? `<div class="section-title">${icon("history")} Recently read/watched</div><div class="grid">${readItems.map((r) => cardHtml(r, { sub: `${r.label} · ${fmtDate(r.when)}`, dismissWhen: r.when })).join("")}</div>`
     : "";
-  root.innerHTML = `<div class="view-head"><h1>Recents</h1></div>
+  root.innerHTML = `<div class="view-head"><h1>${head}</h1></div>
     ${S.recents.length === 0 && readItems.length === 0
       ? `<div class="empty"><div class="big">${navIcon("recents", false, "ic ic-hero")}</div><h3>Nothing recent yet</h3><p>Update your library or start reading something.</p></div>`
       : sections.map(([kind, label]) => {
@@ -1934,7 +2008,7 @@ async function renderStats() {
 async function loadSources(force = false) {
   if (S.sourcesLoading && !force) return;
   S.sourcesLoading = true;
-  try { S.sources = (await invoke("list_sources")) || []; }
+  try { S.sources = (await invoke("list_sources", { hiddenScope: !!S.hiddenMode })) || []; }
   catch { S.sources = []; }
   S.sourcesLoading = false;
 }
@@ -1952,7 +2026,7 @@ async function runBrowseGlobalSearch() {
   S.browseSearching = true;
   renderBrowse();
   try {
-    const hits = (await invoke("global_search", { query: q })) || [];
+    const hits = (await invoke("global_search", { query: q, hiddenScope: !!S.hiddenMode })) || [];
     S.browseSearchHits = filteredGlobalHits(hits);
   } catch (e) {
     toast(String(e), { err: true });
@@ -1986,7 +2060,7 @@ async function renderBrowse() {
       return pa - pb || a.name.localeCompare(b.name);
     }) : [];
   root.innerHTML = `
-    <div class="view-head browse-head-sticky"><h1>Browse</h1>
+    <div class="view-head browse-head-sticky"><h1>${S.hiddenMode ? "Hidden · Browse" : "Browse"}</h1>
       <div class="seg" id="browse-seg">
         <button class="${S.browseTab === "sources" ? "active" : ""}" data-btab="sources">Sources</button>
         <button class="${S.browseTab === "extensions" ? "active" : ""}" data-btab="extensions">Extensions</button>
@@ -2045,6 +2119,7 @@ async function renderBrowse() {
     try {
       const id = await invoke("open_entry", {
         sourceId: h.sourceId,
+        hiddenScope: !!S.hiddenMode,
         entry: {
           key: h.entry.key, title: h.entry.title, cover: h.entry.cover || null,
           description: h.entry.description || "", author: h.entry.author || "",
@@ -2096,6 +2171,7 @@ function sourcesHtml(list, langs, allSources) {
         <span class="tag lang">${esc(s.lang.toUpperCase())}</span>
         <div class="row-main"><span class="row-title" data-src="${esc(s.id)}">${esc(s.name)}</span>
         ${s.nsfw ? ` <span class="tag nsfw">18+</span>` : ""}${s.needsServer ? ` <span class="tag warn" title="Installed, but the running server build has no anime host yet — update it in Settings → Extension server (see the note above)">needs server</span>` : ""}${pinned ? ` <span class="tag" style="color:var(--gold-text);border:1px solid rgba(212,175,55,.5)">Pinned</span>` : ""}</div>
+        <button class="btn small" data-move-src="${esc(s.id)}" title="${S.hiddenMode ? "Move this source back to the main app — every series from it (including downloads) moves with it" : "Move this source to the Hidden section — every series from it (including downloads) moves with it"}">${icon(S.hiddenMode ? "visibility" : "visibilityOff", { outline: true })} ${S.hiddenMode ? "Move to main" : "Move to Hidden"}</button>
         ${s.extPkg ? `<button class="btn small danger" data-uninstall-src="${esc(s.id)}" title="Uninstall this source's extension">Uninstall</button>` : ""}
         ${s.needsServer
           ? `<button class="btn small" data-needs-server="${esc(s.id)}" title="Installed anime extension — update the server in Settings → Extension server to enable anime (see above)">Popular</button>`
@@ -2162,9 +2238,30 @@ function bindSources(root) {
     el.addEventListener("click", async () => {
       const id = el.dataset.uninstallSrc;
       el.disabled = true;
-      try { await invoke("uninstall_source", { sourceId: id }); toast("Source uninstalled"); }
+      try { await invoke("uninstall_source", { sourceId: id, hiddenScope: !!S.hiddenMode }); toast("Source uninstalled"); }
       catch (e) { toast(String(e), { err: true }); }
       await loadLnPlugins(); await loadAnimeExts(); await loadSources(true); renderBrowse();
+    }));
+  // Move a whole source (and every series + download from it) between the
+  // main app and the Hidden section. Two-click confirm, like Delete shelf.
+  root.querySelectorAll("[data-move-src]").forEach((el) =>
+    el.addEventListener("click", async () => {
+      if (el.dataset.confirm !== "1") {
+        el.dataset.confirm = "1";
+        el.dataset.label = el.textContent;
+        el.textContent = "Confirm move — series + downloads?";
+        setTimeout(() => { if (el.isConnected) { el.textContent = el.dataset.label || el.textContent; delete el.dataset.confirm; } }, 4000);
+        return;
+      }
+      const id = el.dataset.moveSrc;
+      el.disabled = true;
+      try {
+        const r = await invoke("set_source_hidden", { sourceId: id, hidden: !S.hiddenMode });
+        toast(`Source moved · ${r?.movedSeries ?? 0} series moved${(r?.movedSeries ?? 0) ? " (downloads included)" : ""}`);
+      } catch (e) { toast(String(e), { err: true }); }
+      S.curSource = null;
+      await loadSources(true);
+      renderBrowse();
     }));
   root.querySelectorAll("[data-src-toggle]").forEach((el) =>
     el.addEventListener("click", () => {
@@ -2194,6 +2291,7 @@ async function fetchListing(reset) {
   try {
     const r = await invoke("browse_listing", {
       sourceId: S.curSource.id, mode: S.browseMode, query: S.browseQuery, page: S.browsePage,
+      hiddenScope: !!S.hiddenMode,
     });
     // Sources sometimes repeat the previous page (page ignored / caching
     // proxies); dedupe by key+title so Load more never shows duplicates.
@@ -2283,6 +2381,7 @@ async function openEntry(entry) {
   try {
     const id = await invoke("open_entry", {
       sourceId: S.curSource.id,
+      hiddenScope: !!S.hiddenMode,
       entry: {
         key: entry.key, title: entry.title, cover: entry.cover || null,
         description: entry.description || "", author: entry.author || "",
@@ -2300,7 +2399,7 @@ async function loadExts() {
   if (S._extsPromise) return S._extsPromise;
   S.extsLoading = true;
   S._extsPromise = (async () => {
-    try { S.exts = (await invoke("list_extensions")) || []; }
+    try { S.exts = (await invoke("list_extensions", { hiddenScope: !!S.hiddenMode })) || []; }
     catch (e) { toast(`Extension list failed: ${e}`, { err: true }); S.exts = []; }
     S.extsLoading = false;
     if (S.exts.length) S.extLoaded.comics = true;
@@ -2452,7 +2551,7 @@ function bindExtensions(root) {
       const action = extBtn.dataset.ext, pkg = extBtn.dataset.pkg;
       const busyKey = extBusyKey(pkg, extBtn.dataset.repo);
       S.extBusy.add(busyKey); renderBrowse();
-      try { await invoke("extension_action", { pkg, action, apkUrl: extBtn.dataset.apk || null }); toast(`Extension ${action}ed`); }
+      try { await invoke("extension_action", { pkg, action, apkUrl: extBtn.dataset.apk || null, hiddenScope: !!S.hiddenMode }); toast(`Extension ${action}ed`); }
       catch (err) { toast(plainExtensionError(err), { err: true }); }
       S.extBusy.delete(busyKey);
       await loadExts(); await loadSources(true); renderBrowse();
@@ -2479,7 +2578,7 @@ function openGlobalSearch(prefill = "") {
     $("#global-spin", back).innerHTML = `<span class="spinner"></span>`;
     $("#global-results", back).innerHTML = `<p class="faint">Searching every source…</p>`;
     try {
-      const hits = filteredGlobalHits((await invoke("global_search", { query: q })) || []);
+      const hits = filteredGlobalHits((await invoke("global_search", { query: q, hiddenScope: !!S.hiddenMode })) || []);
       renderGlobalHits(back, hits);
     } catch (e) {
       $("#global-results", back).innerHTML = `<p style="color:var(--bad)">${esc(e)}</p>`;
@@ -2508,6 +2607,7 @@ function renderGlobalHits(back, hits) {
     try {
       const id = await invoke("open_entry", {
         sourceId: h.sourceId,
+        hiddenScope: !!S.hiddenMode,
         entry: {
           key: h.entry.key, title: h.entry.title, cover: h.entry.cover || null,
           description: h.entry.description || "", author: h.entry.author || "",
@@ -2557,7 +2657,7 @@ function dlJobLabel(j) {
 function updateDownloadsBadge() {
   const btn = document.querySelector('#nav [data-tab="downloads"]');
   if (!btn) return;
-  const dlCount = S.downloads.jobs.filter((j) => j.state === "running").length;
+  const dlCount = dlJobsForMode().filter((j) => j.state === "running").length;
   const label = btn.querySelector(".nav-label");
   if (label) label.textContent = "Downloads" + (dlCount ? ` · ${dlCount}` : "");
   btn.title = S.collapsed ? "Downloads" + (dlCount ? ` (${dlCount} running)` : "") : "";
@@ -2571,9 +2671,10 @@ function updateDownloadsInPlace() {
   const body = $("#dl-body");
   if (!body) return false;
   const rows = body.querySelectorAll("[data-dl-row]");
-  if (rows.length !== S.downloads.jobs.length) return false;
+  const modeJobs = dlJobsForMode();
+  if (rows.length !== modeJobs.length) return false;
   for (const rowEl of rows) {
-    const job = S.downloads.jobs.find((j) => String(j.id) === rowEl.dataset.dlRow);
+    const job = modeJobs.find((j) => String(j.id) === rowEl.dataset.dlRow);
     if (!job) return false;
     // A state flip (running↔paused/queued) changes the row's buttons/progress
     // markup — let the caller do a full body re-render for that tick.
@@ -2592,9 +2693,10 @@ function updateDownloadsInPlace() {
 }
 function downloadsBodyHtml() {
   const d = S.downloads;
-  return d.jobs.length === 0
+  const jobs = dlJobsForMode();
+  return jobs.length === 0
     ? `<div class="empty"><div class="big">⬇</div><h3>No active downloads</h3><p>Queue chapters from a series page.</p></div>`
-    : `<div class="list">${d.jobs.map((j) => `
+    : `<div class="list">${jobs.map((j) => `
         <div class="row${j.mangaId ? " dl-row-open" : ""}" data-dl-row="${j.id}"${j.mangaId ? ` data-dl-manga="${j.mangaId}"` : ""} title="${j.mangaId ? "Open series page" : ""}">
           <div class="row-main">
             <strong>${esc(j.mangaTitle)}</strong>
@@ -2633,7 +2735,7 @@ function renderDownloads() {
   const root = $("#view-downloads");
   const d = S.downloads;
   root.innerHTML = `
-    <div class="view-head"><h1>Downloads</h1>
+    <div class="view-head"><h1>${S.hiddenMode ? "Hidden · Downloads" : "Downloads"}</h1>
       <button class="btn" id="dl-pause">${icon(d.paused ? "play" : "pause")} ${d.paused ? "Resume" : "Pause"}</button>
       <button class="btn danger" id="dl-cancel-all">Cancel all</button>
       <div class="spacer"></div>
@@ -2641,15 +2743,18 @@ function renderDownloads() {
     </div>
     <div id="dl-body">${downloadsBodyHtml()}</div>`;
   $("#dl-pause", root).onclick = async () => {
-    await invoke("set_downloads_paused", { paused: !S.downloads.paused });
+    await invoke("set_downloads_paused", { paused: !S.downloads.paused, hiddenScope: !!S.hiddenMode });
     refreshDownloads();
   };
-  $("#dl-cancel-all", root).onclick = async () => { await invoke("cancel_all_downloads"); refreshDownloads(); };
+  $("#dl-cancel-all", root).onclick = async () => { await invoke("cancel_all_downloads", { hiddenScope: !!S.hiddenMode }); refreshDownloads(); };
   bindDownloadsBody(root);
 }
 async function refreshDownloads() {
   try {
-    const r = await invoke("get_downloads");
+    // Scoped snapshot (this section's jobs + its folder). Background
+    // `downloads-changed` events still deliver the FULL queue; renders
+    // filter by partition via dlJobsForMode().
+    const r = await invoke("get_downloads", { hiddenScope: !!S.hiddenMode });
     S.downloads = { jobs: r?.jobs || [], paused: !!r?.paused, dlDir: r?.dlDir || "" };
   } catch {}
   if (S.tab === "downloads" && !S.manga && !S.reader) renderDownloads();
@@ -2924,7 +3029,7 @@ function renderManga() {
           <button class="btn" id="m-download-menu">${icon("download")} Download ${icon("arrowDropDown", { cls: "ic ic-sm" })}</button>
           ${isManga ? `<button class="btn" id="m-markall">${S.chapters.length && S.chapters.every((c) => c.read) ? "Mark all unread" : "Mark all read"}</button>` : ""}
           ${!m.hidden ? (S.hiddenHasPin
-            ? `<button class="btn" id="m-hide" title="Move this series into the locked Hidden section. It disappears from your library list until you unlock it — nothing is deleted.">${icon("visibilityOff", { outline: true })} Hide</button>`
+            ? `<button class="btn" id="m-hide" title="Move this series into the locked Hidden section — its downloads folder and recents move with it. It disappears from your library until you unlock Hidden.">${icon("visibilityOff", { outline: true })} Hide</button>`
             : `<span class="btn-wrap-disabled" title="You can't hide series yet because no PIN is set. Open the Hidden tab and set one first — then this button will work."><button class="btn" id="m-hide" disabled title="You can't hide series yet because no PIN is set. Open the Hidden tab and set one first — then this button will work.">${icon("visibilityOff", { outline: true })} Hide</button></span>`) : ""}
         </div>
         <div id="m-remove-box"></div>
@@ -2979,7 +3084,9 @@ function bindMangaActions(unreadIdx) {
       }
     });
   }
-  $("#m-back", root).onclick = () => gotoTab(S.tab === "hidden" && S.manga?.hidden ? "hidden" : S.tab);
+  // In Hidden mode S.tab is already the partition tab (library/recents/
+  // browse/downloads); the legacy "hidden" tab only ever showed the gate.
+  $("#m-back", root).onclick = () => gotoTab(S.tab === "hidden" ? "library" : S.tab);
   $("#m-refresh", root).onclick = async () => {
     S.mangaLoading = true; renderManga();
     try { await invoke("refresh_manga", { id: m.id, withCover: true }); }
@@ -3053,17 +3160,27 @@ function bindMangaActions(unreadIdx) {
     $("#m-remove-del", rootEl).onclick = () => doRemove(true);
   }
   $("#m-unhide", root)?.addEventListener("click", async () => {
-    await invoke("set_hidden", { id: m.id, hidden: false });
+    try { await invoke("set_hidden", { id: m.id, hidden: false }); }
+    catch (e) { toast(String(e), { err: true }); return; }
     S._hiddenLoaded = false;
-    toast("Series unhidden — back in your Library");
-    const page = await invoke("get_manga", { id: m.id }); S.manga = page.manga; S.chapters = page.chapters; renderManga();
-    refreshLibraryData();
+    toast("Moved back to the main app — downloads moved too");
+    if (S.hiddenMode) {
+      // The series left this section: land on the Hidden library.
+      refreshLibraryData(true).catch(() => {});
+      gotoTab("library");
+    } else {
+      const page = await invoke("get_manga", { id: m.id }).catch(() => null);
+      if (page) { S.manga = page.manga; S.chapters = page.chapters; renderManga(); }
+      refreshLibraryData();
+    }
   });
   $("#m-hide", root)?.addEventListener("click", async () => {
-    await invoke("set_hidden", { id: m.id, hidden: true });
+    try { await invoke("set_hidden", { id: m.id, hidden: true }); }
+    catch (e) { toast(String(e), { err: true }); return; }
     S._hiddenLoaded = false;
-    toast("Series hidden — find it in the Hidden section (downloads unchanged)");
-    gotoTab(S.hiddenUnlocked ? "hidden" : "library");
+    toast("Moved to Hidden — downloads moved to the hidden folder");
+    if (S.hiddenUnlocked) await enterHiddenMode();
+    else gotoTab("library");
   });
   if (unreadIdx !== undefined && unreadIdx >= 0)
     $("#m-resume", root).onclick = () => openReader(unreadIdx);
@@ -4685,9 +4802,10 @@ function openMetaSearch(term, sourceId) {
 /* ---- hidden ---- */
 async function renderHidden() {
   const root = $("#view-hidden");
-  // Status/items are cached after first fetch (lock state is tracked
-  // locally by every mutation site); S._hiddenLoaded is invalidated by
-  // hide/unhide and sync merges. Was 2 IPCs per search keystroke-pause.
+  // The Hidden gate. Once unlocked, Hidden is a MODE (enterHiddenMode):
+  // the regular Library / Recents / Browse / Downloads views then render
+  // the Hidden partition — its own library, shelves, sources, installed
+  // extensions and downloads folder. This view only shows the lock screen.
   if (S.hiddenHasPin == null) {
     const st = await invoke("hidden_status").catch(() => ({ hasPin: false, unlocked: false }));
     S.hiddenHasPin = !!st.hasPin;
@@ -4697,14 +4815,14 @@ async function renderHidden() {
     root.innerHTML = `
       <div class="view-head"><h1>Hidden</h1></div>
       <div class="banner"><div class="banner-ic">${icon("visibilityOff")}</div><div class="grow">
-        <strong>Hidden series live here, locked.</strong>
-        <div class="subtitle">Hidden series disappear from Library, History and Browse — nothing on disk changes. Set a PIN to lock this section; you'll enter it every time you open Hidden, and closing the app locks it again. There is no PIN recovery.</div>
+        <strong>Hidden is a locked second app.</strong>
+        <div class="subtitle">It has its own Library, Recents, Browse (its own sources and extensions) and Downloads — downloads live in the sibling "hidden" folder, not your regular downloads folder. Hide a series (or move a whole source) from the main app and it moves here for real, downloads included. Set a PIN to lock this section; you'll enter it every time you open Hidden, and closing the app locks it again. There is no PIN recovery.</div>
       </div></div>
       <div class="set-section" style="max-width:520px">
         <div class="field"><label>PIN</label><input type="password" id="hd-pin1" placeholder="Choose a PIN/passphrase"></div>
         <div class="field"><label>Again</label><input type="password" id="hd-pin2" placeholder="Repeat it"></div>
         <div id="hd-err" style="color:var(--bad);min-height:18px;margin:6px 0"></div>
-        <button class="btn primary" id="hd-set">Set PIN and unlock</button>
+        <button class="btn primary" id="hd-set">Set PIN and enter Hidden</button>
       </div>`;
     $("#hd-set", root).onclick = async () => {
       const a = $("#hd-pin1", root).value, b = $("#hd-pin2", root).value;
@@ -4714,7 +4832,7 @@ async function renderHidden() {
       await invoke("set_hidden_pin", { pin: a.trim() });
       S.hiddenUnlocked = true; S.hiddenHasPin = true;
       toast("Hidden section unlocked");
-      renderHidden();
+      await enterHiddenMode();
     };
     $("#hd-pin2", root).addEventListener("keydown", (e) => { if (e.key === "Enter") $("#hd-set", root).click(); });
     return;
@@ -4724,7 +4842,7 @@ async function renderHidden() {
       <div class="empty">
         <div class="lock-icon">${navIcon("hidden", false, "ic ic-hero")}</div>
         <h3>Hidden is locked</h3>
-        <p>Enter your PIN to view hidden series.</p>
+        <p>Enter your PIN to enter the Hidden section — its own library, sources and downloads.</p>
         <div style="display:flex;gap:8px;justify-content:center;margin-top:18px">
           <input type="password" id="hd-pin" placeholder="PIN" style="width:240px">
           <button class="btn primary" id="hd-unlock">Unlock</button>
@@ -4735,7 +4853,7 @@ async function renderHidden() {
     const go = async () => {
       const v = $("#hd-pin", root).value;
       const ok = await invoke("verify_hidden_pin", { pin: v }).catch(() => false);
-      if (ok) { S.hiddenUnlocked = true; toast("Hidden section unlocked"); renderHidden(); }
+      if (ok) { S.hiddenUnlocked = true; toast("Hidden section unlocked"); await enterHiddenMode(); }
       else $("#hd-err", root).textContent = "Wrong PIN.";
     };
     $("#hd-unlock", root).onclick = go;
@@ -4743,53 +4861,10 @@ async function renderHidden() {
     $("#hd-pin", root).focus();
     return;
   }
-  if (!S._hiddenLoaded) {
-    S.hiddenItems = (await invoke("get_hidden").catch(() => [])) || [];
-    S._hiddenLoaded = true;
-  }
-  // Hidden behaves exactly like the Library (search by field, shelf filter,
-  // unread-only pill, continue-reading) — the only difference is the lock.
-  S.hiddenCat = (S.hiddenCat === undefined ? 0 : S.hiddenCat);
-  S.hiddenSearchField = S.hiddenSearchField || "title";
-  if (!S.hiddenItems.some((m) => m.categoryId === S.hiddenCat)) S.hiddenCat = 0;
-  const hdCounts = new Map();
-  for (const m of S.hiddenItems) hdCounts.set(m.categoryId, (hdCounts.get(m.categoryId) || 0) + 1);
-  const hdShelfIds = [...new Set([0, ...S.hiddenItems.map((m) => m.categoryId)])].sort((a, b) => a - b);
-  const hdQ = (S.hiddenQuery || "").trim().toLowerCase();
-  const shown = S.hiddenItems.filter((m) => m.categoryId === S.hiddenCat && libMatches(m, hdQ, S.hiddenSearchField) && (!S.hiddenUnread || m.unread > 0));
-  root.innerHTML = `
-    <div class="view-head"><h1>Hidden</h1><span class="subtitle">${shown.length} hidden series</span>
-      <div class="spacer"></div>
-      <span class="spin-row">${icon("lock", { outline: true })} Locked section</span>
-      <button class="btn" id="hd-lock">${icon("lock", { outline: true })} Lock</button></div>
-    <div class="toolbar">
-      <div class="search-box has-field"><input type="search" id="hd-q" placeholder="Search ${esc((LIB_SEARCH_FIELDS.find(([k]) => k === S.hiddenSearchField) || LIB_SEARCH_FIELDS[0])[1].toLowerCase())}…" value="${esc(S.hiddenQuery || "")}">${selectBtnHtml("hd-q-field", LIB_SEARCH_FIELDS, S.hiddenSearchField, { title: "Search by field", ariaLabel: "Search by field" })}</div>
-      ${selectBtnHtml("hd-shelf", hdShelfIds.map((cid) => [String(cid), `${shelfName(cid)} (${hdCounts.get(cid) || 0})`]), String(S.hiddenCat), { title: "Shelf", ariaLabel: "Shelf" })}
-      <button class="pill-toggle ${S.hiddenUnread ? "on" : ""}" id="hd-unread" aria-pressed="${S.hiddenUnread ? "true" : "false"}"><span class="pill-dot"></span>Unread only</button>
-    </div>
-    ${shown.length === 0
-      ? `<div class="empty"><div class="big">${icon("visibilityOff", { outline: true, cls: "ic ic-hero" })}</div><h3>Nothing hidden here</h3><p>${S.hiddenItems.length ? "No hidden series match this shelf/search." : "Open a series and press Hide to put it here."}</p></div>`
-      : `<div class="grid">${shown.map((m) => cardHtml(m, { continueReading: true })).join("")}</div>`}`;
-  const refocusHdQ = () => { const el = $("#hd-q", root); if (el) { el.focus(); try { el.setSelectionRange(el.value.length, el.value.length); } catch {} } };
-  $("#hd-q", root).oninput = debounce(async (e) => { S.hiddenQuery = e.target.value; await renderHidden(); refocusHdQ(); }, 160);
-  bindSelectBtn($("#hd-q-field", root), async (v) => { S.hiddenSearchField = v; await renderHidden(); refocusHdQ(); });
-  bindSelectBtn($("#hd-shelf", root), (v) => { S.hiddenCat = +v; renderHidden(); });
-  $("#hd-unread", root).onclick = (e) => {
-    S.hiddenUnread = !S.hiddenUnread;
-    e.currentTarget.classList.toggle("on", S.hiddenUnread);
-    e.currentTarget.setAttribute("aria-pressed", S.hiddenUnread ? "true" : "false");
-    renderHidden();
-  };
-  $("#hd-lock", root).onclick = async () => {
-    await invoke("lock_hidden").catch(() => {});
-    S.hiddenUnlocked = false;
-    if (S.manga?.hidden) { S.manga = null; S.reader = null; }
-    toast("Hidden section locked");
-    renderHidden();
-  };
-  bindCards(root, shown, (m) => openManga(m.id));
+  // Already unlocked: straight into (or back to) the Hidden library.
+  if (S.hiddenMode) { await gotoTab("library"); return; }
+  await enterHiddenMode();
 }
-
 
 /* ---- settings ---- */
 const SETTINGS_SECTIONS = [
@@ -5032,12 +5107,16 @@ function settingsTailHtml(s) {
       <div class="field"><label>Folder</label>
         <input type="text" id="set-dldir" value="${esc(s.dlDir || "")}" style="flex:1;max-width:380px">
         <button class="btn small" id="set-dldir-choose">${icon("folderOpen")} Choose…</button></div>
+      <div class="field"><label>Hidden folder</label>
+        <input type="text" id="set-hiddendldir" value="${esc(s.hiddenDlDir || "")}" style="flex:1;max-width:380px">
+        <button class="btn small" id="set-hiddendldir-choose">${icon("folderOpen")} Choose…</button></div>
+      <p class="hint">Hidden-section downloads live in the Hidden folder (by default the sibling "hidden" folder next to your downloads folder) — never in the folder above. Changing the main folder re-points the Hidden folder alongside it unless you set this one explicitly.</p>
       <div class="field"><label class="chk chk-first"><input type="checkbox" id="set-cbz" ${s.dlCbz ? "checked" : ""}> Save chapters as .cbz</label></div>
       <div class="field"><label class="chk chk-first"><input type="checkbox" id="set-autodl" ${s.autoDownload ? "checked" : ""}> Auto-download new episodes/chapters (all library series, except any excluded on its series page)</label></div>
       <div class="field" style="margin-left:26px"><label class="chk chk-first"><input type="checkbox" id="set-autodl-unread" ${s.autoDlUnreadOnly ? "checked" : ""} ${s.autoDownload ? "" : "disabled"}> …unread only</label></div>
     </div>
     <div class="set-section" data-set-section="hidden" id="set-sec-hidden"><h2>${icon("visibilityOff", { outline: true })} Hidden section</h2>
-      <p class="hint">Series hidden with Hide move to the locked Hidden tab and vanish from Library, History and Browse — nothing on disk changes. It locks again whenever the app closes.</p>
+      <p class="hint">Hidden is a locked section with its own Library, Recents, Browse (own sources/extensions) and Downloads. Hiding a series — or moving a whole source — physically moves its download folders into the Hidden folder (Settings → Downloads) and its recents/shelf with it; nothing hidden ever shows in the main app. It locks again whenever the app closes. Settings and theme are shared with the main app.</p>
       <div id="set-hidden-pin">${hiddenPinSettingsHtml(s)}</div>
     </div>
     <div class="set-section" data-set-section="appearance" id="set-sec-appearance"><h2>${icon("palette")} Appearance</h2>
@@ -5344,7 +5423,7 @@ async function loadLnPlugins() {
   if (S._lnPromise) return S._lnPromise;
   S.lnPluginsLoading = true;
   S._lnPromise = (async () => {
-    try { S.lnPlugins = (await invoke("ln_list_available_plugins")) || []; }
+    try { S.lnPlugins = (await invoke("ln_list_available_plugins", { hiddenScope: !!S.hiddenMode })) || []; }
     catch (e) { toast(`Light-novel plugin list failed: ${e}`, { err: true }); S.lnPlugins = []; }
     S.lnPluginsLoading = false;
   })();
@@ -5373,7 +5452,7 @@ async function loadAnimeExts() {
   if (S._animeExtsPromise) return S._animeExtsPromise;
   S.animeExtsLoading = true;
   S._animeExtsPromise = (async () => {
-    try { S.animeExts = (await invoke("anime_list_available_extensions")) || []; }
+    try { S.animeExts = (await invoke("anime_list_available_extensions", { hiddenScope: !!S.hiddenMode })) || []; }
     catch (e) { S.animeExtsLoading = false; S._animeExtsPromise = null; return false; } // keep previous list; caller decides how to report
     S.animeExtsLoading = false;
     S._animeExtsPromise = null;
@@ -5445,7 +5524,7 @@ function bindAnimeButtons(root) {
     S.animeBusy.add(busyKey); renderBrowse();
     const verbs = { install: "installed", update: "updated", uninstall: "uninstalled" };
     try {
-      await invoke(`anime_${action}_extension`, { pkg, repoUrl: b.dataset.repo || null });
+      await invoke(`anime_${action}_extension`, { pkg, repoUrl: b.dataset.repo || null, hiddenScope: !!S.hiddenMode });
       // Verify against reality: reload the list (one retry on transient
       // failure) and only claim success when the package's installed flag
       // actually matches. A backend that resolved but left no row (schema
@@ -5517,7 +5596,7 @@ function bindLnButtons(root) {
     const action = b.dataset.ln, pid = b.dataset.pid;
     const busyKey = extBusyKey(pid, b.dataset.repo);
     S.lnBusy.add(busyKey); renderBrowse();
-    try { await invoke(`ln_${action}_plugin`, { pluginId: pid, repoUrl: b.dataset.repo || null }); toast(`Plugin ${action}ed`); }
+    try { await invoke(`ln_${action}_plugin`, { pluginId: pid, repoUrl: b.dataset.repo || null, hiddenScope: !!S.hiddenMode }); toast(`Plugin ${action}ed`); }
     catch (e) { toast(`Plugin action failed: ${e}`, { err: true }); }
     S.lnBusy.delete(busyKey);
     await loadLnPlugins(); await loadSources(true); renderBrowse();
@@ -5728,6 +5807,17 @@ function bindSettings(root) {
   $("#set-dldir-choose", root)?.addEventListener("click", async () => {
     const picked = await pickFolder(dlDirInput?.value || "").catch(() => null);
     if (picked) { dlDirInput.value = picked; dlDirInput.dispatchEvent(new Event("change")); }
+  });
+  const hiddenDlDirInput = $("#set-hiddendldir", root);
+  if (hiddenDlDirInput) {
+    hiddenDlDirInput.addEventListener("change", async () => {
+      await set("hidden_dl_dir", hiddenDlDirInput.value);
+      toast("Hidden downloads folder updated");
+    });
+  }
+  $("#set-hiddendldir-choose", root)?.addEventListener("click", async () => {
+    const picked = await pickFolder(hiddenDlDirInput?.value || "").catch(() => null);
+    if (picked) { hiddenDlDirInput.value = picked; hiddenDlDirInput.dispatchEvent(new Event("change")); }
   });
   $("#set-sync-enabled", root)?.addEventListener("change", async (e) => {
     await set("sync_enabled", e.target.checked ? "1" : "0");
@@ -6161,7 +6251,7 @@ function bindSettingsTail(root, set) {
     const btn = e.currentTarget;
     btn.disabled = true; btn.textContent = "Refreshing…";
     S.importing = true; updateImportProgressUi();
-    try { toast(await invoke("refresh_library_meta")); } catch (err) { toast(String(err), { err: true }); }
+    try { toast(await invoke("refresh_library_meta", { hiddenScope: !!S.hiddenMode })); } catch (err) { toast(String(err), { err: true }); }
     S.importing = false; updateImportProgressUi();
     btn.disabled = false; btn.innerHTML = `${icon("refresh")} Refresh metadata & covers`;
   });
@@ -6199,6 +6289,7 @@ async function bootRefresh() {
     S.player = meta.player || null;
     S.sync = meta.sync || null;
     S.downloads.dlDir = meta.dlDir || "";
+    S.hiddenDlDir = meta.hiddenDlDir || "";
     $("#tb-version").textContent = meta.version ? `v${meta.version}` : "";
     S.customColors = parseCustomColorsSetting(meta.customColors);
     if (meta.defaultThemeMode === "light" || meta.defaultThemeMode === "dark") S.defaultThemeMode = meta.defaultThemeMode;
@@ -6293,7 +6384,12 @@ async function boot() {
     if (isTypingTarget(e)) return;
     for (const tab of KEYBIND_TAB_ORDER) {
       const action = `tab${tab[0].toUpperCase()}${tab.slice(1)}`;
-      if (keybindMatches(e, action) && !S.navHidden.has(tab)) { gotoTab(tab); return; }
+      // Hidden mode has its own fixed tabs; the main nav-hidden set and
+      // Stats don't apply there.
+      const tabOk = S.hiddenMode
+        ? ["library", "recents", "browse", "downloads"].includes(tab)
+        : !S.navHidden.has(tab);
+      if (keybindMatches(e, action) && tabOk) { gotoTab(tab); return; }
     }
     if (S.manga && !S.reader) {
       if (keybindMatches(e, "addToLibrary")) {

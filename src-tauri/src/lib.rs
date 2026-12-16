@@ -2,6 +2,10 @@
 //! trackers / backup) is unchanged from the egui build; this file wires it to
 //! the web frontend with Tauri commands plus a `tachipi://img` image protocol.
 
+// The settings DTO's json! literal sits right at the default expansion
+// recursion limit; one more field pushes it over.
+#![recursion_limit = "256"]
+
 mod backup;
 mod cast;
 mod commands;
@@ -113,6 +117,7 @@ pub fn run() {
             commands::set_manga_audio_pref,
             commands::set_manga_quality_pref,
             commands::set_hidden,
+            commands::set_source_hidden,
             commands::mark_all_read,
             commands::get_chapters,
             commands::fetch_chapters,

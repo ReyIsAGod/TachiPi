@@ -197,11 +197,13 @@ pub struct CategoryDto {
     pub id: i64,
     pub name: String,
     pub count: i64,
+    /// Partition: false = main app shelf, true = Hidden-section shelf.
+    pub hidden: bool,
 }
 
 impl From<&Category> for CategoryDto {
     fn from(c: &Category) -> Self {
-        Self { id: c.id, name: c.name.clone(), count: 0 }
+        Self { id: c.id, name: c.name.clone(), count: 0, hidden: c.hidden }
     }
 }
 
@@ -249,11 +251,14 @@ pub struct SourceDto {
     pub ext_pkg: String,
     /// Anime only: installed, but the server has no anime host yet.
     pub needs_server: bool,
+    /// Partition: true when this source belongs to the Hidden section
+    /// (filled by list_sources; false everywhere else).
+    pub hidden: bool,
 }
 
 impl From<&SourceInfo> for SourceDto {
     fn from(s: &SourceInfo) -> Self {
-        Self { id: s.id.clone(), name: s.name.clone(), lang: s.lang.clone(), latest: s.latest, nsfw: s.nsfw, ext_pkg: s.ext_pkg.clone(), needs_server: s.needs_server }
+        Self { id: s.id.clone(), name: s.name.clone(), lang: s.lang.clone(), latest: s.latest, nsfw: s.nsfw, ext_pkg: s.ext_pkg.clone(), needs_server: s.needs_server, hidden: false }
     }
 }
 

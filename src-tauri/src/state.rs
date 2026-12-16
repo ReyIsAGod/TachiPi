@@ -37,6 +37,10 @@ pub struct DlJob {
     /// pump may run it despite `dl_paused`. Cleared when a global pause
     /// cancels it back to queued, and on global unpause/retry.
     pub override_pause: bool,
+    /// Partition the job belongs to (series was Hidden when queued):
+    /// downloads tabs/events filter on it so Hidden jobs never surface in
+    /// the main app's Downloads tab (and vice versa).
+    pub hidden: bool,
 }
 
 pub struct AppState {
@@ -46,6 +50,10 @@ pub struct AppState {
     pub player: Arc<PlayerManager>,
     pub sources: Mutex<Vec<SourceInfo>>,
     pub dl_dir: Mutex<String>,
+    /// Hidden section's downloads root (sibling of `dl_dir`, e.g.
+    /// `...\TachiPi\hidden` next to `...\TachiPi\downloads`), unless the
+    /// user picked a custom one (setting `hidden_dl_dir`).
+    pub hidden_dl_dir: Mutex<String>,
     pub server_url: Mutex<String>,
     pub manage_server: AtomicBool,
     pub sync_m: SyncManager,
@@ -113,6 +121,10 @@ impl AppState {
         let db = Db::open().expect("open database");
         let server_url = db.setting("server").unwrap_or_else(|| "http://127.0.0.1:4567".into());
         let dl_dir = db.setting("dl_dir").unwrap_or_else(|| default_downloads_dir().to_string_lossy().to_string());
+        let hidden_dl_dir = db
+            .setting("hidden_dl_dir")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| downloads::hidden_root_for(std::path::Path::new(&dl_dir)).to_string_lossy().to_string());
         let manage = db.setting("manage_server").as_deref() != Some("0");
         let srv = ServerManager::new();
         srv.set_webview_enabled(db.setting("anime_webview").as_deref() != Some("0"));
@@ -131,6 +143,7 @@ impl AppState {
             player: Arc::new(PlayerManager::new()),
             sources: Mutex::new(Vec::new()),
             dl_dir: Mutex::new(dl_dir),
+            hidden_dl_dir: Mutex::new(hidden_dl_dir),
             server_url: Mutex::new(server_url),
             manage_server: AtomicBool::new(manage),
             sync_m,
@@ -146,6 +159,23 @@ impl AppState {
             ext_pkg_cache: Mutex::new(None),
             cast: crate::cast::CastManager::new(),
         });
+        // Legacy Hidden series (flagged before partitions existed) still
+        // have their downloads under the MAIN downloads root: move each
+        // folder into the Hidden root once, so reads/writes all land in
+        // the right partition from now on. Best effort — a folder that
+        // can't move stays readable via the cross-partition read fallback.
+        {
+            let hidden_rows: Vec<db::Manga> = state.db().all_manga().into_iter().filter(|m| m.hidden).collect();
+            for m in &hidden_rows {
+                let from = state.manga_dir_for(&m.source, &m.title, false);
+                let to = state.manga_dir_for(&m.source, &m.title, true);
+                if let (Some(from), Some(to)) = (from, to) {
+                    if from.exists() && !to.exists() {
+                        let _ = downloads::move_dir_merge(&from, &to);
+                    }
+                }
+            }
+        }
         state.spawn_image_server();
         // Very first launch ever (no setting recorded, no library yet, server
         // not installed): install Suwayomi by default. The existing banner
@@ -226,6 +256,25 @@ impl AppState {
 
     pub fn dl_dir(&self) -> String {
         self.dl_dir.lock().unwrap().clone()
+    }
+
+    pub fn hidden_dl_dir(&self) -> String {
+        self.hidden_dl_dir.lock().unwrap().clone()
+    }
+
+    /// Downloads root for a partition (false = main, true = Hidden section).
+    pub fn dl_root_for(&self, hidden: bool) -> PathBuf {
+        PathBuf::from(if hidden { self.hidden_dl_dir() } else { self.dl_dir() })
+    }
+
+    /// Recompute the Hidden root from a new main downloads folder, unless
+    /// the user explicitly picked a Hidden folder (setting present).
+    pub fn refresh_hidden_dl_dir(&self) {
+        let custom = self.db().setting("hidden_dl_dir").filter(|s| !s.trim().is_empty());
+        if custom.is_none() {
+            let next = downloads::hidden_root_for(&PathBuf::from(self.dl_dir())).to_string_lossy().to_string();
+            *self.hidden_dl_dir.lock().unwrap() = next;
+        }
     }
 
     pub fn base(&self) -> String {
@@ -369,6 +418,22 @@ impl AppState {
                 }
             }
         }
+        // Comics sources come back with ext_pkg="" (the server source list
+        // has no package field): refill from the persisted pkg→source
+        // mappings learned at install/move time, so partition logic and
+        // per-source uninstall can find the owning package.
+        {
+            let persisted = self.db().source_ext_pkgs();
+            if !persisted.is_empty() {
+                for s in v.iter_mut() {
+                    if s.ext_pkg.is_empty() {
+                        if let Some(p) = persisted.get(&s.id) {
+                            s.ext_pkg = p.clone();
+                        }
+                    }
+                }
+            }
+        }
         self.db().save_sources(&v);
         *self.sources.lock().unwrap() = v.clone();
         v
@@ -482,12 +547,35 @@ impl AppState {
         Some(format!("{} ({})", s.name, s.lang.to_uppercase()))
     }
 
+    /// Series folder under an explicit partition's root.
+    pub fn manga_dir_for(&self, source: &str, title: &str, hidden: bool) -> Option<PathBuf> {
+        Some(downloads::manga_dir(&self.dl_root_for(hidden), &self.source_dir_name(source)?, title))
+    }
+
+    /// The series' folder in ITS partition (writes go here).
     pub fn manga_dl_dir(&self, m: &db::Manga) -> Option<PathBuf> {
-        Some(downloads::manga_dir(&PathBuf::from(&self.dl_dir()), &self.source_dir_name(&m.source)?, &m.title))
+        self.manga_dir_for(&m.source, &m.title, m.hidden)
+    }
+
+    /// Read-side folder: the series' own partition, falling back to the
+    /// other partition's folder when only that one exists on disk (legacy
+    /// Hidden downloads that predate the partition move, or a failed
+    /// folder move). Never used for writing new downloads.
+    pub fn manga_dl_dir_any(&self, m: &db::Manga) -> Option<PathBuf> {
+        let own = self.manga_dl_dir(m)?;
+        if own.exists() {
+            return Some(own);
+        }
+        if let Some(other) = self.manga_dir_for(&m.source, &m.title, !m.hidden) {
+            if other.exists() {
+                return Some(other);
+            }
+        }
+        Some(own)
     }
 
     pub fn chapter_path(&self, m: &db::Manga, ch: &db::Chapter) -> Option<PathBuf> {
-        downloads::find_chapter(&self.manga_dl_dir(m)?, &ch.scanlator, &ch.name)
+        downloads::find_chapter(&self.manga_dl_dir_any(m)?, &ch.scanlator, &ch.name)
     }
 
     pub fn downloaded_ids(&self, manga_id: i64) -> HashSet<i64> {
@@ -498,7 +586,7 @@ impl AppState {
             (m, chs)
         };
         // manga_dl_dir may lock the db again (via source_info) — never while held.
-        let Some(dir) = self.manga_dl_dir(&m) else { return HashSet::new() };
+        let Some(dir) = self.manga_dl_dir_any(&m) else { return HashSet::new() };
         let list: Vec<(i64, String, String)> = chs.iter().map(|c| (c.id, c.scanlator.clone(), c.name.clone())).collect();
         downloads::downloaded_set(&dir, &list)
     }
@@ -556,7 +644,7 @@ pub fn spawn_duration_backfill(state: Arc<AppState>, manga_id: i64) {
             (db.manga(manga_id), db.chapters(manga_id))
         };
         let Some(m) = manga else { done(&state); return };
-        let Some(dir) = state.manga_dl_dir(&m) else { done(&state); return };
+        let Some(dir) = state.manga_dl_dir_any(&m) else { done(&state); return };
         let missing: Vec<&db::Chapter> = chs.iter().filter(|c| c.duration_secs <= 0).collect();
         if missing.is_empty() {
             done(&state);
@@ -619,6 +707,7 @@ fn job_json(state: &AppState, j: &DlJob) -> serde_json::Value {
         "bytesFrac": if bytes_total == 0 { 0.0 } else { bytes_done as f64 / bytes_total as f64 },
         "kind": if j.src.is_video() { "video" } else if j.src.is_text() { "text" } else { "pages" },
         "paused": j.user_paused || (state.dl_paused.load(AO::SeqCst) && !j.override_pause),
+        "hidden": j.hidden,
     })
 }
 
@@ -717,6 +806,122 @@ pub fn make_source(id: &str, base: &str, ln: &Arc<LnServerManager>) -> Option<Ar
 /// authoritative site is read from `ln_plugins` via a fresh DB connection.
 fn ln_site_for_plugin(ln: &LnServerManager, plugin_id: &str) -> String {
     ln.plugin_site(plugin_id)
+}
+
+/// Snapshot of every Hidden-partition ownership mark (sources + extension
+/// packages per kind), taken under ONE db lock.
+pub struct PartitionSets {
+    pub sources: HashSet<String>,
+    pub comics: HashSet<String>,
+    pub ln: HashSet<String>,
+    pub anime: HashSet<String>,
+}
+
+pub fn partition_sets(state: &AppState) -> PartitionSets {
+    let db = state.db();
+    PartitionSets {
+        sources: db.hidden_source_ids(),
+        comics: db.hidden_extension_pkgs("comics"),
+        ln: db.hidden_extension_pkgs("ln"),
+        anime: db.hidden_extension_pkgs("anime"),
+    }
+}
+
+/// (kind, owning package) for a source id: "ln" packages are plugin ids,
+/// "anime"/"comics" packages come from the caller-supplied ext_pkg.
+pub fn source_kind_pkg(source_id: &str, ext_pkg: &str) -> (&'static str, String) {
+    if let Some(pid) = source_id.strip_prefix("lnreader:") {
+        ("ln", pid.to_string())
+    } else if source_id.starts_with("anime:") {
+        ("anime", ext_pkg.to_string())
+    } else {
+        ("comics", ext_pkg.to_string())
+    }
+}
+
+/// Effective partition of a source: Hidden when its source id is marked, or
+/// when its whole extension package is Hidden-owned. Everything else is main.
+pub fn source_is_hidden(info: &SourceInfo, sets: &PartitionSets) -> bool {
+    if sets.sources.contains(&info.id) {
+        return true;
+    }
+    let (kind, pkg) = source_kind_pkg(&info.id, &info.ext_pkg);
+    if pkg.is_empty() {
+        return false;
+    }
+    match kind {
+        "ln" => sets.ln.contains(&pkg),
+        "anime" => sets.anime.contains(&pkg),
+        _ => sets.comics.contains(&pkg),
+    }
+}
+
+/// Effective partition of a source id without a live SourceInfo (ext_pkg
+/// resolved from the saved sources table / fallbacks).
+pub fn source_id_is_hidden(state: &AppState, source_id: &str, sets: &PartitionSets) -> bool {
+    if sets.sources.contains(source_id) {
+        return true;
+    }
+    let (kind, pkg) = source_kind_pkg(source_id, &state.db().source_ext_pkg(source_id));
+    if pkg.is_empty() {
+        return false;
+    }
+    match kind {
+        "ln" => sets.ln.contains(&pkg),
+        "anime" => sets.anime.contains(&pkg),
+        _ => sets.comics.contains(&pkg),
+    }
+}
+
+/// Stamps an extension package (and, for Hidden, every live source it owns)
+/// with a partition. The caller reloads sources first so the live list
+/// carries the freshly installed package's source ids. `extra_sources` are
+/// source ids the caller learned belong to this package (comics: the
+/// server's Extension.sources, or the install-time source diff) — comics
+/// sources carry no ext_pkg in the live list until these are recorded.
+pub fn mark_extension_scope(state: &AppState, pkg: &str, kind: &str, hidden: bool, extra_sources: &[String]) {
+    // Persist the learned mapping + reflect it in the live list first, so
+    // the ownership scan below (and every later partition check) sees it.
+    if !extra_sources.is_empty() {
+        let db = state.db();
+        for id in extra_sources {
+            db.set_source_ext_pkg(id, pkg);
+        }
+        drop(db);
+        let mut live = state.sources.lock().unwrap();
+        for s in live.iter_mut() {
+            if extra_sources.iter().any(|x| x == &s.id) {
+                s.ext_pkg = pkg.to_string();
+            }
+        }
+        drop(live);
+    }
+    let db = state.db();
+    db.set_extension_partition(pkg, kind, hidden);
+    if hidden {
+        let own: Vec<String> = state
+            .sources
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| {
+                let (k, p) = source_kind_pkg(&s.id, &s.ext_pkg);
+                k == kind && p == pkg
+            })
+            .map(|s| s.id.clone())
+            .collect();
+        for id in own.into_iter().chain(extra_sources.iter().cloned()) {
+            db.set_source_partition(&id, pkg, true);
+        }
+    } else {
+        // Explicitly unmark learned ids too (older marks may carry an empty
+        // ext_pkg, which the by-package delete above cannot reach).
+        for id in extra_sources {
+            db.set_source_partition(id, pkg, false);
+        }
+    }
+    // Un-marking: set_extension_partition(false) already dropped the
+    // package's recorded sources.
 }
 
 pub fn emit_jobs(app: &AppHandle, state: &AppState) {
@@ -1031,6 +1236,7 @@ pub fn queue_chapter_rows(state: &AppState, m: &db::Manga, chs: Vec<db::Chapter>
                 error: String::new(),
                 user_paused: false,
                 override_pause: false,
+                hidden: m.hidden,
             });
             added += 1;
         }
@@ -1068,6 +1274,14 @@ pub fn queue_auto_downloads(state: &AppState, manga_id: i64, since: i64) -> usiz
 /// remote count (read first, push only when strictly higher).
 pub fn push_tracker_progress(state: &Arc<AppState>, manga_id: i64) {
     use tauri::Emitter;
+    // Hidden series never report to trackers: reading progress inside the
+    // locked section stays inside it.
+    {
+        let db = state.db();
+        if db.manga(manga_id).map(|m| m.hidden).unwrap_or(false) {
+            return;
+        }
+    }
     let (local, links) = {
         let db = state.db();
         let local = db.read_chapter_count(manga_id);

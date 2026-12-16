@@ -110,6 +110,83 @@ pub fn ensure_root(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The Hidden section's downloads root: the sibling of the regular
+/// downloads folder. `<dl_dir>` = `...\TachiPi\downloads` → `...\TachiPi\hidden`.
+/// A downloads root with no parent component (a bare relative name) keeps
+/// the hidden folder next to it as a relative `hidden`.
+pub fn hidden_root_for(dl_root: &Path) -> PathBuf {
+    match dl_root.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("hidden"),
+        _ => PathBuf::from("hidden"),
+    }
+}
+
+/// Moves a directory tree into place at `dest`, merging when `dest`
+/// already exists: entries already present in `dest` are replaced (a
+/// same-named chapter folder in both partitions is the same chapter),
+/// everything else is carried over. Tries a plain rename first; falls
+/// back to a recursive copy+delete when the rename can't work (e.g. the
+/// two partitions live on different drives). `from` is gone afterwards.
+pub fn move_dir_merge(from: &Path, dest: &Path) -> Result<()> {
+    if !from.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if !dest.exists() {
+        match std::fs::rename(from, dest) {
+            Ok(()) => return Ok(()),
+            Err(_) => {
+                copy_dir_recursive(from, dest)?;
+                std::fs::remove_dir_all(from)?;
+                return Ok(());
+            }
+        }
+    }
+    // dest exists: merge entry by entry.
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let target = dest.join(&name);
+        if target.exists() {
+            if target.is_dir() {
+                let _ = std::fs::remove_dir_all(&target);
+            } else {
+                let _ = std::fs::remove_file(&target);
+            }
+        }
+        match std::fs::rename(entry.path(), &target) {
+            Ok(()) => {}
+            Err(_) => {
+                if entry.path().is_dir() {
+                    copy_dir_recursive(&entry.path(), &target)?;
+                    std::fs::remove_dir_all(entry.path())?;
+                } else {
+                    std::fs::copy(entry.path(), &target)?;
+                    std::fs::remove_file(entry.path())?;
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(from);
+    Ok(())
+}
+
+fn copy_dir_recursive(from: &Path, dest: &Path) -> Result<()> {
+    std::fs::create_dir_all(dest)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = dest.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_dir_recursive(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
 /// Move `tmp` into place at `dest`, replacing any previous copy.
 /// Retries briefly: on Windows a just-finished chapter being previewed
 /// (our own image server) or AV-scanned holds handles that make the
@@ -1142,6 +1219,43 @@ mod tests {
         let v = valid_filename(&long);
         assert!(v.len() <= 240 && v.len() >= 237, "byte-capped length {}", v.len());
         assert_eq!(v.chars().count(), 80);
+    }
+
+    #[test]
+    fn hidden_root_is_sibling_of_downloads() {
+        assert_eq!(
+            hidden_root_for(Path::new(r"C:\Users\me\Documents\TachiPi\downloads")),
+            PathBuf::from(r"C:\Users\me\Documents\TachiPi\hidden")
+        );
+        assert_eq!(hidden_root_for(Path::new("/home/me/TachiPi/downloads")), PathBuf::from("/home/me/TachiPi/hidden"));
+        assert_eq!(hidden_root_for(Path::new("downloads")), PathBuf::from("hidden"));
+    }
+
+    #[test]
+    fn move_dir_merge_moves_and_merges() {
+        let base = std::env::temp_dir().join(format!("tachipi-move-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let from = base.join("downloads").join("Src (EN)").join("Series");
+        let dest = base.join("hidden").join("Src (EN)").join("Series");
+        std::fs::create_dir_all(from.join("Ch. 1")).unwrap();
+        std::fs::write(from.join("Ch. 1").join("001.jpg"), b"one").unwrap();
+        std::fs::create_dir_all(from.join("Ch. 2")).unwrap();
+        std::fs::write(from.join("Ch. 2").join("001.jpg"), b"two").unwrap();
+        // dest already has Ch. 2 (older copy) — the moved one must win.
+        std::fs::create_dir_all(dest.join("Ch. 2")).unwrap();
+        std::fs::write(dest.join("Ch. 2").join("001.jpg"), b"stale").unwrap();
+        move_dir_merge(&from, &dest).unwrap();
+        assert!(!from.exists());
+        assert_eq!(std::fs::read(dest.join("Ch. 1").join("001.jpg")).unwrap(), b"one");
+        assert_eq!(std::fs::read(dest.join("Ch. 2").join("001.jpg")).unwrap(), b"two");
+        // plain rename path (no dest yet)
+        let from2 = base.join("downloads").join("Src (EN)").join("Other");
+        let dest2 = base.join("hidden").join("Src (EN)").join("Other");
+        std::fs::create_dir_all(&from2).unwrap();
+        std::fs::write(from2.join("x.txt"), b"x").unwrap();
+        move_dir_merge(&from2, &dest2).unwrap();
+        assert!(dest2.join("x.txt").exists() && !from2.exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

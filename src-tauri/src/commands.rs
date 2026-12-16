@@ -32,6 +32,97 @@ where
         .map_err(|e| e.to_string())
 }
 
+// ---- hidden-partition scoping ----
+// Most list/browse commands take an optional `hidden_scope` (JS
+// `hiddenScope`): absent/false = main app, true = Hidden section. Hidden
+// scope always requires the section to be unlocked. Series-scoped commands
+// derive the partition from the series row itself.
+
+fn scope_of(hidden_scope: Option<bool>) -> bool {
+    hidden_scope.unwrap_or(false)
+}
+
+fn guard_scope(st: &AppState, hidden: bool) -> Result<()> {
+    if hidden && !st.hidden_unlocked.load(AO::SeqCst) {
+        anyhow::bail!("Hidden section is locked");
+    }
+    Ok(())
+}
+
+/// Loads a series and refuses Hidden ones while the section is locked (a
+/// locked Hidden series must not be readable/queueable by id).
+fn guard_series_visible(st: &AppState, manga_id: i64) -> Result<db::Manga> {
+    let m = st.db().manga(manga_id).ok_or_else(|| anyhow::anyhow!("series not found"))?;
+    if m.hidden && !st.hidden_unlocked.load(AO::SeqCst) {
+        anyhow::bail!("Hidden section is locked");
+    }
+    Ok(m)
+}
+
+/// Effective partition of a source id (live list first, saved table next).
+fn effective_source_hidden(st: &AppState, source_id: &str, sets: &state::PartitionSets) -> bool {
+    if let Some(info) = st.sources.lock().unwrap().iter().find(|s| s.id == source_id).cloned() {
+        return state::source_is_hidden(&info, sets);
+    }
+    state::source_id_is_hidden(st, source_id, sets)
+}
+
+fn guard_source_scope(st: &AppState, source_id: &str, hidden: bool) -> Result<()> {
+    let sets = state::partition_sets(st);
+    if effective_source_hidden(st, source_id, &sets) != hidden {
+        anyhow::bail!("source \"{source_id}\" belongs to the {} section", if hidden { "main app" } else { "Hidden" });
+    }
+    Ok(())
+}
+
+/// Moves one series between partitions for real: queued/running downloads
+/// for it are cancelled and dropped (their folders/paths belong to the old
+/// partition), its downloads folder is moved/merged under the other
+/// partition's root, its shelf is mirrored by name, then the flag flips.
+/// Recents/dismissals/bookmarks/progress ride along on the same row.
+fn move_series_partition(st: &Arc<AppState>, m: &db::Manga, to_hidden: bool) -> Result<()> {
+    if m.hidden == to_hidden {
+        return Ok(());
+    }
+    {
+        let q = st.dl_queue.lock().unwrap();
+        for j in q.iter().filter(|j| j.manga_id == m.id) {
+            j.prog.cancel.store(true, AO::SeqCst);
+        }
+    }
+    // Wait (briefly) for a running job to notice the cancel and settle, so
+    // the folder rename below doesn't race a writer inside it.
+    for _ in 0..20 {
+        let running = {
+            let q = st.dl_queue.lock().unwrap();
+            q.iter().any(|j| j.manga_id == m.id && j.state == "running")
+        };
+        if !running {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    {
+        // Drop every queued/paused/failed job for this series: each holds a
+        // snapshot path in the OLD partition root.
+        let mut q = st.dl_queue.lock().unwrap();
+        q.retain(|j| j.manga_id != m.id);
+    }
+    let from = st.manga_dir_for(&m.source, &m.title, m.hidden);
+    let to = st.manga_dir_for(&m.source, &m.title, to_hidden);
+    if let (Some(from), Some(to)) = (from, to) {
+        if from.exists() {
+            downloads::ensure_root(&st.dl_root_for(to_hidden))?;
+            downloads::move_dir_merge(&from, &to)
+                .map_err(|e| anyhow::anyhow!("moving \"{}\" downloads to the {} folder failed: {e}", m.title, if to_hidden { "hidden" } else { "main" }))?;
+        }
+    }
+    let cat = st.db().partition_category_for(m.id, to_hidden);
+    st.db().move_to_partition(m.id, to_hidden, cat);
+    state::emit_jobs(&st.app, st);
+    Ok(())
+}
+
 // ---- meta / bootstrap ----
 
 #[tauri::command]
@@ -119,6 +210,7 @@ pub async fn app_meta(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Value> 
         "engine": engine_dto,
         "sync": sync_dto,
         "dlDir": st.dl_dir(),
+        "hiddenDlDir": st.hidden_dl_dir(),
         "imageBase": st.image_base(),
     }))
     })
@@ -127,14 +219,14 @@ pub async fn app_meta(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Value> 
 
 // ---- library ----
 
-pub fn lib_items(state: &AppState) -> Vec<LibMangaDto> {
+pub fn lib_items(state: &AppState, hidden: bool) -> Vec<LibMangaDto> {
     let db = state.db();
     // library() selects `hidden` now (was a second all_manga() scan just
     // for hidden ids), and shelves come from one bulk map.
     let cats = db.manga_categories();
     db.library()
         .iter()
-        .filter(|m| !m.hidden)
+        .filter(|m| m.hidden == hidden)
         .map(|m| {
             let mut d = LibMangaDto::from(m);
             d.category_id = *cats.get(&m.id).unwrap_or(&0);
@@ -144,23 +236,30 @@ pub fn lib_items(state: &AppState) -> Vec<LibMangaDto> {
 }
 
 #[tauri::command]
-pub async fn get_library(state: State<'_, Arc<S>>) -> CmdResult<Vec<LibMangaDto>> {
+pub async fn get_library(state: State<'_, Arc<S>>, hidden_scope: Option<bool>) -> CmdResult<Vec<LibMangaDto>> {
     let st = state.inner().clone();
-    run_blocking(move || Ok(lib_items(&st))).await
+    let hidden = scope_of(hidden_scope);
+    run_blocking(move || {
+        guard_scope(&st, hidden)?;
+        Ok(lib_items(&st, hidden))
+    })
+    .await
 }
 
 #[tauri::command]
-pub async fn get_categories(state: State<'_, Arc<S>>) -> CmdResult<Vec<CategoryDto>> {
+pub async fn get_categories(state: State<'_, Arc<S>>, hidden_scope: Option<bool>) -> CmdResult<Vec<CategoryDto>> {
     let st = state.inner().clone();
+    let hidden = scope_of(hidden_scope);
     run_blocking(move || {
+        guard_scope(&st, hidden)?;
         let db = st.db();
         let cats = db.manga_categories();
-        let counts: HashMap<i64, i64> = db.library().iter().fold(HashMap::new(), |mut acc, m| {
+        let counts: HashMap<i64, i64> = db.library().iter().filter(|m| m.hidden == hidden).fold(HashMap::new(), |mut acc, m| {
             *acc.entry(*cats.get(&m.id).unwrap_or(&0)).or_insert(0) += 1;
             acc
         });
         Ok(db
-            .categories()
+            .categories_in(hidden)
             .iter()
             .map(|c| {
                 let mut d = CategoryDto::from(c);
@@ -173,21 +272,38 @@ pub async fn get_categories(state: State<'_, Arc<S>>) -> CmdResult<Vec<CategoryD
 }
 
 #[tauri::command]
-pub async fn create_category(state: State<'_, Arc<S>>, name: String) -> CmdResult<i64> {
+pub async fn create_category(state: State<'_, Arc<S>>, name: String, hidden_scope: Option<bool>) -> CmdResult<i64> {
     let st = state.inner().clone();
-    run_blocking(move || st.db().create_category(&name)).await
+    let hidden = scope_of(hidden_scope);
+    run_blocking(move || {
+        guard_scope(&st, hidden)?;
+        st.db().create_category_scoped(&name, hidden)
+    })
+    .await
+}
+
+fn guard_category_scope(st: &AppState, id: i64) -> Result<()> {
+    if let Some(c) = st.db().category_by_id(id) {
+        guard_scope(st, c.hidden)?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
 pub async fn rename_category(state: State<'_, Arc<S>>, id: i64, name: String) -> CmdResult<()> {
     let st = state.inner().clone();
-    run_blocking(move || st.db().rename_category(id, &name)).await
+    run_blocking(move || {
+        guard_category_scope(&st, id)?;
+        st.db().rename_category(id, &name)
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn delete_category(state: State<'_, Arc<S>>, id: i64) -> CmdResult<()> {
     let st = state.inner().clone();
     run_blocking(move || {
+        guard_category_scope(&st, id)?;
         st.db().delete_category(id);
         Ok(())
     })
@@ -198,6 +314,7 @@ pub async fn delete_category(state: State<'_, Arc<S>>, id: i64) -> CmdResult<()>
 pub async fn move_category(state: State<'_, Arc<S>>, id: i64, delta: i64) -> CmdResult<()> {
     let st = state.inner().clone();
     run_blocking(move || {
+        guard_category_scope(&st, id)?;
         st.db().move_category(id, delta);
         Ok(())
     })
@@ -282,7 +399,7 @@ pub fn chapter_dtos(state: &AppState, manga_id: i64) -> Vec<ChapterDto> {
     // Page counts (shown next to the chapter number; text/video yield 0)
     // come from the stat-validated cache — see AppState::page_count_cached.
     let downloaded_paths: HashMap<i64, PathBuf> = manga
-        .and_then(|m| state.manga_dl_dir(&m))
+        .and_then(|m| state.manga_dl_dir_any(&m))
         .map(|dir| {
             let list: Vec<(i64, String, String)> = chs.iter().map(|c| (c.id, c.scanlator.clone(), c.name.clone())).collect();
             downloads::downloaded_map(&dir, &list)
@@ -350,6 +467,9 @@ pub async fn get_manga(state: State<'_, Arc<S>>, id: i64) -> CmdResult<MangaPage
     run_blocking(move || {
         let db = st.db();
         let m = db.manga(id).ok_or_else(|| anyhow::anyhow!("series not found"))?;
+        if m.hidden && !st.hidden_unlocked.load(AO::SeqCst) {
+            anyhow::bail!("Hidden section is locked");
+        }
         let dto = manga_dto(&st, &db, &m);
         let defaults = reader_defaults(&db);
         let ndefaults = novel_defaults(&db);
@@ -398,11 +518,14 @@ impl EntryInput {
 }
 
 #[tauri::command]
-pub async fn open_entry(state: State<'_, Arc<S>>, source_id: String, entry: EntryInput) -> CmdResult<i64> {
+pub async fn open_entry(state: State<'_, Arc<S>>, source_id: String, entry: EntryInput, hidden_scope: Option<bool>) -> CmdResult<i64> {
     let st = state.inner().clone();
+    let hidden = scope_of(hidden_scope);
     run_blocking(move || {
+        guard_scope(&st, hidden)?;
+        guard_source_scope(&st, &source_id, hidden)?;
         let e = entry.into_entry();
-        st.db().upsert_manga(&source_id, &e)
+        st.db().upsert_manga_scoped(&source_id, &e, hidden)
     })
     .await
 }
@@ -498,7 +621,11 @@ pub async fn remove_from_library(state: State<'_, Arc<S>>, id: i64, delete_downl
         };
         if let Some(m) = &m {
             if delete_downloads {
-                if let Some(dir) = st.manga_dl_dir(m) {
+                // The series leaves the library entirely: delete its folder
+                // in its own partition (and a legacy copy in the other root
+                // if one is somehow still there).
+                let dirs = [st.manga_dl_dir(m), st.manga_dir_for(&m.source, &m.title, !m.hidden)].into_iter().flatten();
+                for dir in dirs {
                     // Surface failures instead of silently orphaning the
                     // folder while the DB/sync tombstone says "removed"
                     // (on Windows a locked file made this a silent no-op;
@@ -545,8 +672,124 @@ pub async fn set_manga_auto_download(state: State<'_, Arc<S>>, id: i64, on: bool
 pub async fn set_hidden(state: State<'_, Arc<S>>, id: i64, hidden: bool) -> CmdResult<()> {
     let st = state.inner().clone();
     run_blocking(move || {
-        st.db().set_hidden(id, hidden);
-        Ok(())
+        let m = st.db().manga(id).ok_or_else(|| anyhow::anyhow!("series not found"))?;
+        if m.hidden == hidden {
+            return Ok(());
+        }
+        if hidden {
+            // Moving INTO Hidden works from the main app (the series page's
+            // Hide button) as long as a PIN exists; the section itself
+            // stays locked until unlocked there.
+            if !st.db().has_hidden_pin() {
+                anyhow::bail!("Set a PIN for the Hidden section first (open Hidden once and choose one), then hide this series");
+            }
+        } else {
+            guard_scope(&st, true)?;
+        }
+        move_series_partition(&st, &m, hidden)
+    })
+    .await
+}
+
+/// Recomputes a package's Extensions-tab Hidden mark after one of its
+/// sources moved partitions: the package mark is set only when EVERY known
+/// source of the package is Hidden-marked (mixed packages stay visible as
+/// installed in both sections). Also learns the pkg→source mapping from
+/// the server's Extension.sources when the owning package is still unknown
+/// (comics sources carry no ext_pkg in the source list).
+fn recompute_extension_mark(st: &Arc<AppState>, source_id: &str) {
+    let sets = state::partition_sets(st);
+    let live_pkg = {
+        let live = st.sources.lock().unwrap().iter().find(|s| s.id == source_id).map(|s| s.ext_pkg.clone()).unwrap_or_default();
+        if !live.is_empty() { live } else { st.db().source_ext_pkg(source_id) }
+    };
+    let (kind, mut pkg) = state::source_kind_pkg(source_id, &live_pkg);
+    let mut learned_ids: Vec<String> = vec![];
+    if pkg.is_empty() && kind == "comics" && st.server_ready() {
+        if let Ok(exts) = suwayomi::list_extensions(&st.base()) {
+            if let Some(e) = exts.iter().find(|x| x.source_ids.iter().any(|sid| sid == source_id)) {
+                pkg = e.pkg.clone();
+                learned_ids = e.source_ids.clone();
+                let db = st.db();
+                for sid in &learned_ids {
+                    db.set_source_ext_pkg(sid, &pkg);
+                }
+            } else {
+                // Older server build without Extension.sources: fall back to
+                // a UNIQUE name+lang match between this source and an
+                // extension package (display bookkeeping only — a wrong
+                // guess is corrected by installing in either section).
+                let (sname, slang) = {
+                    let live = st.sources.lock().unwrap().iter().find(|s| s.id == source_id).map(|s| (s.name.clone(), s.lang.clone()));
+                    live.or_else(|| st.db().source_info(source_id)).unwrap_or_default()
+                };
+                if !sname.is_empty() {
+                    let mut pkgs: Vec<String> = vec![];
+                    for x in &exts {
+                        if x.name.eq_ignore_ascii_case(sname.trim()) && x.lang.eq_ignore_ascii_case(slang.trim()) && !pkgs.contains(&x.pkg) {
+                            pkgs.push(x.pkg.clone());
+                        }
+                    }
+                    if pkgs.len() == 1 {
+                        pkg = pkgs[0].clone();
+                        st.db().set_source_ext_pkg(source_id, &pkg);
+                    }
+                }
+            }
+        }
+    }
+    if pkg.is_empty() {
+        return;
+    }
+    let mut known: Vec<String> = learned_ids;
+    {
+        let live = st.sources.lock().unwrap();
+        for s in live.iter() {
+            if s.ext_pkg == pkg && !known.contains(&s.id) {
+                known.push(s.id.clone());
+            }
+        }
+    }
+    if known.is_empty() {
+        known.push(source_id.to_string());
+    }
+    let all_hidden = known.iter().all(|id| sets.sources.contains(id));
+    st.db().set_extension_mark_only(&pkg, kind, all_hidden);
+}
+
+/// Moves a whole SOURCE between partitions: the source itself, every
+/// series row from it (library or not — downloads folders and shelves move
+/// with them), and its listing surface. Returns how many series moved.
+#[tauri::command]
+pub async fn set_source_hidden(state: State<'_, Arc<S>>, source_id: String, hidden: bool) -> CmdResult<serde_json::Value> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        let sets = state::partition_sets(&st);
+        let current = effective_source_hidden(&st, &source_id, &sets);
+        if current == hidden {
+            return Ok(serde_json::json!({ "sourceId": source_id, "hidden": hidden, "movedSeries": 0 }));
+        }
+        if hidden {
+            if !st.db().has_hidden_pin() {
+                anyhow::bail!("Set a PIN for the Hidden section first (open Hidden once and choose one), then move this source");
+            }
+        } else {
+            guard_scope(&st, true)?;
+        }
+        let ext_pkg = {
+            let live = st.sources.lock().unwrap().iter().find(|s| s.id == source_id).map(|s| s.ext_pkg.clone()).unwrap_or_default();
+            if !live.is_empty() { live } else { st.db().source_ext_pkg(&source_id) }
+        };
+        // Series first (a folder-move failure leaves the source mark
+        // untouched and the command safely retryable), the mark last.
+        let rows: Vec<db::Manga> = st.db().all_manga().into_iter().filter(|m| m.source == source_id && m.hidden != hidden).collect();
+        let moved = rows.len();
+        for m in &rows {
+            move_series_partition(&st, m, hidden)?;
+        }
+        st.db().set_source_partition(&source_id, &ext_pkg, hidden);
+        recompute_extension_mark(&st, &source_id);
+        Ok(serde_json::json!({ "sourceId": source_id, "hidden": hidden, "movedSeries": moved }))
     })
     .await
 }
@@ -566,7 +809,10 @@ pub async fn mark_all_read(state: State<'_, Arc<S>>, id: i64, read: bool) -> Cmd
 #[tauri::command]
 pub async fn get_chapters(state: State<'_, Arc<S>>, manga_id: i64) -> CmdResult<Vec<ChapterDto>> {
     let st = state.inner().clone();
-    run_blocking(move || Ok(chapter_dtos(&st, manga_id)))
+    run_blocking(move || {
+        guard_series_visible(&st, manga_id)?;
+        Ok(chapter_dtos(&st, manga_id))
+    })
     .await
 }
 
@@ -574,7 +820,7 @@ pub async fn get_chapters(state: State<'_, Arc<S>>, manga_id: i64) -> CmdResult<
 pub async fn fetch_chapters(state: State<'_, Arc<S>>, manga_id: i64) -> CmdResult<Vec<ChapterDto>> {
     let st = state.inner().clone();
     run_blocking(move || {
-        let m = st.db().manga(manga_id).ok_or_else(|| anyhow::anyhow!("series not found"))?;
+        let m = guard_series_visible(&st, manga_id)?;
         let src = st.source(&m.source).ok_or_else(|| anyhow::anyhow!("source not available"))?;
         let chs = src.chapters(&m.key)?;
         st.db().save_chapters(manga_id, &chs)?;
@@ -627,6 +873,9 @@ pub async fn get_reader_pages(state: State<'_, Arc<S>>, manga_id: i64, chapter_i
             let ch = db.chapter(chapter_id).ok_or_else(|| anyhow::anyhow!("chapter not found"))?;
             (m, ch)
         };
+        if m.hidden && !st.hidden_unlocked.load(AO::SeqCst) {
+            anyhow::bail!("Hidden section is locked");
+        }
         // downloaded chapter reads offline (same as the egui build)
         if let Some(p) = st.chapter_path(&m, &ch) {
             if let Ok(v) = downloads::local_pages(&p) {
@@ -659,6 +908,9 @@ pub async fn get_novel_chapter(state: State<'_, Arc<S>>, manga_id: i64, chapter_
             let ch = db.chapter(chapter_id).ok_or_else(|| anyhow::anyhow!("chapter not found"))?;
             (m, ch)
         };
+        if m.hidden && !st.hidden_unlocked.load(AO::SeqCst) {
+            anyhow::bail!("Hidden section is locked");
+        }
         if let Some(p) = st.chapter_path(&m, &ch) {
             if let Some(html) = downloads::local_text(&p) {
                 return Ok(NovelChapterDto { html });
@@ -713,6 +965,9 @@ pub async fn get_episode_streams(state: State<'_, Arc<S>>, manga_id: i64, chapte
             let ch = db.chapter(chapter_id).ok_or_else(|| anyhow::anyhow!("chapter not found"))?;
             (m, ch)
         };
+        if m.hidden && !st.hidden_unlocked.load(AO::SeqCst) {
+            anyhow::bail!("Hidden section is locked");
+        }
         if let Some(p) = st.chapter_path(&m, &ch) {
             if let Some(v) = downloads::local_video(&p) {
                 let local = crate::source::VideoEntry {
@@ -907,6 +1162,9 @@ pub async fn queue_chapter_download(state: State<'_, Arc<S>>, manga_id: i64, cha
             let ch = db.chapter(chapter_id).ok_or_else(|| anyhow::anyhow!("chapter not found"))?;
             (m, ch)
         };
+        if m.hidden && !st.hidden_unlocked.load(AO::SeqCst) {
+            anyhow::bail!("Hidden section is locked");
+        }
         state::queue_chapter_rows(&st, &m, vec![ch])
     })
     .await?;
@@ -924,7 +1182,11 @@ pub async fn delete_chapter_download(state: State<'_, Arc<S>>, manga_id: i64, ch
             let ch = db.chapter(chapter_id).ok_or_else(|| anyhow::anyhow!("chapter not found"))?;
             (m, ch)
         };
-        if let Some(dir) = st.manga_dl_dir(&m) {
+        // Delete from the series' own partition folder (and the legacy
+        // other-partition folder if a copy is somehow still there).
+        let own = st.manga_dl_dir(&m);
+        let other = st.manga_dir_for(&m.source, &m.title, !m.hidden);
+        for dir in [own, other].into_iter().flatten() {
             downloads::delete_chapter(&dir, &ch.scanlator, &ch.name)?;
         }
         st.db().sync_mark_downloaded(ch.id, false);
@@ -952,6 +1214,9 @@ pub async fn bulk_download(state: State<'_, Arc<S>>, manga_id: i64, mode: String
             };
             (m, pick)
         };
+        if m.hidden && !st.hidden_unlocked.load(AO::SeqCst) {
+            anyhow::bail!("Hidden section is locked");
+        }
         state::queue_chapter_rows(&st, &m, chs)
     })
     .await?;
@@ -961,15 +1226,63 @@ pub async fn bulk_download(state: State<'_, Arc<S>>, manga_id: i64, mode: String
 
 
 #[tauri::command]
-pub async fn get_downloads(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Value> {
+pub async fn get_downloads(state: State<'_, Arc<S>>, hidden_scope: Option<bool>) -> CmdResult<serde_json::Value> {
     let st = state.inner().clone();
-    let jobs = state::snapshot_jobs(&st);
-    Ok(serde_json::json!({ "jobs": jobs, "paused": st.dl_paused.load(AO::SeqCst), "dlDir": st.dl_dir() }))
+    let hidden = scope_of(hidden_scope);
+    guard_scope(&st, hidden).map_err(|e| e.to_string())?;
+    let all = state::snapshot_jobs(&st);
+    let jobs: Vec<_> = all.into_iter().filter(|j| j["hidden"].as_bool().unwrap_or(false) == hidden).collect();
+    // Pause state per scope: main follows the global queue pause; Hidden
+    // has no global switch of its own, so report "paused" when every
+    // Hidden job is paused (the tab's Pause/Resume button derives from it).
+    let paused = if hidden {
+        !jobs.is_empty() && jobs.iter().all(|j| j["paused"].as_bool().unwrap_or(false))
+    } else {
+        st.dl_paused.load(AO::SeqCst)
+    };
+    Ok(serde_json::json!({
+        "jobs": jobs,
+        "paused": paused,
+        "dlDir": st.dl_root_for(hidden).to_string_lossy().to_string(),
+        "mainDlDir": st.dl_dir(),
+        "hiddenDlDir": st.hidden_dl_dir(),
+    }))
 }
 
 #[tauri::command]
-pub async fn set_downloads_paused(state: State<'_, Arc<S>>, paused: bool) -> CmdResult<()> {
+pub async fn set_downloads_paused(state: State<'_, Arc<S>>, paused: bool, hidden_scope: Option<bool>) -> CmdResult<()> {
     let st = state.inner().clone();
+    let hidden = scope_of(hidden_scope);
+    guard_scope(&st, hidden).map_err(|e| e.to_string())?;
+    if hidden {
+        // Hidden scope pauses/resumes ONLY Hidden jobs (per-job pause); the
+        // main app's global pause flag is untouched.
+        let mut q = st.dl_queue.lock().unwrap();
+        for j in q.iter_mut().filter(|j| j.hidden) {
+            if paused {
+                j.user_paused = true;
+                j.override_pause = false;
+                if j.state == "running" {
+                    j.prog.cancel.store(true, AO::SeqCst);
+                    j.state = "paused".into();
+                } else if j.state == "queued" {
+                    j.state = "paused".into();
+                }
+            } else {
+                j.user_paused = false;
+                j.override_pause = false;
+                if j.state == "paused" {
+                    j.state = "queued".into();
+                }
+            }
+        }
+        drop(q);
+        if !paused {
+            state::pump_downloads(st.clone());
+        }
+        state::emit_jobs(&st.app, &st);
+        return Ok(());
+    }
     st.dl_paused.store(paused, AO::SeqCst);
     if paused {
         let q = st.dl_queue.lock().unwrap();
@@ -1043,14 +1356,16 @@ pub async fn cancel_download(state: State<'_, Arc<S>>, id: u64) -> CmdResult<()>
 }
 
 #[tauri::command]
-pub async fn cancel_all_downloads(state: State<'_, Arc<S>>) -> CmdResult<()> {
+pub async fn cancel_all_downloads(state: State<'_, Arc<S>>, hidden_scope: Option<bool>) -> CmdResult<()> {
     let st = state.inner().clone();
+    let hidden = scope_of(hidden_scope);
+    guard_scope(&st, hidden).map_err(|e| e.to_string())?;
     {
         let mut q = st.dl_queue.lock().unwrap();
-        for j in q.iter().filter(|j| j.state == "running") {
+        for j in q.iter().filter(|j| j.state == "running" && j.hidden == hidden) {
             j.prog.cancel.store(true, AO::SeqCst);
         }
-        q.retain(|j| j.state == "running");
+        q.retain(|j| j.state == "running" || j.hidden != hidden);
     }
     state::emit_jobs(&st.app, &st);
     Ok(())
@@ -1120,16 +1435,18 @@ pub async fn resume_download(state: State<'_, Arc<S>>, id: u64) -> CmdResult<()>
 // ---- import downloaded ----
 
 #[tauri::command]
-pub async fn import_downloaded(state: State<'_, Arc<S>>) -> CmdResult<String> {
+pub async fn import_downloaded(state: State<'_, Arc<S>>, hidden_scope: Option<bool>) -> CmdResult<String> {
     let st = state.inner().clone();
+    let hidden = scope_of(hidden_scope);
     run_blocking(move || {
-        let r = import_downloaded_blocking(&st);
+        guard_scope(&st, hidden)?;
+        let r = import_downloaded_blocking(&st, hidden);
         if let Ok(_) = &r {
             // Files that just appeared count as fresh download events.
-            let root = PathBuf::from(st.dl_dir());
+            let root = st.dl_root_for(hidden);
             let db = st.db();
             for m in db.all_manga() {
-                let Some(dir) = st.manga_dl_dir(&m) else { continue };
+                let Some(dir) = st.manga_dl_dir_any(&m) else { continue };
                 let chs = db.chapters(m.id);
                 let list: Vec<(i64, String, String)> = chs.iter().map(|c| (c.id, c.scanlator.clone(), c.name.clone())).collect();
                 let on_disk = downloads::downloaded_set(&dir, &list);
@@ -1146,10 +1463,10 @@ pub async fn import_downloaded(state: State<'_, Arc<S>>) -> CmdResult<String> {
     .await
 }
 
-pub fn import_downloaded_blocking(state: &Arc<AppState>) -> anyhow::Result<String> {
+pub fn import_downloaded_blocking(state: &Arc<AppState>, hidden: bool) -> anyhow::Result<String> {
     use tauri::Emitter;
     let app = state.app.clone();
-    let root = PathBuf::from(state.dl_dir());
+    let root = state.dl_root_for(hidden);
     let emit = |done: usize, total: usize, label: &str| {
         let _ = app.emit(
             "import-progress",
@@ -1159,11 +1476,13 @@ pub fn import_downloaded_blocking(state: &Arc<AppState>) -> anyhow::Result<Strin
     emit(0, 0, "Scanning downloads…");
     let found = downloads::scan_downloaded_series(&root);
     let total = found.len();
+    // Partition-scoped: a folder under the Hidden root only ever matches /
+    // creates Hidden rows (and vice versa for the main root).
     let known: Vec<(String, String, bool, String)> = state
         .db()
         .all_manga()
         .into_iter()
-        .filter(|m| !m.hidden)
+        .filter(|m| m.hidden == hidden)
         .map(|m| (m.source.clone(), downloads::valid_filename(&m.title).to_lowercase(), m.favorite, m.title.clone()))
         .collect();
     let saved_map: Vec<(String, String)> = state
@@ -1211,7 +1530,7 @@ pub fn import_downloaded_blocking(state: &Arc<AppState>) -> anyhow::Result<Strin
                     // SQLite connection here deadlocks/hangs against the
                     // main one (the "keeps loading forever" import bug).
                     let db = state.db();
-                    let id = db.upsert_manga(sid, &entry).ok()?;
+                    let id = db.upsert_manga_scoped(sid, &entry, hidden).ok()?;
                     db.set_favorite(id, true);
                     db.update_details(id, &entry);
                     Some(entry.title.clone())
@@ -1227,13 +1546,13 @@ pub fn import_downloaded_blocking(state: &Arc<AppState>) -> anyhow::Result<Strin
     emit(total, total, "");
 
     if total == 0 {
-        return Ok(format!("No downloaded chapters found in {} (check Settings → Downloads → Folder).", state.dl_dir()));
+        return Ok(format!("No downloaded chapters found in {} (check Settings → Downloads → Folder).", root.display()));
     }
     {
         let db = state.db();
         let live = db.all_manga();
         let by_title: std::collections::HashMap<&str, i64> =
-            live.iter().filter(|m| !m.favorite).map(|m| (m.title.as_str(), m.id)).collect();
+            live.iter().filter(|m| !m.favorite && m.hidden == hidden).map(|m| (m.title.as_str(), m.id)).collect();
         for title in &added {
             if let Some(id) = by_title.get(title.as_str()) {
                 db.set_favorite(*id, true);
@@ -1256,21 +1575,39 @@ pub fn import_downloaded_blocking(state: &Arc<AppState>) -> anyhow::Result<Strin
 
 // ---- recents / history / stats ----
 
+/// Recents "new chapters since" baseline for a partition. Hidden falls
+/// back to the main baseline until its own first library update stamps one
+/// (avoids treating the whole Hidden backlog as brand-new).
+fn recents_since(db: &Db, hidden: bool) -> i64 {
+    let key = if hidden { "last_library_update_hidden" } else { "last_library_update" };
+    db.setting(key)
+        .and_then(|s| s.parse::<i64>().ok())
+        .or_else(|| if hidden { db.setting("last_library_update").and_then(|s| s.parse::<i64>().ok()) } else { None })
+        .unwrap_or(0)
+}
+
 #[tauri::command]
-pub async fn get_recents(state: State<'_, Arc<S>>) -> CmdResult<Vec<RecentDto>> {
+pub async fn get_recents(state: State<'_, Arc<S>>, hidden_scope: Option<bool>) -> CmdResult<Vec<RecentDto>> {
     let st = state.inner().clone();
+    let hidden = scope_of(hidden_scope);
     run_blocking(move || {
+        guard_scope(&st, hidden)?;
         let db = st.db();
-        let since = db.setting("last_library_update").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
-        Ok(db.recents(since).iter().map(RecentDto::from).collect())
+        let since = recents_since(&db, hidden);
+        Ok(db.recents_scoped(since, hidden).iter().map(RecentDto::from).collect())
     })
     .await
 }
 
 #[tauri::command]
-pub async fn get_history(state: State<'_, Arc<S>>) -> CmdResult<Vec<HistoryDto>> {
+pub async fn get_history(state: State<'_, Arc<S>>, hidden_scope: Option<bool>) -> CmdResult<Vec<HistoryDto>> {
     let st = state.inner().clone();
-    run_blocking(move || Ok(st.db().history().iter().map(HistoryDto::from).collect())).await
+    let hidden = scope_of(hidden_scope);
+    run_blocking(move || {
+        guard_scope(&st, hidden)?;
+        Ok(st.db().history_scoped(hidden).iter().map(HistoryDto::from).collect())
+    })
+    .await
 }
 
 /// Dismiss one Recents entry (the card's × button): hides that exact
@@ -1286,11 +1623,13 @@ pub async fn recents_dismiss(state: State<'_, Arc<S>>, manga_id: i64, when: i64)
 }
 
 #[tauri::command]
-pub async fn get_stats(state: State<'_, Arc<S>>) -> CmdResult<StatsDto> {
+pub async fn get_stats(state: State<'_, Arc<S>>, hidden_scope: Option<bool>) -> CmdResult<StatsDto> {
     let st = state.inner().clone();
+    let hidden = scope_of(hidden_scope);
     run_blocking(move || {
-        let mut s = st.db().stats();
-        let root = PathBuf::from(st.dl_dir());
+        guard_scope(&st, hidden)?;
+        let mut s = st.db().stats_scoped(hidden);
+        let root = st.dl_root_for(hidden);
         s.downloaded_chapters = downloads::scan_downloaded_series(&root).iter().map(|x| x.chapters as i64).sum();
         Ok(StatsDto::from(&s))
     })
@@ -1383,13 +1722,17 @@ pub async fn clear_hidden_pin(state: State<'_, Arc<S>>, current_pin: String) -> 
 // ---- library-wide updates ----
 
 #[tauri::command]
-pub async fn update_library(state: State<'_, Arc<S>>) -> CmdResult<String> {
+pub async fn update_library(state: State<'_, Arc<S>>, hidden_scope: Option<bool>) -> CmdResult<String> {
     let st = state.inner().clone();
+    let hidden = scope_of(hidden_scope);
     run_blocking(move || {
-        let before = st.db().setting("last_library_update").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+        guard_scope(&st, hidden)?;
+        let before = recents_since(&st.db(), hidden);
         let mut updated = 0usize;
         let mut queued = 0usize;
-        let lib = st.db().library();
+        // Partition-scoped: the main app's Update never touches Hidden
+        // series (not even their chapter fetches), and vice versa.
+        let lib: Vec<_> = st.db().library().into_iter().filter(|m| m.hidden == hidden).collect();
         // Snapshot fetch tasks (brief DB reads), scrape ALL series'
         // chapter lists concurrently (bounded), then save sequentially.
         let mut tasks: Vec<(i64, Arc<dyn Source>, String)> = vec![];
@@ -1408,7 +1751,7 @@ pub async fn update_library(state: State<'_, Arc<S>>) -> CmdResult<String> {
         for m in &lib {
             queued += state::queue_auto_downloads(&st, m.id, before);
         }
-        st.db().set_setting("last_library_update", &db::now().to_string());
+        st.db().set_setting(if hidden { "last_library_update_hidden" } else { "last_library_update" }, &db::now().to_string());
         if queued > 0 {
             state::pump_downloads(st.clone());
         }
@@ -1422,12 +1765,14 @@ pub async fn update_library(state: State<'_, Arc<S>>) -> CmdResult<String> {
 }
 
 #[tauri::command]
-pub async fn refresh_library_meta(state: State<'_, Arc<S>>) -> CmdResult<String> {
+pub async fn refresh_library_meta(state: State<'_, Arc<S>>, hidden_scope: Option<bool>) -> CmdResult<String> {
     let st = state.inner().clone();
+    let hidden = scope_of(hidden_scope);
     run_blocking(move || {
+        guard_scope(&st, hidden)?;
         let mut ok = 0usize;
         let mut failed = 0usize;
-        let lib = st.db().library();
+        let lib: Vec<_> = st.db().library().into_iter().filter(|m| m.hidden == hidden).collect();
         // Fetch phase in parallel (details + cover per series); the
         // apply phase (folder rename + DB write) stays sequential.
         let mut tasks: Vec<(i64, Arc<dyn Source>, db::Manga)> = vec![];
@@ -1460,11 +1805,11 @@ pub async fn refresh_library_meta(state: State<'_, Arc<S>>) -> CmdResult<String>
         // (the standalone Import button is gone), then the cover cache is
         // pruned to library covers only.
         let import_note: String;
-        match import_downloaded_blocking(&st) {
+        match import_downloaded_blocking(&st, hidden) {
             Ok(msg) => {
                 let db = st.db();
                 for m in db.all_manga() {
-                    let Some(dir) = st.manga_dl_dir(&m) else { continue };
+                    let Some(dir) = st.manga_dl_dir_any(&m) else { continue };
                     let chs = db.chapters(m.id);
                     let list: Vec<(i64, String, String)> = chs
                         .iter()
@@ -1493,43 +1838,65 @@ pub async fn refresh_library_meta(state: State<'_, Arc<S>>) -> CmdResult<String>
 
 // ---- browse ----
 
-fn entries_dto(state: &AppState, source_id: &str, items: Vec<MangaEntry>) -> Vec<EntryDto> {
+fn entries_dto(state: &AppState, source_id: &str, items: Vec<MangaEntry>, hidden_scope: bool) -> Vec<EntryDto> {
     let (lib_keys, hidden) = {
         let db = state.db();
         db.library_and_hidden_keys()
     };
-    entries_dto_with_keys(source_id, items, &lib_keys, &hidden)
+    entries_dto_with_keys(source_id, items, &lib_keys, &hidden, hidden_scope)
 }
 
-fn entries_dto_with_keys(source_id: &str, items: Vec<MangaEntry>, lib_keys: &HashSet<(String, String)>, hidden: &HashSet<(String, String)>) -> Vec<EntryDto> {
+fn entries_dto_with_keys(source_id: &str, items: Vec<MangaEntry>, lib_keys: &HashSet<(String, String)>, hidden: &HashSet<(String, String)>, hidden_scope: bool) -> Vec<EntryDto> {
+    // Entries belonging to the OTHER partition are filtered out (a series
+    // that lives in Hidden never surfaces in main Browse, and vice versa);
+    // "in library" is judged against the caller's own partition.
+    let (own, other) = if hidden_scope { (hidden, lib_keys) } else { (lib_keys, hidden) };
     items
         .into_iter()
-        .filter(|e| !hidden.contains(&db::canonical_key(source_id, &e.title)))
+        .filter(|e| !other.contains(&db::canonical_key(source_id, &e.title)))
         .map(|e| {
             let mut d = EntryDto::from(&e);
-            d.in_library = lib_keys.contains(&db::canonical_key(source_id, &e.title));
+            d.in_library = own.contains(&db::canonical_key(source_id, &e.title));
             d
         })
         .collect()
 }
 
 #[tauri::command]
-pub async fn list_sources(state: State<'_, Arc<S>>) -> CmdResult<Vec<SourceDto>> {
+pub async fn list_sources(state: State<'_, Arc<S>>, hidden_scope: Option<bool>) -> CmdResult<Vec<SourceDto>> {
     let st = state.inner().clone();
-    run_blocking(move || Ok(st.load_sources_blocking().iter().map(SourceDto::from).collect())).await
+    let hidden = scope_of(hidden_scope);
+    run_blocking(move || {
+        guard_scope(&st, hidden)?;
+        let sets = state::partition_sets(&st);
+        Ok(st
+            .load_sources_blocking()
+            .iter()
+            .filter(|s| state::source_is_hidden(s, &sets) == hidden)
+            .map(|s| {
+                let mut d = SourceDto::from(s);
+                d.hidden = state::source_is_hidden(s, &sets);
+                d
+            })
+            .collect())
+    })
+    .await
 }
 
 #[tauri::command]
-pub async fn browse_listing(state: State<'_, Arc<S>>, source_id: String, mode: String, query: String, page: u32) -> CmdResult<ListingDto> {
+pub async fn browse_listing(state: State<'_, Arc<S>>, source_id: String, mode: String, query: String, page: u32, hidden_scope: Option<bool>) -> CmdResult<ListingDto> {
     let st = state.inner().clone();
+    let hidden = scope_of(hidden_scope);
     run_blocking(move || {
+        guard_scope(&st, hidden)?;
+        guard_source_scope(&st, &source_id, hidden)?;
         let src = st.source(&source_id).ok_or_else(|| anyhow::anyhow!("source not available"))?;
         let (items, has_next) = match mode.as_str() {
             "latest" => src.latest(page)?,
             "search" => src.search(&query, page)?,
             _ => src.popular(page)?,
         };
-        Ok(ListingDto { entries: entries_dto(&st, &source_id, items), has_next })
+        Ok(ListingDto { entries: entries_dto(&st, &source_id, items, hidden), has_next })
     })
     .await
 }
@@ -1543,22 +1910,34 @@ pub struct GlobalHit {
 }
 
 #[tauri::command]
-pub async fn global_search(state: State<'_, Arc<S>>, query: String) -> CmdResult<Vec<GlobalHit>> {
+pub async fn global_search(state: State<'_, Arc<S>>, query: String, hidden_scope: Option<bool>) -> CmdResult<Vec<GlobalHit>> {
     let st = state.inner().clone();
+    let hidden = scope_of(hidden_scope);
     run_blocking(move || {
+        guard_scope(&st, hidden)?;
         // Todo.md: MangaDex is no longer searched by default — global
-        // search covers the installed sources only.
-        let jobs: Vec<SourceInfo> = st.sources.lock().unwrap().iter().filter(|s| s.id != "mangadex").cloned().collect();
+        // search covers the installed sources only. Partition-scoped: a
+        // Hidden search never queries (or surfaces results from) main
+        // sources, and vice versa.
+        let sets = state::partition_sets(&st);
+        let jobs: Vec<SourceInfo> = st
+            .sources
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.id != "mangadex" && state::source_is_hidden(s, &sets) == hidden)
+            .cloned()
+            .collect();
         // Key sets computed ONCE for the whole search (was 2 full manga
         // scans per source via entries_dto).
-        let (lib_keys, hidden) = {
+        let (lib_keys, hidden_keys) = {
             let db = st.db();
             db.library_and_hidden_keys()
         };
         let per_source = parallel_map_bounded(&jobs, 6, |s| -> Vec<GlobalHit> {
             let Some(src) = st.source(&s.id) else { return vec![] };
             let items = src.search(&query, 1).map(|(items, _)| items).unwrap_or_default();
-            entries_dto_with_keys(&s.id, items, &lib_keys, &hidden)
+            entries_dto_with_keys(&s.id, items, &lib_keys, &hidden_keys, hidden)
                 .into_iter()
                 .map(|e| GlobalHit { source_name: s.name.clone(), source_id: s.id.clone(), entry: e })
                 .collect()
@@ -1572,15 +1951,73 @@ pub async fn global_search(state: State<'_, Arc<S>>, query: String) -> CmdResult
 // ---- extensions / stores ----
 
 #[tauri::command]
-pub async fn list_extensions(state: State<'_, Arc<S>>) -> CmdResult<Vec<ExtDto>> {
+pub async fn list_extensions(state: State<'_, Arc<S>>, hidden_scope: Option<bool>) -> CmdResult<Vec<ExtDto>> {
     let st = state.inner().clone();
+    let hidden = scope_of(hidden_scope);
     run_blocking(move || {
+        guard_scope(&st, hidden)?;
         if !st.server_ready() {
             anyhow::bail!("extension server not running");
         }
+        // Refresh the live source list first: package→partition ownership
+        // is derived from its sources. Installed state is PER SECTION: a
+        // package installed in the other section (the server install itself
+        // is shared plumbing) reads as NOT installed here — the row stays
+        // with an Install button, and installing claims it for this section.
+        let all_sources = st.load_sources_blocking();
+        let sets = state::partition_sets(&st);
         // One row per package: the latest version across all stores
         // (Todo.md) — older duplicates are filtered out.
         let mut e = suwayomi::dedupe_latest_exts(suwayomi::list_extensions(&st.base())?);
+        // Opportunistically persist the server's pkg→source mapping (only
+        // ids not learned yet) so later source loads carry ext_pkg, and heal
+        // package marks for sources moved before mapping existed: a package
+        // whose every known source is Hidden-marked gets the Hidden mark
+        // (and loses it again once any source is back in main).
+        {
+            let known = st.db().source_ext_pkgs();
+            let db = st.db();
+            for x in &e {
+                for sid in &x.source_ids {
+                    if !known.contains_key(sid) {
+                        db.set_source_ext_pkg(sid, &x.pkg);
+                    }
+                }
+                if !x.source_ids.is_empty() {
+                    let any_hidden = x.source_ids.iter().any(|sid| sets.sources.contains(sid));
+                    let all_hidden = x.source_ids.iter().all(|sid| sets.sources.contains(sid));
+                    let marked = sets.comics.contains(&x.pkg);
+                    // Partial knowledge (some ids marked, some not) leaves
+                    // the existing mark untouched — it may be an install-time
+                    // claim whose per-source marks were never all learned.
+                    if all_hidden && !marked {
+                        db.set_extension_mark_only(&x.pkg, "comics", true);
+                    } else if !any_hidden && marked {
+                        db.set_extension_mark_only(&x.pkg, "comics", false);
+                    }
+                }
+            }
+        }
+        for x in e.iter_mut() {
+            if !x.installed {
+                continue;
+            }
+            // Sources this package provides: server-reported if probed,
+            // else the live list (ext_pkg filled from persisted mappings).
+            let mut ids: Vec<String> = x.source_ids.clone();
+            if ids.is_empty() {
+                ids = all_sources.iter().filter(|s| s.ext_pkg == x.pkg).map(|s| s.id.clone()).collect();
+            }
+            let owned_here = if ids.is_empty() {
+                sets.comics.contains(&x.pkg) == hidden
+            } else {
+                ids.iter().any(|id| (sets.sources.contains(id) || sets.comics.contains(&x.pkg)) == hidden)
+            };
+            if !owned_here {
+                x.installed = false;
+                x.has_update = false;
+            }
+        }
         e.sort_by(|a, b| b.installed.cmp(&a.installed).then(a.lang.cmp(&b.lang)).then(a.name.cmp(&b.name)));
         Ok(e.iter().map(ExtDto::from).collect())
     })
@@ -1588,13 +2025,48 @@ pub async fn list_extensions(state: State<'_, Arc<S>>) -> CmdResult<Vec<ExtDto>>
 }
 
 #[tauri::command]
-pub async fn extension_action(state: State<'_, Arc<S>>, pkg: String, action: String, apk_url: Option<String>) -> CmdResult<()> {
+pub async fn extension_action(state: State<'_, Arc<S>>, pkg: String, action: String, apk_url: Option<String>, hidden_scope: Option<bool>) -> CmdResult<()> {
     let st = state.inner().clone();
+    let hidden = scope_of(hidden_scope);
     run_blocking(move || {
+        guard_scope(&st, hidden)?;
         if !st.server_ready() {
             anyhow::bail!("extension server not running");
         }
-        suwayomi::extension_action(&st.base(), &pkg, &action, apk_url.as_deref().filter(|s| !s.trim().is_empty()))
+        // Snapshot live comics source ids before install/update: ids that
+        // appear afterwards belong to this package (the install-time diff —
+        // needed because server source lists carry no ext_pkg).
+        let mut before: HashSet<String> = if action == "uninstall" {
+            HashSet::new()
+        } else {
+            st.sources.lock().unwrap().iter().filter(|s| s.id.starts_with("tachidesk:")).map(|s| s.id.clone()).collect()
+        };
+        if before.is_empty() && action != "uninstall" {
+            // Live list never loaded (or server had no comics sources yet):
+            // snapshot the server's current set so the diff below can't
+            // misattribute pre-existing sources to this package.
+            before = st.load_sources_blocking().into_iter().filter(|s| s.id.starts_with("tachidesk:")).map(|s| s.id).collect();
+        }
+        suwayomi::extension_action(&st.base(), &pkg, &action, apk_url.as_deref().filter(|s| !s.trim().is_empty()))?;
+        // Record which section the package now belongs to (the server
+        // install itself is shared infrastructure; the partition mark is
+        // what keeps it separate per section).
+        if action == "uninstall" {
+            st.db().clear_hidden_marks_for_pkg(&pkg, "comics");
+        } else {
+            let after = st.load_sources_blocking();
+            // Learn this package's source ids: server-reported mapping
+            // first, install-time diff as fallback.
+            let mut learned: Vec<String> = suwayomi::list_extensions(&st.base())
+                .ok()
+                .and_then(|exts| exts.into_iter().find(|x| x.pkg == pkg).map(|x| x.source_ids))
+                .unwrap_or_default();
+            if learned.is_empty() {
+                learned = after.iter().map(|s| s.id.clone()).filter(|id| id.starts_with("tachidesk:") && !before.contains(id)).collect();
+            }
+            state::mark_extension_scope(&st, &pkg, "comics", hidden, &learned);
+        }
+        Ok(())
     })
     .await
 }
@@ -2019,18 +2491,27 @@ pub async fn ln_set_repository_enabled(state: State<'_, Arc<S>>, url: String, en
 }
 
 #[tauri::command]
-pub async fn ln_list_available_plugins(state: State<'_, Arc<S>>) -> CmdResult<Vec<LnPluginDto>> {
+pub async fn ln_list_available_plugins(state: State<'_, Arc<S>>, hidden_scope: Option<bool>) -> CmdResult<Vec<LnPluginDto>> {
     let st = state.inner().clone();
+    let hidden = scope_of(hidden_scope);
     run_blocking(move || {
+        guard_scope(&st, hidden)?;
         // Brief DB snapshot only — the guard must NOT be held across the
         // repo index fetches below (ln_fetch_index uses its own connection
         // for cache writes).
         let (installed, repos) = {
             let db = st.db();
+            let hidden_sources = db.hidden_source_ids();
+            let hidden_pkgs = db.hidden_extension_pkgs("ln");
+            let plugin_hidden = |id: &str| hidden_sources.contains(&format!("lnreader:{id}")) || hidden_pkgs.contains(id);
             // Max installed version per id (duplicate rows from a previous
-            // multi-repo install must not mask a newer build).
+            // multi-repo install must not mask a newer build). Only plugins
+            // owned by THIS section count as installed here.
             let mut installed: HashMap<String, String> = HashMap::new();
             for (id, _n, _s, _l, v, _u, _i, _r) in db.ln_plugins() {
+                if plugin_hidden(&id) != hidden {
+                    continue;
+                }
                 let e = installed.entry(id).or_insert_with(|| v.clone());
                 if ln_semver_newer(&v, e) { *e = v; }
             }
@@ -2191,26 +2672,64 @@ fn ln_install_plugin_blocking(state: &AppState, plugin_id: &str, repo_url: Optio
     Ok(())
 }
 
-#[tauri::command]
-pub async fn ln_install_plugin(state: State<'_, Arc<S>>, plugin_id: String, repo_url: Option<String>) -> CmdResult<()> {
-    let st = state.inner().clone();
-    run_blocking(move || ln_install_plugin_blocking(&st, &plugin_id, repo_url.as_deref())).await
+/// Stamps a just-installed/updated LN plugin with the calling section's
+/// partition (installing in a section claims the plugin for that section).
+fn mark_ln_plugin_scope(st: &AppState, plugin_id: &str, hidden: bool) {
+    let db = st.db();
+    db.set_extension_partition(plugin_id, "ln", hidden);
+    if hidden {
+        db.set_source_partition(&format!("lnreader:{plugin_id}"), plugin_id, true);
+    }
+    // set_extension_partition(false) already cleared hidden_sources rows
+    // recorded with this plugin's id as ext_pkg.
 }
 
 #[tauri::command]
-pub async fn ln_update_plugin(state: State<'_, Arc<S>>, plugin_id: String, repo_url: Option<String>) -> CmdResult<()> {
+pub async fn ln_install_plugin(state: State<'_, Arc<S>>, plugin_id: String, repo_url: Option<String>, hidden_scope: Option<bool>) -> CmdResult<()> {
     let st = state.inner().clone();
-    run_blocking(move || ln_install_plugin_blocking(&st, &plugin_id, repo_url.as_deref())).await
-}
-
-#[tauri::command]
-pub async fn ln_uninstall_plugin(state: State<'_, Arc<S>>, plugin_id: String) -> CmdResult<()> {
-    let st = state.inner().clone();
+    let hidden = scope_of(hidden_scope);
     run_blocking(move || {
+        guard_scope(&st, hidden)?;
+        ln_install_plugin_blocking(&st, &plugin_id, repo_url.as_deref())?;
+        mark_ln_plugin_scope(&st, &plugin_id, hidden);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn ln_update_plugin(state: State<'_, Arc<S>>, plugin_id: String, repo_url: Option<String>, hidden_scope: Option<bool>) -> CmdResult<()> {
+    let st = state.inner().clone();
+    let hidden = scope_of(hidden_scope);
+    run_blocking(move || {
+        guard_scope(&st, hidden)?;
+        ln_install_plugin_blocking(&st, &plugin_id, repo_url.as_deref())?;
+        mark_ln_plugin_scope(&st, &plugin_id, hidden);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn ln_uninstall_plugin(state: State<'_, Arc<S>>, plugin_id: String, hidden_scope: Option<bool>) -> CmdResult<()> {
+    let st = state.inner().clone();
+    let hidden = scope_of(hidden_scope);
+    run_blocking(move || {
+        guard_scope(&st, hidden)?;
         ln_validate_id(&plugin_id)?;
+        {
+            let db = st.db();
+            let is_hidden = db.hidden_source_ids().contains(&format!("lnreader:{plugin_id}")) || db.hidden_extension_pkgs("ln").contains(&plugin_id);
+            if is_hidden != hidden {
+                anyhow::bail!("plugin \"{plugin_id}\" belongs to the {} section", if hidden { "main app" } else { "Hidden" });
+            }
+        }
         let dir = st.ln_srv.plugins_dir().join(&plugin_id);
         let _ = std::fs::remove_dir_all(&dir);
-        st.db().delete_ln_plugin(&plugin_id);
+        let db = st.db();
+        db.delete_ln_plugin(&plugin_id);
+        db.clear_hidden_marks_for_pkg(&plugin_id, "ln");
+        drop(db);
         if st.ln_ready() {
             let _ = ln_sidecar_reload(&st);
         }
@@ -2495,28 +3014,55 @@ pub async fn anime_set_repository_enabled(state: State<'_, Arc<S>>, url: String,
 }
 
 #[tauri::command]
-pub async fn anime_list_available_extensions(state: State<'_, Arc<S>>) -> CmdResult<Vec<AnimeExtDto>> {
+pub async fn anime_list_available_extensions(state: State<'_, Arc<S>>, hidden_scope: Option<bool>) -> CmdResult<Vec<AnimeExtDto>> {
     let st = state.inner().clone();
+    let hidden = scope_of(hidden_scope);
     run_blocking(move || {
+        guard_scope(&st, hidden)?;
         // Brief DB snapshot only — the guard must NOT be held across the
         // fork probe or the repo index fetches below.
-        let (installed_rows, repos) = {
+        let (installed_rows, repos, hidden_sources, hidden_pkgs) = {
             let db = st.db();
             let rows = db.anime_extensions();
             let repos: Vec<String> = db.anime_repositories().into_iter().filter(|(_, e)| *e).map(|(u, _)| u).collect();
-            (rows, repos)
+            (rows, repos, db.hidden_source_ids(), db.hidden_extension_pkgs("anime"))
         };
-        let installed: HashMap<String, i64> = installed_rows.iter().map(|(pkg, _n, _l, _v, code, _a, _ns, _r, _s)| (pkg.clone(), *code)).collect();
+        // Server-reported anime sources (fork ids can differ from the repo
+        // index ids recorded in sources_json, so ownership must consult
+        // both) — fetched once, before the ownership checks below.
+        let server_sources: Vec<crate::source::SourceInfo> = if anime_fork_present(&st) {
+            crate::source::aniyomi::Aniyomi::list_server_sources(&st.base()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        // A pkg is Hidden-owned when marked directly or when any of its
+        // recorded/server-reported sources is marked (per-source moves).
+        let pkg_hidden = |pkg: &str, sources_json: &str| -> bool {
+            if hidden_pkgs.contains(pkg) {
+                return true;
+            }
+            if server_sources.iter().any(|s| s.ext_pkg == pkg && hidden_sources.contains(&s.id)) {
+                return true;
+            }
+            let parsed: Vec<serde_json::Value> = serde_json::from_str(sources_json).unwrap_or_default();
+            parsed.iter().any(|s| {
+                let sid = s["id"].as_str().unwrap_or("").trim();
+                !sid.is_empty() && hidden_sources.contains(&format!("anime:{sid}"))
+            })
+        };
+        let installed: HashMap<String, i64> = installed_rows
+            .iter()
+            .filter(|(pkg, _n, _l, _v, _code, _a, _ns, _r, sources_json)| pkg_hidden(pkg, sources_json) == hidden)
+            .map(|(pkg, _n, _l, _v, code, _a, _ns, _r, _s)| (pkg.clone(), *code))
+            .collect();
         // F4 reconcile: when an anime-capable fork answers, pkgs it reports
         // sources for count as installed even before the local cache row is
         // written (server is truth; the row is only an offline cache).
-        let server_installed_pkgs: HashSet<String> = if anime_fork_present(&st) {
-            crate::source::aniyomi::Aniyomi::list_server_sources(&st.base())
-                .map(|v| v.into_iter().map(|s| s.ext_pkg).filter(|p| !p.is_empty()).collect())
-                .unwrap_or_default()
-        } else {
-            HashSet::new()
-        };
+        let server_installed_pkgs: HashSet<String> = server_sources
+            .iter()
+            .map(|s| s.ext_pkg.clone())
+            .filter(|p| !p.is_empty() && pkg_hidden(p, "") == hidden)
+            .collect();
         let mut merged: Vec<AnimeExtDto> = vec![];
         // Duplicate packages across enabled repos (Todo.md): only the
         // LATEST version is displayed (highest code, then version name) —
@@ -2554,7 +3100,7 @@ pub async fn anime_list_available_extensions(state: State<'_, Arc<S>>) -> CmdRes
         // them) must still surface as installed — otherwise the UI reads a
         // successful install as not-registered whenever the network blips.
         for (pkg, name, lang, version, code, apk, nsfw, repo_url, sources_json) in &installed_rows {
-            if !seen.contains(pkg) {
+            if !seen.contains(pkg) && pkg_hidden(pkg, sources_json) == hidden {
                 let parsed: Vec<serde_json::Value> = serde_json::from_str(sources_json).unwrap_or_default();
                 merged.push(AnimeExtDto {
                     pkg: pkg.clone(),
@@ -2817,15 +3363,31 @@ fn anime_install_extension_inner(state: &AppState, pkg: &str, is_update: bool, r
 }
 
 #[tauri::command]
-pub async fn anime_install_extension(state: State<'_, Arc<S>>, pkg: String, repo_url: Option<String>) -> CmdResult<()> {
+pub async fn anime_install_extension(state: State<'_, Arc<S>>, pkg: String, repo_url: Option<String>, hidden_scope: Option<bool>) -> CmdResult<()> {
     let st = state.inner().clone();
-    run_blocking(move || anime_install_extension_inner(&st, &pkg, false, repo_url.as_deref())).await
+    let hidden = scope_of(hidden_scope);
+    run_blocking(move || {
+        guard_scope(&st, hidden)?;
+        anime_install_extension_inner(&st, &pkg, false, repo_url.as_deref())?;
+        let _ = st.load_sources_blocking();
+        state::mark_extension_scope(&st, &pkg, "anime", hidden, &[]);
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
-pub async fn anime_update_extension(state: State<'_, Arc<S>>, pkg: String, repo_url: Option<String>) -> CmdResult<()> {
+pub async fn anime_update_extension(state: State<'_, Arc<S>>, pkg: String, repo_url: Option<String>, hidden_scope: Option<bool>) -> CmdResult<()> {
     let st = state.inner().clone();
-    run_blocking(move || anime_install_extension_inner(&st, &pkg, true, repo_url.as_deref())).await
+    let hidden = scope_of(hidden_scope);
+    run_blocking(move || {
+        guard_scope(&st, hidden)?;
+        anime_install_extension_inner(&st, &pkg, true, repo_url.as_deref())?;
+        let _ = st.load_sources_blocking();
+        state::mark_extension_scope(&st, &pkg, "anime", hidden, &[]);
+        Ok(())
+    })
+    .await
 }
 
 fn engine_dto_blocking(state: &AppState) -> EngineDto {
@@ -2878,18 +3440,42 @@ pub async fn set_engine_webview(state: State<'_, Arc<S>>, on: bool) -> CmdResult
 }
 
 /// Uninstall whatever extension/plugin owns a source id (Browse → Sources
-/// per-source button): LN plugins and Aniyomi APKs.
+/// per-source button): LN plugins, Aniyomi APKs and Suwayomi comics
+/// extensions (via the learned pkg→source mapping).
 #[tauri::command]
-pub async fn uninstall_source(state: State<'_, Arc<S>>, source_id: String) -> CmdResult<()> {
+pub async fn uninstall_source(state: State<'_, Arc<S>>, source_id: String, hidden_scope: Option<bool>) -> CmdResult<()> {
     let st = state.inner().clone();
+    let hidden = scope_of(hidden_scope);
     run_blocking(move || {
+        guard_scope(&st, hidden)?;
+        guard_source_scope(&st, &source_id, hidden)?;
         if let Some(pid) = source_id.strip_prefix("lnreader:") {
             ln_validate_id(pid)?;
             let _ = std::fs::remove_dir_all(st.ln_srv.plugins_dir().join(pid));
-            st.db().delete_ln_plugin(pid);
+            let db = st.db();
+            db.delete_ln_plugin(pid);
+            db.clear_hidden_marks_for_pkg(pid, "ln");
+            drop(db);
             if st.ln_ready() {
                 let _ = ln_sidecar_reload(&st);
             }
+            return Ok(());
+        }
+        if let Some(_sid) = source_id.strip_prefix("tachidesk:") {
+            // Comics: the package comes from the learned mapping (live list
+            // filled from persisted mappings, else the sources table).
+            let pkg = {
+                let live = st.sources.lock().unwrap().iter().find(|s| s.id == source_id).map(|s| s.ext_pkg.clone()).unwrap_or_default();
+                if !live.is_empty() { live } else { st.db().source_ext_pkg(&source_id) }
+            };
+            anyhow::ensure!(!pkg.is_empty(), "source \"{source_id}\" cannot be uninstalled from here — its extension package could not be determined (try uninstalling it from the Extensions tab)");
+            anime_validate_pkg(&pkg)?;
+            if !st.server_ready() {
+                anyhow::bail!("extension server not running");
+            }
+            suwayomi::extension_action(&st.base(), &pkg, "uninstall", None)?;
+            st.db().clear_hidden_marks_for_pkg(&pkg, "comics");
+            let _ = st.load_sources_blocking();
             return Ok(());
         }
         // Prefer the live sources list: its SourceInfo carries the owning
@@ -2917,15 +3503,38 @@ fn anime_uninstall_one(state: &AppState, pkg: &str) {
         let _ = crate::source::suwayomi::extension_action(&state.base(), pkg, "uninstall", None);
     }
     let _ = std::fs::remove_dir_all(anime_ext_dir().join(pkg));
-    state.db().delete_anime_extension(pkg);
+    let db = state.db();
+    db.delete_anime_extension(pkg);
+    db.clear_hidden_marks_for_pkg(pkg, "anime");
 }
 
 #[tauri::command]
-pub async fn anime_uninstall_extension(state: State<'_, Arc<S>>, pkg: String) -> CmdResult<()> {
+pub async fn anime_uninstall_extension(state: State<'_, Arc<S>>, pkg: String, hidden_scope: Option<bool>) -> CmdResult<()> {
     let st = state.inner().clone();
+    let hidden = scope_of(hidden_scope);
     run_blocking(move || {
+        guard_scope(&st, hidden)?;
         anime_validate_pkg(&pkg)?;
+        // Only the owning section may uninstall a package (a package with
+        // sources in both sections can be uninstalled from either — the
+        // extension itself is shared server plumbing either way).
+        {
+            let sets = state::partition_sets(&st);
+            let db = st.db();
+            let sources_json = db.anime_extensions().into_iter().find(|r| r.0 == pkg).map(|r| r.8).unwrap_or_default();
+            drop(db);
+            let parsed: Vec<serde_json::Value> = serde_json::from_str(&sources_json).unwrap_or_default();
+            let any_hidden = sets.anime.contains(&pkg)
+                || parsed.iter().any(|s| {
+                    let sid = s["id"].as_str().unwrap_or("").trim();
+                    !sid.is_empty() && sets.sources.contains(&format!("anime:{sid}"))
+                });
+            if any_hidden != hidden && parsed.iter().any(|s| !s["id"].as_str().unwrap_or("").trim().is_empty()) {
+                anyhow::bail!("extension \"{pkg}\" belongs to the {} section", if hidden { "main app" } else { "Hidden" });
+            }
+        }
         anime_uninstall_one(&st, &pkg);
+        st.db().clear_hidden_marks_for_pkg(&pkg, "anime");
         Ok(())
     })
     .await
@@ -3524,6 +4133,7 @@ pub async fn get_settings(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Val
             "server": st.server_url.lock().unwrap().clone(),
             "manageServer": st.manage_server.load(AO::SeqCst),
             "dlDir": st.dl_dir(),
+            "hiddenDlDir": st.hidden_dl_dir(),
             "syncEnabled": st.sync_enabled.load(AO::SeqCst),
             "syncDeviceName": get("sync_device_name", ""),
             "syncRemotes": get("sync_remotes", ""),
@@ -3591,8 +4201,15 @@ pub async fn set_setting(state: State<'_, Arc<S>>, key: String, value: String) -
             "dl_dir" => {
                 *st.dl_dir.lock().unwrap() = value.clone();
                 st.db().set_setting("dl_dir", &value);
+                // The Hidden root follows the new main folder (sibling
+                // `hidden`) unless the user picked a custom one.
+                st.refresh_hidden_dl_dir();
                 // Repoint the managed sync folder at the new downloads folder.
                 let _ = st.sync_m.set_folder(&PathBuf::from(&value));
+            }
+            "hidden_dl_dir" => {
+                *st.hidden_dl_dir.lock().unwrap() = value.clone();
+                st.db().set_setting("hidden_dl_dir", &value);
             }
             "sync_enabled" => {
                 let on = value == "1" || value == "true";
@@ -3664,11 +4281,13 @@ pub async fn tracker_whoami(_state: State<'_, Arc<S>>, service: String, token: S
 pub async fn migrate_search(state: State<'_, Arc<S>>, manga_id: i64, source_id: String, query: String) -> CmdResult<Vec<EntryDto>> {
     let st = state.inner().clone();
     run_blocking(move || {
+        // Migration stays inside the series' own partition.
+        let m = guard_series_visible(&st, manga_id)?;
+        guard_source_scope(&st, &source_id, m.hidden)?;
         let src = st.source(&source_id).ok_or_else(|| anyhow::anyhow!("source not available"))?;
-        let default_q = st.db().manga(manga_id).map(|m| m.title).unwrap_or_default();
-        let q = if query.trim().is_empty() { default_q } else { query };
+        let q = if query.trim().is_empty() { m.title.clone() } else { query };
         let (items, _) = src.search(&q, 1)?;
-        Ok(entries_dto(&st, &source_id, items))
+        Ok(entries_dto(&st, &source_id, items, m.hidden))
     })
     .await
 }
@@ -3677,6 +4296,8 @@ pub async fn migrate_search(state: State<'_, Arc<S>>, manga_id: i64, source_id: 
 pub async fn migrate_series(state: State<'_, Arc<S>>, manga_id: i64, source_id: String, entry_key: String) -> CmdResult<i64> {
     let st = state.inner().clone();
     run_blocking(move || {
+        let m = guard_series_visible(&st, manga_id)?;
+        guard_source_scope(&st, &source_id, m.hidden)?;
         let snapshot = st.db().chapters(manga_id);
         let new_id = st.db().migrate_manga(manga_id, &source_id, &entry_key)?;
         let (mk, src) = {

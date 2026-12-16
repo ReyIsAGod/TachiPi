@@ -19,6 +19,8 @@ struct ColumnFlags {
     progress: bool,
     filler: bool,
     category: bool,
+    category_hidden: bool,
+    sources_ext_pkg: bool,
 }
 
 fn detect_columns(c: &Connection) -> ColumnFlags {
@@ -29,6 +31,8 @@ fn detect_columns(c: &Connection) -> ColumnFlags {
     };
     let manga = cols("manga");
     let chapter = cols("chapter");
+    let category = cols("category");
+    let sources = cols("sources");
     let has = |list: &[String], n: &str| list.iter().any(|x| x == n);
     ColumnFlags {
         hidden: has(&manga, "hidden"),
@@ -39,6 +43,8 @@ fn detect_columns(c: &Connection) -> ColumnFlags {
         progress: has(&chapter, "progress_secs"),
         filler: has(&chapter, "filler"),
         category: has(&manga, "category_id"),
+        category_hidden: has(&category, "hidden"),
+        sources_ext_pkg: has(&sources, "ext_pkg"),
     }
 }
 
@@ -61,13 +67,15 @@ impl Db {
             "PRAGMA foreign_keys=ON;
              CREATE TABLE manga(id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, description TEXT DEFAULT '', author TEXT DEFAULT '', artist TEXT DEFAULT '', genres TEXT DEFAULT '', status TEXT DEFAULT '', favorite INTEGER DEFAULT 0, added_at INTEGER DEFAULT 0, category_id INTEGER DEFAULT 0, auto_download INTEGER DEFAULT 1, hidden INTEGER DEFAULT 0, lib_order INTEGER DEFAULT 0, season_number REAL DEFAULT -1, UNIQUE(source,key));
              CREATE TABLE chapter(id INTEGER PRIMARY KEY, manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, key TEXT NOT NULL, name TEXT NOT NULL, number REAL DEFAULT -1, scanlator TEXT DEFAULT '', date INTEGER DEFAULT 0, ord INTEGER DEFAULT 0, read INTEGER DEFAULT 0, last_page INTEGER DEFAULT 0, read_at INTEGER DEFAULT 0, bookmark INTEGER DEFAULT 0, first_seen INTEGER DEFAULT 0, progress_secs INTEGER DEFAULT 0, duration_secs INTEGER DEFAULT 0, filler INTEGER DEFAULT 0, preview_url TEXT DEFAULT '', UNIQUE(manga_id,key));
-             CREATE TABLE category(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, sort_order INTEGER DEFAULT 0);
+             CREATE TABLE category(id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE, sort_order INTEGER DEFAULT 0, hidden INTEGER DEFAULT 0, UNIQUE(name, hidden));
              CREATE TABLE settings(k TEXT PRIMARY KEY, v TEXT);
+             CREATE TABLE IF NOT EXISTS hidden_sources(source TEXT PRIMARY KEY, ext_pkg TEXT DEFAULT '');
+             CREATE TABLE IF NOT EXISTS hidden_extensions(pkg TEXT NOT NULL, kind TEXT NOT NULL, PRIMARY KEY(pkg, kind));
              CREATE TABLE manga_reader(manga_id INTEGER PRIMARY KEY REFERENCES manga(id) ON DELETE CASCADE, mode TEXT NOT NULL, rtl INTEGER NOT NULL, dual INTEGER NOT NULL);
              CREATE TABLE novel_reader(manga_id INTEGER PRIMARY KEY REFERENCES manga(id) ON DELETE CASCADE, font_size INTEGER DEFAULT 0, line_height REAL DEFAULT 0, width INTEGER DEFAULT 0);
              CREATE TABLE manga_audio_pref(manga_id INTEGER PRIMARY KEY REFERENCES manga(id) ON DELETE CASCADE, pref TEXT NOT NULL);
              CREATE TABLE manga_quality_pref(manga_id INTEGER PRIMARY KEY REFERENCES manga(id) ON DELETE CASCADE, pref TEXT NOT NULL);
-             CREATE TABLE sources(id TEXT PRIMARY KEY, name TEXT NOT NULL, lang TEXT NOT NULL);
+             CREATE TABLE sources(id TEXT PRIMARY KEY, name TEXT NOT NULL, lang TEXT NOT NULL, ext_pkg TEXT DEFAULT '');
              CREATE TABLE tracker_link(manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, service TEXT NOT NULL, remote_id TEXT NOT NULL, remote_title TEXT DEFAULT '', PRIMARY KEY(manga_id, service));
              CREATE TABLE IF NOT EXISTS user_stores(url TEXT PRIMARY KEY, added_at INTEGER DEFAULT 0);
              CREATE TABLE IF NOT EXISTS ln_repositories(url TEXT PRIMARY KEY, enabled INTEGER DEFAULT 1, added_at INTEGER DEFAULT 0);
@@ -228,6 +236,9 @@ pub struct Category {
     pub id: i64,
     pub name: String,
     pub sort_order: i64,
+    /// Partition: false = main app shelf, true = Hidden-section shelf.
+    /// The two partitions have fully separate shelf lists (same names allowed).
+    pub hidden: bool,
 }
 
 /// The numeric part of a chapter name ("Ch. 12.5" -> 12.5), or -1 when the name
@@ -346,7 +357,9 @@ impl Db {
                service TEXT NOT NULL, remote_id TEXT NOT NULL, remote_title TEXT DEFAULT '',
                PRIMARY KEY(manga_id, service));
              CREATE TABLE IF NOT EXISTS category(
-               id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, sort_order INTEGER DEFAULT 0);
+               id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE, sort_order INTEGER DEFAULT 0, hidden INTEGER DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS hidden_sources(source TEXT PRIMARY KEY, ext_pkg TEXT DEFAULT '');
+             CREATE TABLE IF NOT EXISTS hidden_extensions(pkg TEXT NOT NULL, kind TEXT NOT NULL, PRIMARY KEY(pkg, kind));
              CREATE TABLE IF NOT EXISTS user_stores(url TEXT PRIMARY KEY, added_at INTEGER DEFAULT 0);
              CREATE TABLE IF NOT EXISTS sync_ts(kind TEXT NOT NULL, entity TEXT NOT NULL, field TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY(kind,entity,field));
              CREATE TABLE IF NOT EXISTS recents_dismissed(manga_id INTEGER NOT NULL, item_when INTEGER NOT NULL, PRIMARY KEY(manga_id, item_when));
@@ -505,6 +518,42 @@ impl Db {
                 }
             }
         }
+        // Hidden-partition shelves: category.hidden (0 = main, 1 = Hidden
+        // section). The old table had a GLOBAL unique name; rebuild it so a
+        // shelf name may exist once per partition. manga.category_id has no
+        // FK to category, so the rebuild cannot dangle references; ids and
+        // sort orders are preserved verbatim.
+        {
+            let has_cat_hidden: bool = c
+                .prepare("PRAGMA table_info(category)")
+                .and_then(|mut s| {
+                    s.query_map([], |r| r.get::<_, String>(1)).map(|it| it.filter_map(|r| r.ok()).collect::<Vec<_>>())
+                })
+                .map(|names| names.iter().any(|n| n == "hidden"))
+                .unwrap_or(false);
+            if !has_cat_hidden {
+                let _ = c.execute_batch(
+                    "CREATE TABLE category_new(id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE, sort_order INTEGER DEFAULT 0, hidden INTEGER DEFAULT 0);
+                     INSERT INTO category_new(id,name,sort_order) SELECT id,name,sort_order FROM category;
+                     DROP TABLE category;
+                     ALTER TABLE category_new RENAME TO category;",
+                );
+            }
+            let _ = c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_category_name_partition ON category(name COLLATE NOCASE, hidden)", []);
+            // sources.ext_pkg: owning extension package per source id (the
+            // sources table used to keep only id/name/lang). Persists the
+            // Hidden-partition bookkeeping for "move source to Hidden".
+            let has_ext_pkg: bool = c
+                .prepare("PRAGMA table_info(sources)")
+                .and_then(|mut s| {
+                    s.query_map([], |r| r.get::<_, String>(1)).map(|it| it.filter_map(|r| r.ok()).collect::<Vec<_>>())
+                })
+                .map(|names| names.iter().any(|n| n == "ext_pkg"))
+                .unwrap_or(false);
+            if !has_ext_pkg {
+                let _ = c.execute("ALTER TABLE sources ADD COLUMN ext_pkg TEXT DEFAULT ''", []);
+            }
+        }
         let db = Self(c, std::sync::OnceLock::new());
         // Secondary indexes for the recents/stats/history scans (only the
         // UNIQUE auto-indexes existed). Cheap no-ops once created.
@@ -518,6 +567,9 @@ impl Db {
         // novels and anime each get their own). Seeded here (idempotent) and
         // existing novel/anime series still on shelf 0 are moved onto theirs.
         db.ensure_default_kind_shelves();
+        // Hidden series created before the partition existed may point at
+        // main-partition shelves; re-point them at their Hidden equivalents.
+        db.repair_hidden_categories();
         // One-time heals (collapse duplicate series rows, heal legacy anime
         // chapter keys, collapse duplicate chapter rows). They used to run
         // unconditionally at every startup — full-table scans even on a
@@ -646,15 +698,135 @@ impl Db {
 
     pub fn save_sources(&self, list: &[crate::source::SourceInfo]) {
         // One transaction (was one autocommit WAL write per source).
+        let with_pkg = self.flags().sources_ext_pkg;
         if let Ok(tx) = self.0.unchecked_transaction() {
             for s in list {
-                let _ = tx.execute(
-                    "INSERT INTO sources(id,name,lang) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, lang=excluded.lang",
-                    params![s.id, s.name, s.lang],
-                );
+                if with_pkg {
+                    // Comics sources arrive with ext_pkg="" (the server's
+                    // source list carries no package): never overwrite a
+                    // learned pkg→source mapping with empty.
+                    let _ = tx.execute(
+                        "INSERT INTO sources(id,name,lang,ext_pkg) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, lang=excluded.lang, ext_pkg=CASE WHEN excluded.ext_pkg='' THEN sources.ext_pkg ELSE excluded.ext_pkg END",
+                        params![s.id, s.name, s.lang, s.ext_pkg],
+                    );
+                } else {
+                    let _ = tx.execute(
+                        "INSERT INTO sources(id,name,lang) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, lang=excluded.lang",
+                        params![s.id, s.name, s.lang],
+                    );
+                }
             }
             let _ = tx.commit();
         }
+    }
+
+    /// Owning extension package for a saved source id ("" when unknown/absent).
+    pub fn source_ext_pkg(&self, id: &str) -> String {
+        if id == "mangadex" {
+            return String::new();
+        }
+        if let Some(pid) = id.strip_prefix("lnreader:") {
+            return pid.to_string();
+        }
+        if self.flags().sources_ext_pkg {
+            if let Ok(v) = self.0.query_row("SELECT COALESCE(ext_pkg,'') FROM sources WHERE id=?", [id], |r| r.get::<_, String>(0)) {
+                if !v.is_empty() {
+                    return v;
+                }
+            }
+        }
+        String::new()
+    }
+
+    // ---------- hidden partition: sources & extensions ----------
+    // A source/extension is Hidden-owned when its id (sources) or package
+    // (extensions, per kind) is recorded here. Everything not recorded is
+    // main-owned. Installs stamp the partition they were installed from;
+    // "move source to Hidden" stamps the source id. All helpers tolerate
+    // schemas without the tables (minimal test DBs).
+
+    /// Source ids that belong to the Hidden section.
+    pub fn hidden_source_ids(&self) -> HashSet<String> {
+        let Ok(mut st) = self.0.prepare("SELECT source FROM hidden_sources") else { return HashSet::new() };
+        st.query_map([], |r| r.get::<_, String>(0))
+            .map(|it| it.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Record (or clear) one source's Hidden ownership.
+    pub fn set_source_partition(&self, source: &str, ext_pkg: &str, hidden: bool) {
+        if hidden {
+            let _ = self.0.execute(
+                "INSERT INTO hidden_sources(source,ext_pkg) VALUES(?,?) ON CONFLICT(source) DO UPDATE SET ext_pkg=excluded.ext_pkg",
+                params![source, ext_pkg],
+            );
+        } else {
+            let _ = self.0.execute("DELETE FROM hidden_sources WHERE source=?", [source]);
+        }
+    }
+
+    /// Extension packages ("comics" | "ln" | "anime") that belong to Hidden.
+    pub fn hidden_extension_pkgs(&self, kind: &str) -> HashSet<String> {
+        let Ok(mut st) = self.0.prepare("SELECT pkg FROM hidden_extensions WHERE kind=?") else { return HashSet::new() };
+        st.query_map([kind], |r| r.get::<_, String>(0))
+            .map(|it| it.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Record (or clear) one extension package's Hidden ownership. Clearing
+    /// a package also clears its recorded sources.
+    pub fn set_extension_partition(&self, pkg: &str, kind: &str, hidden: bool) {
+        if hidden {
+            let _ = self.0.execute(
+                "INSERT INTO hidden_extensions(pkg,kind) VALUES(?,?) ON CONFLICT(pkg,kind) DO NOTHING",
+                params![pkg, kind],
+            );
+        } else {
+            let _ = self.0.execute("DELETE FROM hidden_extensions WHERE pkg=? AND kind=?", params![pkg, kind]);
+            let _ = self.0.execute("DELETE FROM hidden_sources WHERE ext_pkg=?", [pkg]);
+        }
+    }
+
+    /// Package→source-id mappings learned so far (comics: from install
+    /// diffs / the server's Extension.sources). Tolerant of older schemas.
+    pub fn source_ext_pkgs(&self) -> std::collections::HashMap<String, String> {
+        if !self.flags().sources_ext_pkg {
+            return std::collections::HashMap::new();
+        }
+        let Ok(mut st) = self.0.prepare("SELECT id, ext_pkg FROM sources WHERE ext_pkg IS NOT NULL AND ext_pkg<>''") else {
+            return std::collections::HashMap::new();
+        };
+        st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map(|it| it.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Persists one learned source→package mapping.
+    pub fn set_source_ext_pkg(&self, source: &str, ext_pkg: &str) {
+        if !self.flags().sources_ext_pkg || ext_pkg.is_empty() {
+            return;
+        }
+        let _ = self.0.execute("UPDATE sources SET ext_pkg=? WHERE id=?", params![ext_pkg, source]);
+    }
+
+    /// Sets/clears ONLY the package-level Hidden mark (per-source marks are
+    /// managed separately). Used when recomputing a package's mark from its
+    /// sources' marks: clearing must not unmark individually moved sources.
+    pub fn set_extension_mark_only(&self, pkg: &str, kind: &str, hidden: bool) {
+        if hidden {
+            let _ = self.0.execute(
+                "INSERT INTO hidden_extensions(pkg,kind) VALUES(?,?) ON CONFLICT(pkg,kind) DO NOTHING",
+                params![pkg, kind],
+            );
+        } else {
+            let _ = self.0.execute("DELETE FROM hidden_extensions WHERE pkg=? AND kind=?", params![pkg, kind]);
+        }
+    }
+
+    /// Drops every Hidden mark owned by a package (uninstall cleanup).
+    pub fn clear_hidden_marks_for_pkg(&self, pkg: &str, kind: &str) {
+        let _ = self.0.execute("DELETE FROM hidden_extensions WHERE pkg=? AND kind=?", params![pkg, kind]);
+        let _ = self.0.execute("DELETE FROM hidden_sources WHERE ext_pkg=?", [pkg]);
     }
     pub fn source_info(&self, id: &str) -> Option<(String, String)> {
         self.0.query_row("SELECT name,lang FROM sources WHERE id=?", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional().ok().flatten()
@@ -728,6 +900,7 @@ impl Db {
     /// Hide/unhide a series. This flips only the `hidden` flag: the series keeps
     /// its library membership and progress, and nothing on disk (download folders,
     /// filenames) is touched.
+    #[allow(dead_code)]
     pub fn set_hidden(&self, manga_id: i64, hidden: bool) {
         let _ = self.0.execute("UPDATE manga SET hidden=? WHERE id=?", params![hidden as i64, manga_id]);
     }
@@ -763,6 +936,7 @@ impl Db {
     /// The id of the existing row for this series (same source + normalised title), if any.
     /// Checked before inserting so a series that reappears under a new source key (Suwayomi
     /// behaviour) reuses its row instead of duplicating — chapters and read progress included.
+    #[allow(dead_code)]
     pub fn canonical_manga_id(&self, source: &str, title: &str) -> Option<i64> {
         let (src, ttl) = canonical_key(source, title);
         self.all_manga()
@@ -771,9 +945,27 @@ impl Db {
             .map(|m| m.id)
     }
 
+    /// Partition-scoped canonical lookup: the same series may exist once in
+    /// the main app and once in Hidden (moved series keep their own row), so
+    /// inserts must only reuse a row from their own partition.
+    pub fn canonical_manga_id_in(&self, source: &str, title: &str, hidden: bool) -> Option<i64> {
+        let (src, ttl) = canonical_key(source, title);
+        self.all_manga()
+            .into_iter()
+            .find(|m| m.hidden == hidden && canonical_key(&m.source, &m.title) == (src.clone(), ttl.clone()))
+            .map(|m| m.id)
+    }
+
+    #[allow(dead_code)]
     pub fn upsert_manga(&self, source: &str, m: &MangaEntry) -> Result<i64> {
+        self.upsert_manga_scoped(source, m, false)
+    }
+
+    /// Partition-scoped upsert: new rows are born in the caller's partition
+    /// (main app vs Hidden section); canonical reuse never crosses partitions.
+    pub fn upsert_manga_scoped(&self, source: &str, m: &MangaEntry, hidden: bool) -> Result<i64> {
         // Reuse the canonical row when this series is already known under another key.
-        if let Some(id) = self.canonical_manga_id(source, &m.title) {
+        if let Some(id) = self.canonical_manga_id_in(source, &m.title, hidden) {
             let _ = self.0.execute(
                 "UPDATE manga SET key=?, title=?, cover=COALESCE(?,cover) WHERE id=?",
                 params![m.key, m.title, m.cover, id],
@@ -783,13 +975,29 @@ impl Db {
             }
             return Ok(id);
         }
-        Ok(self.0.query_row(
-            "INSERT INTO manga(source,key,title,cover) VALUES(?,?,?,?)
-             ON CONFLICT(source,key) DO UPDATE SET title=excluded.title, cover=COALESCE(excluded.cover,cover)
-             RETURNING id",
-            params![source, m.key, m.title, m.cover],
-            |r| r.get(0),
-        )?)
+        // (source,key) is globally unique: a row with this exact identity in
+        // the OTHER partition must never be flipped by an insert here —
+        // reuse it untouched (unreachable via the scoped UI, but safe).
+        if let Ok(existing) = self.0.query_row("SELECT id FROM manga WHERE source=? AND key=?", params![source, m.key], |r| r.get::<_, i64>(0)) {
+            return Ok(existing);
+        }
+        if hidden && self.has_hidden_column() {
+            Ok(self.0.query_row(
+                "INSERT INTO manga(source,key,title,cover,hidden) VALUES(?,?,?,?,1)
+                 ON CONFLICT(source,key) DO UPDATE SET title=excluded.title, cover=COALESCE(excluded.cover,cover)
+                 RETURNING id",
+                params![source, m.key, m.title, m.cover],
+                |r| r.get(0),
+            )?)
+        } else {
+            Ok(self.0.query_row(
+                "INSERT INTO manga(source,key,title,cover) VALUES(?,?,?,?)
+                 ON CONFLICT(source,key) DO UPDATE SET title=excluded.title, cover=COALESCE(excluded.cover,cover)
+                 RETURNING id",
+                params![source, m.key, m.title, m.cover],
+                |r| r.get(0),
+            )?)
+        }
     }
 
     pub fn update_details(&self, id: i64, m: &MangaEntry) {
@@ -825,7 +1033,7 @@ impl Db {
             // they're still on the built-in manga shelf (0): novels → "Default
             // Light Novels", anime → "Default Anime".
             if fav && self.manga_category(id) == 0 {
-                if let Some(cat) = self.default_shelf_for_kind(crate::source::kind_of(&m.source)) {
+                if let Some(cat) = self.default_shelf_for_kind_scoped(crate::source::kind_of(&m.source), m.hidden) {
                     self.set_manga_category(id, cat);
                 }
             }
@@ -1740,9 +1948,16 @@ impl Db {
     }
 
     /// Aggregate counts for the Stats page (visible library only — hidden excluded).
+    #[allow(dead_code)]
     pub fn stats(&self) -> LibStats {
-        let vis = "m.favorite=1 AND COALESCE(m.hidden,0)=0";
+        self.stats_scoped(false)
+    }
+
+    /// Partition-scoped stats: one partition's library only.
+    pub fn stats_scoped(&self, hidden: bool) -> LibStats {
+        let vis = format!("m.favorite=1 AND COALESCE(m.hidden,0)={}", hidden as i64);
         let q = |sql: &str| -> i64 { self.0.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0) };
+        let cat_expr = if self.flags().category_hidden { format!(" WHERE COALESCE(hidden,0)={}", hidden as i64) } else { String::new() };
         LibStats {
             series: q(&format!("SELECT COUNT(*) FROM manga m WHERE {vis}")),
             chapters_read: q(&format!("SELECT COUNT(*) FROM chapter c JOIN manga m ON m.id=c.manga_id WHERE {vis} AND c.read=1")),
@@ -1750,14 +1965,22 @@ impl Db {
             bookmarks: q(&format!("SELECT COUNT(*) FROM chapter c JOIN manga m ON m.id=c.manga_id WHERE {vis} AND c.bookmark=1")),
             unread: q(&format!("SELECT COUNT(*) FROM chapter c JOIN manga m ON m.id=c.manga_id WHERE {vis} AND c.read=0")),
             downloaded_chapters: 0, // filled by the app (needs the downloads folder)
-            categories: q("SELECT COUNT(*) FROM category"),
-            trackers_linked: q("SELECT COUNT(*) FROM tracker_link"),
+            categories: q(&format!("SELECT COUNT(*) FROM category{cat_expr}")),
+            trackers_linked: q(&format!("SELECT COUNT(*) FROM tracker_link t JOIN manga m ON m.id=t.manga_id WHERE {vis}")),
         }
     }
 
-    /// Recents rows: newest chapters first-seen since `since`, most recently added
-    /// series, and series with recent reading progress. Hidden series excluded.
+    /// Recents rows (main partition): newest chapters first-seen since
+    /// `since`, most recently added series, and series with recent reading
+    /// progress. Hidden series excluded.
+    #[allow(dead_code)]
     pub fn recents(&self, since: i64) -> Vec<RecentRow> {
+        self.recents_scoped(since, false)
+    }
+
+    /// Partition-scoped recents: exactly one partition's rows (main or Hidden).
+    pub fn recents_scoped(&self, since: i64, hidden: bool) -> Vec<RecentRow> {
+        let h = hidden as i64;
         let mut out: Vec<RecentRow> = vec![];
         // Only the "new chapters" query binds `since`; the others take no params
         // (rusqlite rejects extra bindings, so bind per-query).
@@ -1775,15 +1998,15 @@ impl Db {
                 }
             }
         };
-        push("SELECT m.id,m.title,m.cover,c.name,c.first_seen FROM chapter c JOIN manga m ON m.id=c.manga_id
-              WHERE m.favorite=1 AND COALESCE(m.hidden,0)=0 AND c.first_seen>? AND c.read=0
-              ORDER BY c.first_seen DESC LIMIT 50", "new", true, &mut out);
-        push("SELECT id,title,cover,('Added ' || date(added_at,'unixepoch')) ,added_at FROM manga
-              WHERE favorite=1 AND COALESCE(hidden,0)=0 AND added_at>0 ORDER BY added_at DESC LIMIT 50", "added", false, &mut out);
-        push("SELECT m.id,m.title,m.cover,c.name,c.read_at FROM chapter c JOIN manga m ON m.id=c.manga_id
-              WHERE m.favorite=1 AND COALESCE(m.hidden,0)=0 AND c.read_at>0
+        push(&format!("SELECT m.id,m.title,m.cover,c.name,c.first_seen FROM chapter c JOIN manga m ON m.id=c.manga_id
+              WHERE m.favorite=1 AND COALESCE(m.hidden,0)={h} AND c.first_seen>? AND c.read=0
+              ORDER BY c.first_seen DESC LIMIT 50"), "new", true, &mut out);
+        push(&format!("SELECT id,title,cover,('Added ' || date(added_at,'unixepoch')) ,added_at FROM manga
+              WHERE favorite=1 AND COALESCE(hidden,0)={h} AND added_at>0 ORDER BY added_at DESC LIMIT 50"), "added", false, &mut out);
+        push(&format!("SELECT m.id,m.title,m.cover,c.name,c.read_at FROM chapter c JOIN manga m ON m.id=c.manga_id
+              WHERE m.favorite=1 AND COALESCE(m.hidden,0)={h} AND c.read_at>0
               AND c.id=(SELECT id FROM chapter c2 WHERE c2.manga_id=m.id ORDER BY c2.read_at DESC LIMIT 1)
-              ORDER BY c.read_at DESC LIMIT 50", "continue", false, &mut out);
+              ORDER BY c.read_at DESC LIMIT 50"), "continue", false, &mut out);
         out.sort_by(|a, b| b.when.cmp(&a.when));
         // Entries the user dismissed from Recents stay gone until the
         // series has newer activity (a later `when` is a different row).
@@ -1808,12 +2031,20 @@ impl Db {
             .unwrap_or_default()
     }
 
+    #[allow(dead_code)]
     pub fn history(&self) -> Vec<HistoryRow> {
-        let mut st = match self.0.prepare(
+        self.history_scoped(false)
+    }
+
+    /// Partition-scoped history (recently read series of one partition).
+    pub fn history_scoped(&self, hidden: bool) -> Vec<HistoryRow> {
+        let sql = format!(
             "SELECT m.id,m.title,m.cover,c.name,c.read_at FROM chapter c JOIN manga m ON m.id=c.manga_id
-             WHERE c.read_at>0 AND COALESCE(m.hidden,0)=0 AND c.id=(SELECT id FROM chapter c2 WHERE c2.manga_id=m.id ORDER BY c2.read_at DESC LIMIT 1)
+             WHERE c.read_at>0 AND COALESCE(m.hidden,0)={} AND c.id=(SELECT id FROM chapter c2 WHERE c2.manga_id=m.id ORDER BY c2.read_at DESC LIMIT 1)
              ORDER BY c.read_at DESC LIMIT 100",
-        ) {
+            hidden as i64
+        );
+        let mut st = match self.0.prepare(&sql) {
             Ok(s) => s,
             Err(_) => return vec![],
         };
@@ -1845,26 +2076,50 @@ impl Db {
 
     /// The category id of a kind's built-in default shelf (0 for manga).
     /// Ensures the row exists; returns 0 when the category table is absent
-    /// (minimal test schemas).
+    /// (minimal test schemas). Main partition.
+    #[allow(dead_code)]
     pub fn default_shelf_for_kind(&self, kind: &str) -> Option<i64> {
+        self.default_shelf_for_kind_scoped(kind, false)
+    }
+
+    /// Partition-scoped variant: Hidden has its OWN "Default Light Novels" /
+    /// "Default Anime" rows, separate from the main app's.
+    pub fn default_shelf_for_kind_scoped(&self, kind: &str, hidden: bool) -> Option<i64> {
         if kind != "novel" && kind != "anime" {
             return Some(0);
         }
+        if hidden && !self.flags().category_hidden {
+            return None;
+        }
         let name = Self::default_shelf_name_for_kind(kind);
-        self.0
-            .query_row("SELECT id FROM category WHERE name=? COLLATE NOCASE", [name], |r| r.get::<_, i64>(0))
-            .optional()
-            .ok()
-            .flatten()
+        let sql = if self.flags().category_hidden {
+            "SELECT id FROM category WHERE name=? COLLATE NOCASE AND COALESCE(hidden,0)=?"
+        } else {
+            "SELECT id FROM category WHERE name=? COLLATE NOCASE"
+        };
+        let mut st = self.0.prepare(sql).ok()?;
+        let rows: Vec<i64> = if self.flags().category_hidden {
+            st.query_map(params![name, hidden as i64], |r| r.get::<_, i64>(0)).ok()?.filter_map(|r| r.ok()).collect()
+        } else {
+            st.query_map([name], |r| r.get::<_, i64>(0)).ok()?.filter_map(|r| r.ok()).collect()
+        };
+        rows.into_iter().next()
     }
 
-    /// Ids of the built-in kind shelves (protected from deletion).
+    /// Ids of the built-in kind shelves in BOTH partitions (protected from
+    /// deletion/rename).
     fn builtin_shelf_ids(&self) -> Vec<i64> {
-        ["novel", "anime"]
-            .iter()
-            .filter_map(|k| self.default_shelf_for_kind(k))
-            .filter(|id| *id != 0)
-            .collect()
+        let mut out = vec![];
+        for hidden in [false, true] {
+            for k in ["novel", "anime"] {
+                if let Some(id) = self.default_shelf_for_kind_scoped(k, hidden) {
+                    if id != 0 && !out.contains(&id) {
+                        out.push(id);
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Seeds the built-in novel/anime default shelves and moves any existing
@@ -1872,53 +2127,201 @@ impl Db {
     /// open; later additions are handled by `set_favorite`). Best effort —
     /// minimal test schemas without the category table are skipped.
     pub fn ensure_default_kind_shelves(&self) {
-        for kind in ["novel", "anime"] {
-            let name = Self::default_shelf_name_for_kind(kind);
-            let next = self
-                .0
-                .query_row("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM category", [], |r| r.get::<_, i64>(0))
-                .unwrap_or(0);
+        let with_hidden = self.flags().category_hidden;
+        for hidden in [false, true] {
+            for kind in ["novel", "anime"] {
+                let name = Self::default_shelf_name_for_kind(kind);
+                let next = if with_hidden {
+                    self.0
+                        .query_row("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM category WHERE COALESCE(hidden,0)=?", [hidden as i64], |r| r.get::<_, i64>(0))
+                        .unwrap_or(0)
+                } else {
+                    self.0
+                        .query_row("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM category", [], |r| r.get::<_, i64>(0))
+                        .unwrap_or(0)
+                };
+                if with_hidden {
+                    let _ = self.0.execute(
+                        "INSERT INTO category(name, sort_order, hidden) VALUES(?,?,?) ON CONFLICT(name, hidden) DO NOTHING",
+                        params![name, next, hidden as i64],
+                    );
+                } else {
+                    let _ = self.0.execute(
+                        "INSERT INTO category(name, sort_order) VALUES(?,?) ON CONFLICT(name) DO NOTHING",
+                        params![name, next],
+                    );
+                }
+            }
+        }
+        for hidden in [false, true] {
+            let (Some(novel_id), Some(anime_id)) = (
+                self.default_shelf_for_kind_scoped("novel", hidden),
+                self.default_shelf_for_kind_scoped("anime", hidden),
+            ) else {
+                continue;
+            };
+            let h = hidden as i64;
             let _ = self.0.execute(
-                "INSERT INTO category(name, sort_order) VALUES(?,?) ON CONFLICT(name) DO NOTHING",
-                params![name, next],
+                "UPDATE manga SET category_id=? WHERE category_id=0 AND COALESCE(hidden,0)=? AND source LIKE 'lnreader:%'",
+                params![novel_id, h],
+            );
+            let _ = self.0.execute(
+                "UPDATE manga SET category_id=? WHERE category_id=0 AND COALESCE(hidden,0)=? AND source LIKE 'anime:%'",
+                params![anime_id, h],
             );
         }
-        let Some(novel_id) = self.default_shelf_for_kind("novel") else { return };
-        let Some(anime_id) = self.default_shelf_for_kind("anime") else { return };
-        let _ = self.0.execute(
-            "UPDATE manga SET category_id=? WHERE category_id=0 AND source LIKE 'lnreader:%'",
-            [novel_id],
-        );
-        let _ = self.0.execute(
-            "UPDATE manga SET category_id=? WHERE category_id=0 AND source LIKE 'anime:%'",
-            [anime_id],
-        );
+    }
+
+    /// One category row by id (either partition), tolerant of schemas
+    /// without the `hidden` column (reads as main).
+    pub fn category_by_id(&self, id: i64) -> Option<Category> {
+        let expr = if self.flags().category_hidden { "COALESCE(hidden,0)" } else { "0" };
+        let sql = format!("SELECT id,name,sort_order,{expr} FROM category WHERE id=?");
+        self.0
+            .query_row(&sql, [id], |r| Ok(Category { id: r.get(0)?, name: r.get(1)?, sort_order: r.get(2)?, hidden: r.get::<_, i64>(3).unwrap_or(0) != 0 }))
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// Hidden series created before partitions existed may still point at
+    /// main-partition shelves. Re-point each at the Hidden shelf of the same
+    /// name (created on demand), else its kind's Hidden default. Idempotent:
+    /// after repair their rows already point at Hidden shelves.
+    pub fn repair_hidden_categories(&self) {
+        if !self.flags().category_hidden || !self.has_hidden_column() {
+            return;
+        }
+        for m in self.all_manga() {
+            if !m.hidden {
+                continue;
+            }
+            let cur = self.manga_category(m.id);
+            if cur == 0 {
+                continue;
+            }
+            match self.category_by_id(cur) {
+                Some(c) if c.hidden => {}
+                Some(c) => {
+                    let target = self
+                        .find_or_create_category(&c.name, true)
+                        .unwrap_or_else(|_| self.default_shelf_for_kind_scoped(crate::source::kind_of(&m.source), true).unwrap_or(0));
+                    self.set_manga_category(m.id, target);
+                }
+                None => {
+                    let target = self.default_shelf_for_kind_scoped(crate::source::kind_of(&m.source), true).unwrap_or(0);
+                    self.set_manga_category(m.id, target);
+                }
+            }
+        }
+    }
+
+    /// The shelf a series lands on when it moves to the other partition:
+    /// same-named shelf in the target partition (created on demand), else
+    /// the kind's default shelf there. Shelf 0 ("Default comics") maps to
+    /// the kind default of the target partition.
+    pub fn partition_category_for(&self, manga_id: i64, to_hidden: bool) -> i64 {
+        let kind = self.manga(manga_id).map(|m| crate::source::kind_of(&m.source).to_string()).unwrap_or_else(|| "manga".into());
+        let fallback = || self.default_shelf_for_kind_scoped(&kind, to_hidden).unwrap_or(0);
+        let cur = self.manga_category(manga_id);
+        if cur == 0 {
+            return fallback();
+        }
+        match self.category_by_id(cur) {
+            Some(c) if c.hidden == to_hidden => cur,
+            Some(c) => self.find_or_create_category(&c.name, to_hidden).unwrap_or_else(|_| fallback()),
+            None => fallback(),
+        }
+    }
+
+    /// Moves a series row to a partition with a new shelf (folder moves are
+    /// the caller's job — see the `set_hidden` command).
+    pub fn move_to_partition(&self, manga_id: i64, hidden: bool, category_id: i64) {
+        if self.has_hidden_column() {
+            let _ = self.0.execute(
+                "UPDATE manga SET hidden=?, category_id=? WHERE id=?",
+                params![hidden as i64, category_id, manga_id],
+            );
+        } else {
+            let _ = self.0.execute("UPDATE manga SET category_id=? WHERE id=?", params![category_id, manga_id]);
+        }
     }
     /// Creates a user category. Returns Err on a blank/duplicate name.
+    #[allow(dead_code)]
     pub fn create_category(&self, name: &str) -> Result<i64> {
+        self.create_category_scoped(name, false)
+    }
+
+    /// Partition-scoped create: the same name may exist once per partition.
+    pub fn create_category_scoped(&self, name: &str, hidden: bool) -> Result<i64> {
         let name = normalize_category_name(name)?;
-        let next = self
-            .0
-            .query_row("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM category", [], |r| r.get::<_, i64>(0))
-            .unwrap_or(0);
-        Ok(self
-            .0
-            .query_row(
+        let with_hidden = self.flags().category_hidden;
+        let next = if with_hidden {
+            self.0
+                .query_row("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM category WHERE COALESCE(hidden,0)=?", [hidden as i64], |r| r.get::<_, i64>(0))
+                .unwrap_or(0)
+        } else {
+            self.0
+                .query_row("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM category", [], |r| r.get::<_, i64>(0))
+                .unwrap_or(0)
+        };
+        let row = if with_hidden {
+            self.0.query_row(
+                "INSERT INTO category(name, sort_order, hidden) VALUES(?,?,?) RETURNING id",
+                params![name, next, hidden as i64],
+                |r| r.get(0),
+            )
+        } else {
+            self.0.query_row(
                 "INSERT INTO category(name, sort_order) VALUES(?,?) RETURNING id",
                 params![name, next],
                 |r| r.get(0),
             )
-            .map_err(|e| anyhow::anyhow!("category \"{name}\" already exists or could not be created: {e}"))?)
+        };
+        row.map_err(|e| anyhow::anyhow!("category \"{name}\" already exists or could not be created: {e}"))
     }
 
+    /// Finds a shelf by (case-insensitive) name in one partition, creating
+    /// it when missing. Used when a series moves partitions and its shelf
+    /// name must be mirrored there.
+    pub fn find_or_create_category(&self, name: &str, hidden: bool) -> Result<i64> {
+        let with_hidden = self.flags().category_hidden;
+        let lookup = |db: &Db| -> Result<i64> {
+            if with_hidden {
+                Ok(db.0.query_row(
+                    "SELECT id FROM category WHERE name=? COLLATE NOCASE AND COALESCE(hidden,0)=?",
+                    params![name, hidden as i64],
+                    |r| r.get::<_, i64>(0),
+                )?)
+            } else {
+                Ok(db.0.query_row("SELECT id FROM category WHERE name=? COLLATE NOCASE", [name], |r| r.get::<_, i64>(0))?)
+            }
+        };
+        if let Ok(id) = lookup(self) {
+            return Ok(id);
+        }
+        match self.create_category_scoped(name, hidden) {
+            Ok(id) => Ok(id),
+            Err(_) => lookup(self),
+        }
+    }
+
+    /// Every shelf in both partitions (backup/misc), ordered for display.
     pub fn categories(&self) -> Vec<Category> {
-        let mut st = match self.0.prepare("SELECT id,name,sort_order FROM category ORDER BY sort_order ASC, id ASC") {
+        let expr = if self.flags().category_hidden { "COALESCE(hidden,0)" } else { "0" };
+        let sql = format!("SELECT id,name,sort_order,{expr} FROM category ORDER BY sort_order ASC, id ASC");
+        let mut st = match self.0.prepare(&sql) {
             Ok(s) => s,
             Err(_) => return vec![],
         };
-        st.query_map([], |r| Ok(Category { id: r.get(0)?, name: r.get(1)?, sort_order: r.get(2)? }))
+        st.query_map([], |r| Ok(Category { id: r.get(0)?, name: r.get(1)?, sort_order: r.get(2)?, hidden: r.get::<_, i64>(3).unwrap_or(0) != 0 }))
             .map(|it| it.filter_map(|x| x.ok()).collect())
             .unwrap_or_default()
+    }
+
+    /// Shelves of ONE partition (main app or Hidden section), display order.
+    pub fn categories_in(&self, hidden: bool) -> Vec<Category> {
+        self.categories().into_iter().filter(|c| c.hidden == hidden).collect()
     }
 
     pub fn rename_category(&self, id: i64, name: &str) -> Result<()> {
@@ -1937,11 +2340,14 @@ impl Db {
         if self.builtin_shelf_ids().contains(&id) {
             return;
         }
+        // Fall back to the deleted shelf's OWN partition defaults (a Hidden
+        // shelf's series land on Hidden kind defaults, never main ones).
+        let partition_hidden = self.category_by_id(id).map(|c| c.hidden).unwrap_or(false);
         if let Ok(tx) = self.0.unchecked_transaction() {
             // Fall back per-kind: novels → "Default Light Novels", anime →
             // "Default Anime", manga → shelf 0 ("Default comics").
-            let novel_id = self.default_shelf_for_kind("novel").unwrap_or(0);
-            let anime_id = self.default_shelf_for_kind("anime").unwrap_or(0);
+            let novel_id = self.default_shelf_for_kind_scoped("novel", partition_hidden).unwrap_or(0);
+            let anime_id = self.default_shelf_for_kind_scoped("anime", partition_hidden).unwrap_or(0);
             let _ = tx.execute(
                 "UPDATE manga SET category_id=CASE WHEN source LIKE 'lnreader:%' THEN ? WHEN source LIKE 'anime:%' THEN ? ELSE 0 END WHERE category_id=?",
                 params![novel_id, anime_id, id],
@@ -1952,9 +2358,11 @@ impl Db {
         }
     }
 
-    /// Moves a category in shelf order. Display only — it never changes a series' contents.
+    /// Moves a category in shelf order (within its own partition). Display
+    /// only — it never changes a series' contents.
     pub fn move_category(&self, id: i64, delta: i64) {
-        let list = self.categories();
+        let partition_hidden = self.category_by_id(id).map(|c| c.hidden).unwrap_or(false);
+        let list = self.categories_in(partition_hidden);
         let Some(pos) = list.iter().position(|c| c.id == id) else { return };
         let target = (pos as i64 + delta).clamp(0, list.len() as i64 - 1) as usize;
         if pos == target {
@@ -2048,20 +2456,37 @@ impl Db {
         let cat = self.manga_category(manga_id);
         let ad = self.manga_auto_download(manga_id);
         let title = old.title.clone();
+        // The destination row takes the migrating series' partition: a
+        // Hidden series stays Hidden across a source migration.
+        let hid = old.hidden as i64;
         let tx = self.0.unchecked_transaction()?;
         let target = match dest {
             Some(id) => {
-                tx.execute(
-                    "UPDATE manga SET favorite=favorite|?, category_id=?, auto_download=?, title=? WHERE id=?",
-                    params![fav as i64, cat, ad as i64, title, id],
-                )?;
+                if self.has_hidden_column() {
+                    tx.execute(
+                        "UPDATE manga SET favorite=favorite|?, category_id=?, auto_download=?, title=?, hidden=? WHERE id=?",
+                        params![fav as i64, cat, ad as i64, title, hid, id],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE manga SET favorite=favorite|?, category_id=?, auto_download=?, title=? WHERE id=?",
+                        params![fav as i64, cat, ad as i64, title, id],
+                    )?;
+                }
                 id
             }
             None => {
-                tx.execute(
-                    "INSERT INTO manga(source,key,title,cover,description,author,artist,genres,status,favorite,added_at,category_id,auto_download) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    params![new_source, new_key, old.title, old.cover, old.description, old.author, old.artist, old.genres, old.status, fav as i64, crate::db::now(), cat, ad as i64],
-                )?;
+                if self.has_hidden_column() {
+                    tx.execute(
+                        "INSERT INTO manga(source,key,title,cover,description,author,artist,genres,status,favorite,added_at,category_id,auto_download,hidden) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        params![new_source, new_key, old.title, old.cover, old.description, old.author, old.artist, old.genres, old.status, fav as i64, crate::db::now(), cat, ad as i64, hid],
+                    )?;
+                } else {
+                    tx.execute(
+                        "INSERT INTO manga(source,key,title,cover,description,author,artist,genres,status,favorite,added_at,category_id,auto_download) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        params![new_source, new_key, old.title, old.cover, old.description, old.author, old.artist, old.genres, old.status, fav as i64, crate::db::now(), cat, ad as i64],
+                    )?;
+                }
                 tx.last_insert_rowid()
             }
         };
@@ -2477,7 +2902,9 @@ mod tests {
         db.0.execute_batch("PRAGMA foreign_keys=ON;
           CREATE TABLE manga(id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, cover TEXT, description TEXT DEFAULT '', author TEXT DEFAULT '', artist TEXT DEFAULT '', genres TEXT DEFAULT '', status TEXT DEFAULT '', favorite INTEGER DEFAULT 0, added_at INTEGER DEFAULT 0, category_id INTEGER DEFAULT 0, auto_download INTEGER DEFAULT 1, hidden INTEGER DEFAULT 0, lib_order INTEGER DEFAULT 0, UNIQUE(source,key));
           CREATE TABLE chapter(id INTEGER PRIMARY KEY, manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, key TEXT NOT NULL, name TEXT NOT NULL, number REAL DEFAULT -1, scanlator TEXT DEFAULT '', date INTEGER DEFAULT 0, ord INTEGER DEFAULT 0, read INTEGER DEFAULT 0, last_page INTEGER DEFAULT 0, read_at INTEGER DEFAULT 0, bookmark INTEGER DEFAULT 0, first_seen INTEGER DEFAULT 0, UNIQUE(manga_id,key));
-          CREATE TABLE category(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, sort_order INTEGER DEFAULT 0);
+          CREATE TABLE category(id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE, sort_order INTEGER DEFAULT 0, hidden INTEGER DEFAULT 0, UNIQUE(name, hidden));
+          CREATE TABLE IF NOT EXISTS hidden_sources(source TEXT PRIMARY KEY, ext_pkg TEXT DEFAULT '');
+          CREATE TABLE IF NOT EXISTS hidden_extensions(pkg TEXT NOT NULL, kind TEXT NOT NULL, PRIMARY KEY(pkg, kind));
           CREATE TABLE settings(k TEXT PRIMARY KEY, v TEXT);
           CREATE TABLE manga_reader(manga_id INTEGER PRIMARY KEY REFERENCES manga(id) ON DELETE CASCADE, mode TEXT NOT NULL, rtl INTEGER NOT NULL, dual INTEGER NOT NULL);").unwrap();
         db
@@ -2552,7 +2979,7 @@ mod tests {
         assert_eq!(db.library().iter().filter(|m| db.manga_category(m.id) == 0).count(), 2);
 
         let id = db.create_category("  Reading  ").unwrap();
-        assert_eq!(db.categories(), vec![Category { id, name: "Reading".into(), sort_order: 0 }]);
+        assert_eq!(db.categories(), vec![Category { id, name: "Reading".into(), sort_order: 0, hidden: false }]);
         assert!(db.create_category("reading ").is_err());
         assert!(db.create_category("   ").is_err());
         assert!(db.create_category(&"x".repeat(121)).is_err());
@@ -2795,6 +3222,63 @@ mod tests {
         assert_eq!(s2.series, 1);
         assert_eq!(s2.chapters_read, 0);
         assert!(db.recents(0).iter().all(|r| r.manga_id != a));
+    }
+
+    #[test]
+    fn hidden_partition_shelves_recents_and_stats_are_separate() {
+        let db = test_db();
+        let (a, b, _) = seed_two_library_series(&db);
+        // Same shelf name may exist once per partition.
+        let main_cat = db.create_category("Reading").unwrap();
+        let hidden_cat = db.create_category_scoped("Reading", true).unwrap();
+        assert_ne!(main_cat, hidden_cat);
+        assert!(db.create_category_scoped("reading", true).is_err());
+        assert!(db.categories_in(false).iter().any(|c| c.id == main_cat && !c.hidden));
+        assert!(db.categories_in(true).iter().any(|c| c.id == hidden_cat && c.hidden));
+        // A series moves partitions shelf-by-same-name.
+        db.set_manga_category(a, main_cat);
+        let target = db.partition_category_for(a, true);
+        assert_eq!(target, hidden_cat);
+        db.move_to_partition(a, true, target);
+        let m = db.manga(a).unwrap();
+        assert!(m.hidden && db.manga_category(a) == hidden_cat);
+        // Recents + stats follow the partition.
+        db.save_chapters(a, &[ChapterEntry { key: "h1".into(), name: "hc1".into(), ..Default::default() }]).unwrap();
+        let hchs = db.chapters(a);
+        db.set_progress(hchs[0].id, 1, true);
+        assert!(db.recents_scoped(0, false).iter().all(|r| r.manga_id != a));
+        assert!(db.recents_scoped(0, true).iter().any(|r| r.manga_id == a));
+        assert!(db.history_scoped(true).iter().any(|r| r.manga_id == a));
+        assert!(db.history_scoped(false).iter().all(|r| r.manga_id != a));
+        assert_eq!(db.stats_scoped(true).series, 1);
+        assert_eq!(db.stats_scoped(false).series, 1);
+        // Deleting a Hidden shelf falls back inside Hidden (shelf 0 for manga), never to main.
+        db.delete_category(hidden_cat);
+        assert_eq!(db.manga_category(a), 0);
+        assert!(db.manga(a).unwrap().hidden);
+        // Scoped upsert inserts a NEW Hidden row instead of reusing the main
+        // canonical row for the same source+title (different source key).
+        let e = MangaEntry { key: "hk".into(), title: "Hidden Twin".into(), ..Default::default() };
+        let main_id = db.upsert_manga_scoped("s", &e, false).unwrap();
+        let e2 = MangaEntry { key: "hk2".into(), title: "Hidden Twin".into(), ..Default::default() };
+        let hid_id = db.upsert_manga_scoped("s", &e2, true).unwrap();
+        assert_ne!(main_id, hid_id);
+        assert!(!db.manga(main_id).unwrap().hidden && db.manga(hid_id).unwrap().hidden);
+        assert_eq!(db.upsert_manga_scoped("s", &e2, true).unwrap(), hid_id);
+        // Same (source,key) across partitions (different title, no Hidden
+        // twin): returns the existing row WITHOUT flipping its partition.
+        let e3 = MangaEntry { key: "hk".into(), title: "Other Title".into(), ..Default::default() };
+        assert_eq!(db.upsert_manga_scoped("s", &e3, true).unwrap(), main_id);
+        assert!(!db.manga(main_id).unwrap().hidden);
+        // Source/extension partition marks round-trip.
+        db.set_source_partition("tachidesk:1", "eu.x", true);
+        assert!(db.hidden_source_ids().contains("tachidesk:1"));
+        db.set_extension_partition("eu.x", "comics", true);
+        assert!(db.hidden_extension_pkgs("comics").contains("eu.x"));
+        db.set_extension_partition("eu.x", "comics", false);
+        assert!(db.hidden_extension_pkgs("comics").is_empty());
+        assert!(db.hidden_source_ids().is_empty());
+        let _ = b;
     }
 
     #[test]

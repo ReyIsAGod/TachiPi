@@ -56,6 +56,8 @@ fn tables(db: &Db) -> Result<Value> {
         "anime_extensions": dump_table(db, "SELECT * FROM anime_extensions ORDER BY pkg")?,
         "anime_repo_cache": dump_table(db, "SELECT * FROM anime_repo_cache ORDER BY url")?,
         "tracker_link": dump_table(db, "SELECT * FROM tracker_link ORDER BY manga_id, service")?,
+        "hidden_sources": dump_table(db, "SELECT * FROM hidden_sources ORDER BY source").unwrap_or(Value::Null),
+        "hidden_extensions": dump_table(db, "SELECT * FROM hidden_extensions ORDER BY kind, pkg").unwrap_or(Value::Null),
         "sources": dump_table(db, "SELECT * FROM sources ORDER BY id")?,
         "settings": dump_table(db, "SELECT * FROM settings ORDER BY k")?,
     }))
@@ -122,9 +124,12 @@ fn restore_tables(db: &Db, t: &Value) -> Result<Counts> {
         for r in rows {
             let name = s(r, "name");
             if name.trim().is_empty() { continue; }
-            let id = match db.create_category(&name) {
+            // Shelves are partition-scoped: a Hidden shelf restores as a
+            // Hidden shelf (same name may exist in both partitions).
+            let part_hidden = i(r, "hidden") != 0;
+            let id = match db.create_category_scoped(&name, part_hidden) {
                 Ok(id) => id,
-                Err(_) => db.categories().into_iter().find(|c| c.name.eq_ignore_ascii_case(name.trim())).map(|c| c.id).unwrap_or(0),
+                Err(_) => db.categories_in(part_hidden).into_iter().find(|c| c.name.eq_ignore_ascii_case(name.trim())).map(|c| c.id).unwrap_or(0),
             };
             if id != 0 {
                 cat_ids.insert(i(r, "id"), id);
@@ -132,11 +137,14 @@ fn restore_tables(db: &Db, t: &Value) -> Result<Counts> {
             }
         }
     }
-    let mut by_canon: HashMap<(String, String), i64> = HashMap::new();
-    let mut by_key: HashMap<(String, String), i64> = HashMap::new();
+    // Matching is partition-aware: a backup Hidden row must never merge
+    // into a main row (or vice versa).
+    let mut by_canon: HashMap<(String, String, bool), i64> = HashMap::new();
+    let mut by_key: HashMap<(String, String, bool), i64> = HashMap::new();
     for m in db.all_manga() {
-        by_canon.entry(canonical_key(&m.source, &m.title)).or_insert(m.id);
-        by_key.entry((m.source.clone(), m.key.clone())).or_insert(m.id);
+        let (src, ttl) = canonical_key(&m.source, &m.title);
+        by_canon.entry((src, ttl, m.hidden)).or_insert(m.id);
+        by_key.entry((m.source.clone(), m.key.clone(), m.hidden)).or_insert(m.id);
     }
     let mut id_map: HashMap<i64, i64> = HashMap::new();
     if let Some(rows) = t["manga"].as_array() {
@@ -147,23 +155,25 @@ fn restore_tables(db: &Db, t: &Value) -> Result<Counts> {
             if src.is_empty() || key.is_empty() || title.is_empty() { continue; }
             let cat = cat_ids.get(&i(r, "category_id")).copied().unwrap_or(0);
             let cover = r["cover"].as_str().filter(|x| !x.is_empty());
-            let live = by_key.get(&(src.clone(), key.clone())).copied()
-                .or_else(|| by_canon.get(&canonical_key(&src, &title)).copied());
+            let part_hidden = i(r, "hidden") != 0;
+            let (csrc, cttl) = canonical_key(&src, &title);
+            let live = by_key.get(&(src.clone(), key.clone(), part_hidden)).copied()
+                .or_else(|| by_canon.get(&(csrc, cttl, part_hidden)).copied());
             let id = match live {
                 Some(id) => {
                     let _ = db.0.execute(
-                        "UPDATE manga SET key=?, title=?, cover=?, description=?, author=?, artist=?, genres=?, status=?, favorite=?, added_at=?, category_id=?, auto_download=?, season_number=? WHERE id=?",
-                        rusqlite::params![key, title, cover, s(r, "description"), s(r, "author"), s(r, "artist"), s(r, "genres"), s(r, "status"), i(r, "favorite"), i(r, "added_at"), cat, i(r, "auto_download"), f(r, "season_number"), id],
+                        "UPDATE manga SET key=?, title=?, cover=?, description=?, author=?, artist=?, genres=?, status=?, favorite=?, added_at=?, category_id=?, auto_download=?, season_number=?, hidden=? WHERE id=?",
+                        rusqlite::params![key, title, cover, s(r, "description"), s(r, "author"), s(r, "artist"), s(r, "genres"), s(r, "status"), i(r, "favorite"), i(r, "added_at"), cat, i(r, "auto_download"), f(r, "season_number"), part_hidden as i64, id],
                     );
                     id
                 }
                 None => {
                     let new_id = db.0.query_row(
-                        "INSERT INTO manga(source,key,title,cover,description,author,artist,genres,status,favorite,added_at,category_id,auto_download,season_number) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
-                        rusqlite::params![src, key, title, cover, s(r, "description"), s(r, "author"), s(r, "artist"), s(r, "genres"), s(r, "status"), i(r, "favorite"), i(r, "added_at"), cat, i(r, "auto_download"), f(r, "season_number")],
+                        "INSERT INTO manga(source,key,title,cover,description,author,artist,genres,status,favorite,added_at,category_id,auto_download,season_number,hidden) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
+                        rusqlite::params![src, key, title, cover, s(r, "description"), s(r, "author"), s(r, "artist"), s(r, "genres"), s(r, "status"), i(r, "favorite"), i(r, "added_at"), cat, i(r, "auto_download"), f(r, "season_number"), part_hidden as i64],
                         |row| row.get::<_, i64>(0),
                     )?;
-                    by_key.insert((src.clone(), key.clone()), new_id);
+                    by_key.insert((src.clone(), key.clone(), part_hidden), new_id);
                     new_id
                 }
             };
@@ -287,7 +297,7 @@ pub fn restore_rest(db: &Db, t: &Value, id_map: &HashMap<i64, i64>) {
             // versa). Keep this machine's own downloads folder instead —
             // the user can repoint it in Settings after a cross-machine
             // restore, exactly as after a fresh install.
-            if !k.is_empty() && k != "dl_dir" {
+            if !k.is_empty() && k != "dl_dir" && k != "hidden_dl_dir" {
                 db.set_setting(&k, &s(r, "v"));
             }
         }
@@ -295,9 +305,26 @@ pub fn restore_rest(db: &Db, t: &Value, id_map: &HashMap<i64, i64>) {
     if let Some(rows) = t["sources"].as_array() {
         for r in rows {
             let _ = db.0.execute(
-                "INSERT INTO sources(id,name,lang) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, lang=excluded.lang",
-                rusqlite::params![s(r, "id"), s(r, "name"), s(r, "lang")],
+                "INSERT INTO sources(id,name,lang,ext_pkg) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, lang=excluded.lang, ext_pkg=excluded.ext_pkg",
+                rusqlite::params![s(r, "id"), s(r, "name"), s(r, "lang"), s(r, "ext_pkg")],
             );
+        }
+    }
+    // Hidden-partition ownership marks ride along (sources + extensions).
+    if let Some(rows) = t["hidden_sources"].as_array() {
+        for r in rows {
+            let src = s(r, "source");
+            if !src.trim().is_empty() {
+                db.set_source_partition(&src, &s(r, "ext_pkg"), true);
+            }
+        }
+    }
+    if let Some(rows) = t["hidden_extensions"].as_array() {
+        for r in rows {
+            let (pkg, kind) = (s(r, "pkg"), s(r, "kind"));
+            if !pkg.trim().is_empty() && !kind.trim().is_empty() {
+                db.set_extension_partition(&pkg, &kind, true);
+            }
         }
     }
 }
@@ -323,13 +350,18 @@ pub fn restore_backup(path: &Path) -> Result<String> {
         // rebuild from the restored state via the same matching restore_tables used
         // (two lookup maps built once — was a full all_manga() scan per row)
         let live = db.all_manga();
-        let by_key: HashMap<(String, String), i64> = live.iter().map(|x| ((x.source.clone(), x.key.clone()), x.id)).collect();
-        let by_canon: HashMap<(String, String), i64> = live.iter().map(|x| (canonical_key(&x.source, &x.title), x.id)).collect();
+        let by_key: HashMap<(String, String, bool), i64> = live.iter().map(|x| ((x.source.clone(), x.key.clone(), x.hidden), x.id)).collect();
+        let by_canon: HashMap<(String, String, bool), i64> = live.iter().map(|x| {
+            let (a, b) = canonical_key(&x.source, &x.title);
+            ((a, b, x.hidden), x.id)
+        }).collect();
         let mut m = HashMap::new();
         if let Some(rows) = t["manga"].as_array() {
             for r in rows {
-                let found = by_key.get(&(s(r, "source"), s(r, "key"))).copied()
-                    .or_else(|| by_canon.get(&canonical_key(&s(r, "source"), &s(r, "title"))).copied());
+                let part_hidden = i(r, "hidden") != 0;
+                let (csrc, cttl) = canonical_key(&s(r, "source"), &s(r, "title"));
+                let found = by_key.get(&(s(r, "source"), s(r, "key"), part_hidden)).copied()
+                    .or_else(|| by_canon.get(&(csrc, cttl, part_hidden)).copied());
                 if let Some(id) = found {
                     m.insert(i(r, "id"), id);
                 }

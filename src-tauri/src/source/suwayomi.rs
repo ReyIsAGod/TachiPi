@@ -30,6 +30,11 @@ pub struct ExtInfo {
     pub apk_url: String,
     /// Version code (`versionCodeLong`) for duplicate-safe comparisons.
     pub code_long: i64,
+    /// Server source ids (`tachidesk:<id>`) this package provides, when the
+    /// server build exposes Extension.sources — empty otherwise. This is
+    /// the only server-side pkg→sources mapping, and the Hidden partition
+    /// bookkeeping for comics extensions keys off it.
+    pub source_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -310,6 +315,30 @@ fn parse_ext(e: &Value) -> ExtInfo {
     let repo_url = e["storeIndexUrl"].as_str().filter(|s| !s.is_empty()).map(|s| s.to_string())
         .unwrap_or_else(|| jstr(&e["extensionStore"]["indexUrl"]));
     let repo_name = jstr(&e["extensionStore"]["name"]);
+    // Extension.sources { id } — present only when the query asked for it
+    // (probed below). Entries may be objects or bare ids depending on build.
+    let source_ids = e["sources"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| {
+                    // ids arrive as strings on most builds, numbers on some.
+                    let raw = s.as_str().map(|x| x.to_string())
+                        .or_else(|| s["id"].as_str().map(|x| x.to_string()))
+                        .or_else(|| s["id"].as_i64().map(|n| n.to_string()))
+                        .or_else(|| s.as_i64().map(|n| n.to_string()))?;
+                    let raw = raw.trim();
+                    if raw.is_empty() {
+                        None
+                    } else if let Some(rest) = raw.strip_prefix("tachidesk:") {
+                        Some(format!("tachidesk:{rest}"))
+                    } else {
+                        Some(format!("tachidesk:{raw}"))
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     ExtInfo {
         name: jstr(&e["name"]),
         pkg: jstr(&e["pkgName"]),
@@ -323,6 +352,7 @@ fn parse_ext(e: &Value) -> ExtInfo {
         repo_name,
         apk_url: jstr(&e["apkUrl"]),
         code_long: e["versionCodeLong"].as_i64().unwrap_or(0),
+        source_ids,
     }
 }
 
@@ -371,13 +401,35 @@ pub fn dedupe_latest_exts(list: Vec<ExtInfo>) -> Vec<ExtInfo> {
     list.into_iter().enumerate().filter(|(i, _)| keep.contains(i)).map(|(_, e)| e).collect()
 }
 
+/// Does this server build's Extension type carry per-extension `sources`
+/// (id/name/lang)? Probed once via introspection like the repo fields, so
+/// older builds simply return no mapping (callers fall back to install-time
+/// source diffs).
+fn ext_sources_supported(base: &str) -> bool {
+    use std::sync::OnceLock;
+    static OK: OnceLock<bool> = OnceLock::new();
+    *OK.get_or_init(|| {
+        let d = gql(base, "query { __type(name: \"ExtensionType\") { fields { name } } }", json!({}));
+        match d {
+            Ok(v) => v["__type"]["fields"]
+                .as_array()
+                .map(|fs| fs.iter().any(|f| f["name"] == "sources"))
+                .unwrap_or(false),
+            Err(_) => false,
+        }
+    })
+}
+
 /// Refreshes the list from the extension stores (falls back to the cached list when offline).
 pub fn list_extensions(base: &str) -> Result<Vec<ExtInfo>> {
-    let fields = if ext_repo_fields_supported(base) {
+    let mut fields = if ext_repo_fields_supported(base) {
         format!("{EXT_FIELDS} {EXT_REPO_FIELDS}")
     } else {
         EXT_FIELDS.to_string()
     };
+    if ext_sources_supported(base) {
+        fields.push_str(" sources { id }");
+    }
     let fresh = gql(base, &format!("mutation {{ fetchExtensions(input: {{}}) {{ extensions {{ {fields} }} }} }}"), json!({}));
     let list = match fresh {
         Ok(d) => d["fetchExtensions"]["extensions"].clone(),
@@ -704,11 +756,27 @@ mod tests {
         assert!(!is_transient("Anime source 7055 not found"));
     }
 
+    #[test]
+    fn parse_ext_reads_source_ids() {
+        let v = json!({
+            "name": "Site", "pkgName": "eu.test", "lang": "en", "versionName": "1.0",
+            "versionCodeLong": 5, "isInstalled": true, "contentWarning": "SAFE",
+            "sources": [{ "id": "123" }, { "id": "tachidesk:456" }, "789", { "id": 42 }, { "name": "no id" }]
+        });
+        let e = parse_ext(&v);
+        assert_eq!(e.source_ids, vec!["tachidesk:123", "tachidesk:456", "tachidesk:789", "tachidesk:42"]);
+        assert!(e.installed);
+        // No sources field (older build / unprobed query): empty, never a panic.
+        let v2 = json!({ "name": "S", "pkgName": "eu.x", "versionCodeLong": 1 });
+        assert!(parse_ext(&v2).source_ids.is_empty());
+    }
+
     fn ext(pkg: &str, code: i64, apk: &str) -> ExtInfo {
         ExtInfo {
             name: "Site".into(), pkg: pkg.into(), lang: "en".into(), version: "1".into(),
             installed: false, has_update: false, obsolete: false, nsfw: false,
             repo_url: String::new(), repo_name: String::new(), apk_url: apk.into(), code_long: code,
+            source_ids: vec![],
         }
     }
 
