@@ -5079,15 +5079,12 @@ async function renderSettings() {
         </div></div>
       <div id="set-server-body">${serverSettingsHtml(srv, s)}</div>
       <div class="section-title" id="set-sec-lightnovels" style="margin-top:26px">${icon("menuBook")} Light novels</div>
-      <p class="hint">Light-novel plugins (LNReader JavaScript) run in a small Node sidecar this app downloads and manages — nothing is bundled in the installer; click Install below to download it (~30 MB) once. Plugins are third-party code running locally; they only get network + storage access inside their own folder.</p>
       <div id="set-ln-body">${lnSettingsHtml(S.lnServer || {}, s)}</div>
       <div class="section-title" id="set-sec-anime" style="margin-top:26px">${icon("play")} Anime</div>
-      <p class="hint">Anime extensions are installed from Browse → Extensions and run on the managed extension server (the TachiPi fork, which hosts Aniyomi AnimeSource APKs). If you run your own upstream Suwayomi-Server instead, it is manga-only: installed anime sources wait (tagged “needs server”) until an anime-capable server is running. Playback uses mpv on Windows (downloaded below), AVPlayer on macOS and GStreamer on Linux (both built into the OS); ffmpeg for playback thumbnails and episode downloads is downloaded on request below; nothing video-related is bundled.</p>
       <div class="field"><label>WebView extractors</label><label class="chk"><input type="checkbox" id="set-eng-webview" ${S.engine?.webviewOn ? "checked" : ""}> Allow sources to use a WebView</label></div>
       <div id="set-player-body">${playerSettingsHtml(S.player || {})}</div>
       <div class="section-title" style="margin-top:26px">Extension repositories
         <button class="btn small ghost" id="set-repos-toggle" aria-expanded="false">Show</button></div>
-      <p class="hint">Where extensions come from, per kind. Removing a repository also removes its extensions from the list. Added repositories are on by default.</p>
       <div id="set-repos-wrap" hidden>
         <div id="set-repos-spin" style="padding:14px"><span class="spinner"></span></div>
         <div class="field" style="margin-top:12px"><label>Comics</label></div>
@@ -5103,11 +5100,9 @@ async function renderSettings() {
       <div class="field"><label style="min-width:auto">Index URL (light novels)</label>
         <input type="text" id="ln-repo-url" placeholder="https://…/plugins.min.json" style="flex:1;max-width:460px">
         <button class="btn small primary" id="ln-repo-add">Add</button></div>
-      <p class="faint small" style="margin-top:6px">No repository is added by default - paste a plugin index URL above to add one. Plugins are installed from Browse → Extensions.</p>
       <div class="field"><label style="min-width:auto">Index URL (anime)</label>
         <input type="text" id="anime-repo-url" placeholder="https://…/index.min.json" style="flex:1;max-width:460px">
         <button class="btn small primary" id="anime-repo-add">Add</button></div>
-      <p class="faint small" style="margin-top:6px">No repository is added by default - add an index URL above. Only ticked (enabled) repositories serve extensions in Browse → Extensions. Community APKs are third-party code — install per-extension from Browse → Extensions.</p>
     </div>
     <div class="set-section" data-set-section="cast" id="set-sec-cast"><h2>${icon("cast")} Cast to TV</h2>
       <p class="hint">Stream this app window live to a smart TV or phone on the same network — open the cast address in any browser there, or scan the QR code. The whole app mirrors exactly as you use it here.</p>
