@@ -1223,11 +1223,18 @@ mod tests {
 
     #[test]
     fn hidden_root_is_sibling_of_downloads() {
+        // Platform-native literals only: a backslash path has no parent
+        // separator on Unix (this test runs on the Linux/macOS CI legs).
+        #[cfg(windows)]
         assert_eq!(
             hidden_root_for(Path::new(r"C:\Users\me\Documents\TachiPi\downloads")),
             PathBuf::from(r"C:\Users\me\Documents\TachiPi\hidden")
         );
+        #[cfg(unix)]
         assert_eq!(hidden_root_for(Path::new("/home/me/TachiPi/downloads")), PathBuf::from("/home/me/TachiPi/hidden"));
+        // Component-joined paths behave the same on every platform.
+        let root = PathBuf::from("base").join("TachiPi").join("downloads");
+        assert_eq!(hidden_root_for(&root), PathBuf::from("base").join("TachiPi").join("hidden"));
         assert_eq!(hidden_root_for(Path::new("downloads")), PathBuf::from("hidden"));
     }
 
