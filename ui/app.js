@@ -3020,11 +3020,10 @@ function renderManga() {
         ${(m.genres || []).length ? `<div class="genre-chips" id="genre-chips">${genreChipsHtml(m.genres, S.genresExpanded)}</div>` : ""}
         ${(m.related || []).length ? `<div class="meta-line" style="margin-top:2px"><span class="faint">Related series:</span> ${m.related.map((r) => `<button class="linkish" data-related="${esc(r)}" title="Search for this related series…">${esc(r)}</button>`).join(", ")}</div>` : ""}
         <div class="action-row">
-          ${m.hidden
-            ? `<button class="btn" id="m-fav" disabled>${icon("visibilityOff")} Hidden</button><button class="btn" id="m-unhide">${icon("visibility")} Unhide</button>`
-            : m.favorite
-              ? `<button class="btn primary" id="m-fav" title="In your library — click for shelf / remove options">${icon("star")} In library ${icon("arrowDropDown", { cls: "ic ic-sm" })}</button>`
-              : `<button class="btn primary" id="m-fav">${icon("star", { outline: true })} Add to library</button>`}
+          ${m.favorite
+            ? `<button class="btn primary" id="m-fav" title="In your ${m.hidden ? "Hidden" : ""} library - click for shelf / remove options">${icon("star")} ${m.hidden ? "In Hidden library" : "In library"} ${icon("arrowDropDown", { cls: "ic ic-sm" })}</button>`
+            : `<button class="btn primary" id="m-fav">${icon("star", { outline: true })} ${m.hidden ? "Add to Hidden library" : "Add to library"}</button>`}
+          ${m.hidden ? `<button class="btn" id="m-unhide">${icon("visibility")} Unhide</button>` : ""}
           ${unreadIdx !== undefined && unreadIdx >= 0 ? `<button class="btn" id="m-resume">${icon("play")} ${esc(resumeLabel)}</button>` : ""}
           <button class="btn" id="m-download-menu">${icon("download")} Download ${icon("arrowDropDown", { cls: "ic ic-sm" })}</button>
           ${isManga ? `<button class="btn" id="m-markall">${S.chapters.length && S.chapters.every((c) => c.read) ? "Mark all unread" : "Mark all read"}</button>` : ""}
@@ -3099,7 +3098,7 @@ function bindMangaActions(unreadIdx) {
     S.mangaLoading = false; renderManga();
   };
   const favBtn = $("#m-fav", root);
-  if (favBtn && m.favorite && !m.hidden) {
+  if (favBtn && m.favorite) {
     // In library: clicking opens a small menu instead of removing the series.
     favBtn.addEventListener("click", (e) => {
       e.stopPropagation();
