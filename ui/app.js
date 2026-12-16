@@ -5082,7 +5082,7 @@ async function renderSettings() {
       <div id="set-ln-body">${lnSettingsHtml(S.lnServer || {}, s)}</div>
       <div class="section-title" id="set-sec-anime" style="margin-top:26px">${icon("play")} Anime</div>
       <div class="field"><label>WebView extractors</label><label class="chk"><input type="checkbox" id="set-eng-webview" ${S.engine?.webviewOn ? "checked" : ""}> Allow sources to use a WebView</label></div>
-      <div id="set-player-body">${playerSettingsHtml(S.player || {})}</div>
+      <div id="set-player-body">${playerSettingsHtml(S.player || {}, !!(s.powerUserFeatures && s.detailedSettings))}</div>
       <div class="section-title" style="margin-top:26px">Extension repositories
         <button class="btn small ghost" id="set-repos-toggle" aria-expanded="false">Show</button></div>
       <div id="set-repos-wrap" hidden>
@@ -5218,6 +5218,8 @@ function settingsTailHtml(s) {
       <p class="hint">Maintenance actions: refreshing library metadata (also imports already-downloaded chapters and prunes the cover cache), managing shelves, and the cover cache.</p>
       <div class="field"><label class="chk chk-first"><input type="checkbox" id="set-power-user" ${s.powerUserFeatures ? "checked" : ""}> Power user features</label>
         <span class="faint small">Press / anywhere outside the reader to open the command bar and run actions by name. Off by default - search stays on its own keybind (Ctrl+F, remappable in Keybinds). The Hidden section is also available only with this on.</span></div>
+      ${s.powerUserFeatures ? `<div class="field"><label class="chk chk-first"><input type="checkbox" id="set-detailed" ${s.detailedSettings ? "checked" : ""}> Detailed settings</label>
+        <span class="faint small">Show detailed rows (server version, data/log paths, plugins folder, player source) in Extension servers.</span></div>` : ""}
       ${s.powerUserFeatures ? `<div class="section-title" style="margin-top:18px">${icon("visibilityOff", { outline: true })} Hidden section</div>
       <p class="hint">Hidden is a locked section with its own Library, Recents, Browse (own sources/extensions) and Downloads. Hiding a series - or moving a whole source - physically moves its download folders into the Hidden folder (Settings, Downloads) and its recents/shelf with it; nothing hidden ever shows in the main app. It locks again whenever the app closes. Settings and theme are shared with the main app. Open it from the command bar (press /, type h).</p>
       <div id="set-hidden-pin">${hiddenPinSettingsHtml(s)}</div>` : ""}
@@ -5251,6 +5253,9 @@ function settingsTailHtml(s) {
     </div>`;
 }
 function serverSettingsHtml(srv, s) {
+  // Detailed rows (version/paths/logs) only for power users who opted in
+  // via Settings -> Advanced -> Detailed settings.
+  const det = !!(s && s.powerUserFeatures && s.detailedSettings);
   const st = { notInstalled: "Not installed", installing: srv.message || "Installing…", stopped: "Stopped", starting: "Starting…", running: "Running", failed: srv.message || "Failed" }[srv.state] || srv.state || "—";
   const color = srv.state === "running" ? "var(--good)" : srv.state === "failed" ? "var(--bad)" : ["installing","starting"].includes(srv.state) ? "var(--warn)" : "var(--muted)";
   if (s.manageServer) {
@@ -5262,10 +5267,10 @@ function serverSettingsHtml(srv, s) {
         ${srv.state === "running" ? `<button class="btn small" id="set-srv-stop">Stop</button><button class="btn small" id="set-srv-restart">Restart</button>` : ""}
         ${srv.state === "failed" ? (srv.installed ? `<button class="btn small" id="set-srv-start">Start</button>` : `<button class="btn small primary" id="set-srv-install">Download and set up</button>`) : ""}
       </div>
-      <div class="field"><label>Server version</label><span>${esc(srv.installedVersion || srv.pinnedVersion || "—")}${srv.pinnedVersion ? ` <span class="faint">(pinned ${esc(srv.pinnedVersion)})</span>` : ""}</span></div>
+      ${det ? `<div class="field"><label>Server version</label><span>${esc(srv.installedVersion || srv.pinnedVersion || "-")}${srv.pinnedVersion ? ` <span class="faint">(pinned ${esc(srv.pinnedVersion)})</span>` : ""}</span></div>` : ""}
       ${srv.updateAvailable ? `<div class="banner warn"><div class="grow"><strong>A newer server build is pinned.</strong><div class="subtitle">Updating replaces only the server files; your server data is kept.</div></div><button class="btn small primary" id="set-srv-update">Update server</button></div>` : ""}
-      <div class="field"><label>Server data</label><span class="code">${esc(srv.dataDir || "")}</span></div>
-      <div class="field"><label>Log file</label><span class="code">${esc(srv.logPath || "")}</span></div>`;
+      ${det ? `<div class="field"><label>Server data</label><span class="code">${esc(srv.dataDir || "")}</span></div>` : ""}
+      ${det ? `<div class="field"><label>Log file</label><span class="code">${esc(srv.logPath || "")}</span></div>` : ""}`;
   }
   return `<div class="field"><label>Server URL</label>
     <input type="text" id="set-server-url" value="${esc(s.server || "http://127.0.0.1:4567")}" style="flex:1;max-width:380px">
@@ -5384,6 +5389,7 @@ function renderCastDevices(root) {
   });
 }
 function lnSettingsHtml(ln, s) {
+  const det = !!(s && s.powerUserFeatures && s.detailedSettings);
   const st = { notInstalled: "Not installed", installing: ln.message || "Installing…", stopped: "Stopped", starting: "Starting…", running: "Running", failed: ln.message || "Failed" }[ln.state] || ln.state || "—";
   const color = ln.state === "running" ? "var(--good)" : ln.state === "failed" ? "var(--bad)" : ["installing", "starting"].includes(ln.state) ? "var(--warn)" : "var(--muted)";
   return `<div class="field"><label>Status</label><span style="color:${color}">${esc(st)}</span>
@@ -5394,11 +5400,11 @@ function lnSettingsHtml(ln, s) {
       ${ln.state === "running" ? `<button class="btn small" id="set-ln-stop">Stop</button><button class="btn small" id="set-ln-restart">Restart</button>` : ""}
       ${ln.state === "failed" ? (ln.installed ? `<button class="btn small" id="set-ln-start">Start</button>` : `<button class="btn primary small" id="set-ln-install">${icon("download")} Download and set up (about 30 MB)</button>`) : ""}
     </div>
-    <div class="field"><label>Plugins folder</label><span class="code">${esc(ln.pluginsDir || "")}</span></div>
-    <div class="field"><label>Log file</label><span class="code">${esc(ln.logPath || "")}</span></div>`;
+    ${det ? `<div class="field"><label>Plugins folder</label><span class="code">${esc(ln.pluginsDir || "")}</span></div>` : ""}
+    ${det ? `<div class="field"><label>Log file</label><span class="code">${esc(ln.logPath || "")}</span></div>` : ""}`;
 }
 
-function playerSettingsHtml(pl) {
+function playerSettingsHtml(pl, det) {
   const st = { notInstalled: "Not installed", installing: pl.message || "Installing…", ready: "Installed", failed: pl.message || "Failed" }[pl.state] || pl.state || "—";
   const color = pl.state === "ready" ? "var(--good)" : pl.state === "failed" ? "var(--bad)" : pl.state === "installing" ? "var(--warn)" : "var(--muted)";
   const backend = pl.backend || "mpv";
@@ -5430,12 +5436,12 @@ function playerSettingsHtml(pl) {
   }
   return `<div class="field"><label>Player</label><span style="color:${color}">${esc(st)}</span>
       ${pl.state === "installing" ? `<div class="progress" style="flex:1;max-width:300px"><div style="width:${Math.round((pl.frac || 0) * 100)}%\"></div></div>` : ""}</div>
-    <div class="field"><label>Source</label><span class="faint small code">${esc(source)}</span></div>
+    ${det ? `<div class="field"><label>Source</label><span class="faint small code">${esc(source)}</span></div>` : ""}
     <div class="field"><label></label>
       ${btnHtml}
       ${pl.state === "installing" ? `<span class="faint small">${webvideo ? "Downloading ffmpeg…" : "Downloading mpv + ffmpeg…"}</span>` : ""}
     </div>
-    <div class="field"><label>Log file</label><span class="code">${esc(pl.logPath || "")}</span></div>`;
+    ${det ? `<div class="field"><label>Log file</label><span class="code">${esc(pl.logPath || "")}</span></div>` : ""}`;
 }
 function lnReposHtml() {
   const rows = dedupeRepos(S.lnRepos).map((r) => `
@@ -6282,6 +6288,13 @@ function bindSettingsTail(root, set) {
     await renderSettings();
     scrollToSettingsSection($("#view-settings"), "advanced");
   });
+  $("#set-detailed", root)?.addEventListener("change", async (e) => {
+    const on = e.target.checked;
+    await set("detailed_settings", on ? "1" : "0");
+    if (S.settings) S.settings.detailedSettings = on;
+    await renderSettings();
+    scrollToSettingsSection($("#view-settings"), "advanced");
+  });
   $("#set-lib-meta", root)?.addEventListener("click", async (e) => {
     const btn = e.currentTarget;
     btn.disabled = true; btn.textContent = "Refreshing…";
@@ -6538,7 +6551,7 @@ async function boot() {
     lastPlSig = sig;
     const setBody = $("#set-player-body");
     if (setBody) {
-      setBody.innerHTML = playerSettingsHtml(v || {});
+      setBody.innerHTML = playerSettingsHtml(v || {}, !!(S.settings?.powerUserFeatures && S.settings?.detailedSettings));
       bindLnButtons($("#view-settings"));
     }
     // Player setup lives in Settings only (removed from the Extensions tab).

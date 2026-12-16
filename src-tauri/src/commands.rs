@@ -4167,6 +4167,7 @@ pub async fn get_settings(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Val
             "scheduleHours": get("schedule_hours", "0").parse::<i64>().unwrap_or(0),
             "checkUpdatesOnStart": get("check_updates_on_start", "0") == "1",
             "powerUserFeatures": get("power_user_features", "0") == "1",
+            "detailedSettings": get("detailed_settings", "0") == "1",
             "trackers": trackers,
             "hasHiddenPin": db.has_hidden_pin(),
             "coversSize": covers_size,
