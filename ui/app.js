@@ -308,7 +308,15 @@ function commandBarCommands() {
   // typing "h" or "hidden" in the command bar is the way in, so those
   // exact queries must surface it first (see applyQuery).
   const hiddenCmd = cmds.find((c) => c.id === "go-hidden");
-  if (hiddenCmd) hiddenCmd.aliases = ["h", "hidden"];
+  if (hiddenCmd) {
+    hiddenCmd.aliases = ["h", "hidden"];
+    // Already inside Hidden: "h"/"hidden" locks the section and returns
+    // to the regular view instead of re-entering it.
+    if (S.hiddenMode) {
+      hiddenCmd.label = "Lock Hidden & exit";
+      hiddenCmd.run = () => exitHiddenMode();
+    }
+  }
   return cmds;
 }
 function openCommandBar() {
@@ -1113,15 +1121,15 @@ function renderNav() {
   nav.innerHTML = "";
   const dlCount = dlJobsForMode().filter((j) => j.state === "running").length;
   // Hidden mode has its OWN fixed sidebar (Library / Recents / Browse /
-  // Downloads) — the main app's nav order/visibility settings don't apply
-  // inside the locked section. Settings is replaced by Lock & exit (see
-  // renderSideFoot); theme stays shared.
+  // Downloads), but visibility follows the shared sidebar settings: a tab
+  // hidden in Settings → Sidebar stays hidden here too. Library always
+  // remains (it's the section's landing tab).
   const tabKeys = S.hiddenMode ? ["library", "recents", "browse", "downloads"] : S.navOrder;
   for (const key of tabKeys) {
     // Settings lives at the bottom of the sidebar (see renderSideFoot), and
     // Hidden has no sidebar entry at all — neither appears in the main list.
     if (key === "settings" || key === "hidden") continue;
-    if (!S.hiddenMode && S.navHidden.has(key)) continue;
+    if (S.navHidden.has(key) && !(S.hiddenMode && key === "library")) continue;
     const t = TABS[key];
     if (!t) continue;
     const b = document.createElement("button");
@@ -1170,27 +1178,29 @@ function renderSideFoot() {
     };
     actions.appendChild(tb);
   }
+  if (S.hiddenMode) {
+    // Lock sits BETWEEN the theme toggle and Settings (expanded: theme,
+    // lock, spacer, settings; collapsed rail: theme, lock, settings).
+    // Settings and theme stay shared/available inside Hidden.
+    const lb = document.createElement("button");
+    lb.className = "side-foot-btn";
+    lb.title = "Lock Hidden & exit to the main app";
+    lb.setAttribute("aria-label", "Lock Hidden and exit");
+    lb.innerHTML = `<span class="nav-icon">${navIcon("hidden", false)}</span>`;
+    lb.onclick = () => exitHiddenMode();
+    actions.appendChild(lb);
+  }
   const spacer = document.createElement("span");
   spacer.className = "spacer";
   actions.appendChild(spacer);
   const sb = document.createElement("button");
-  if (S.hiddenMode) {
-    // Inside Hidden there is no Settings page (settings/theme are shared
-    // with the main app): the foot button locks the section and exits.
-    sb.className = "side-foot-btn";
-    sb.title = "Lock Hidden & exit to the main app";
-    sb.setAttribute("aria-label", "Lock Hidden and exit");
-    sb.innerHTML = `<span class="nav-icon">${navIcon("hidden", false)}</span>`;
-    sb.onclick = () => exitHiddenMode();
-  } else {
-    const settingsActive = S.tab === "settings" && !S.manga && !S.reader;
-    sb.className = "side-foot-btn" + (settingsActive ? " active" : "");
-    sb.title = "Settings";
-    sb.setAttribute("aria-label", "Settings");
-    sb.dataset.tab = "settings";
-    sb.innerHTML = `<span class="nav-icon">${navIcon("settings", settingsActive)}</span>`;
-    sb.onclick = () => gotoTab("settings");
-  }
+  const settingsActive = S.tab === "settings" && !S.manga && !S.reader;
+  sb.className = "side-foot-btn" + (settingsActive ? " active" : "");
+  sb.title = "Settings";
+  sb.setAttribute("aria-label", "Settings");
+  sb.dataset.tab = "settings";
+  sb.innerHTML = `<span class="nav-icon">${navIcon("settings", settingsActive)}</span>`;
+  sb.onclick = () => gotoTab("settings");
   actions.appendChild(sb);
   foot.appendChild(actions);
   // Extension-server status (“Extensions ready”, …) sits below the icons.
@@ -1250,10 +1260,11 @@ async function exitHiddenMode() {
   refreshDownloads();
 }
 async function gotoTab(tab) {
-  // Inside Hidden, Settings/Stats don't exist (their data stays shared
-  // with / owned by the main app) — send the user to the exit button.
-  if (S.hiddenMode && (tab === "settings" || tab === "stats")) {
-    toast("Settings and Stats live in the main app — use the lock button in the sidebar foot to exit Hidden", { err: true });
+  // Inside Hidden, Stats doesn't exist (it's not one of the section's
+  // tabs) — send the user to the exit button. Settings DOES open: settings
+  // (and theme) are shared with the main app by design.
+  if (S.hiddenMode && tab === "stats") {
+    toast("Stats live in the main app — use the lock button in the sidebar foot to exit Hidden", { err: true });
     return;
   }
   S.manga = null; S.reader = null;
@@ -6383,10 +6394,10 @@ async function boot() {
     if (isTypingTarget(e)) return;
     for (const tab of KEYBIND_TAB_ORDER) {
       const action = `tab${tab[0].toUpperCase()}${tab.slice(1)}`;
-      // Hidden mode has its own fixed tabs; the main nav-hidden set and
-      // Stats don't apply there.
+      // Hidden mode has its own fixed tabs, but visibility follows the
+      // shared sidebar settings (Library always remains there).
       const tabOk = S.hiddenMode
-        ? ["library", "recents", "browse", "downloads"].includes(tab)
+        ? ["library", "recents", "browse", "downloads"].includes(tab) && (tab === "library" || !S.navHidden.has(tab))
         : !S.navHidden.has(tab);
       if (keybindMatches(e, action) && tabOk) { gotoTab(tab); return; }
     }

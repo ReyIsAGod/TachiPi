@@ -824,6 +824,10 @@ body.player-fullscreen #view-reader.player-fullscreen { inset: 0; padding: 0; }
 .cmd-item:hover, .cmd-item.active { background: var(--panel-2); border-color: var(--border); }
 .cmd-ic-wrap { display: inline-flex; flex: 0 0 auto; color: var(--muted); }
 .cmd-ic-wrap .ic, .cmd-ic-wrap .nav-svg { width: 18px; height: 18px; }
+/* Command-bar glyphs follow the theme colour in BOTH modes (without this
+   they keep the SVG default black fill and vanish on dark backgrounds;
+   light mode only worked via the [data-theme="light"] fill rules). */
+.cmd-ic-wrap svg { fill: currentColor; }
 .cmd-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cmd-hint { color: var(--faint); font-size: 12px; flex: 0 0 auto; }
 .cmd-empty { color: var(--muted); padding: 10px 4px; }
