@@ -410,7 +410,7 @@ select option { background: var(--bg-2); color: var(--text); }
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 14px 12px; }
 .card { position: relative; cursor: pointer; border-radius: var(--radius); -webkit-user-select: none; user-select: none; }
 .card .cover-wrap { position: relative; aspect-ratio: 2/3; border-radius: var(--radius); overflow: hidden;
-  background: var(--panel-2); border: 1px solid var(--border); box-shadow: 0 8px 24px rgba(0,0,0,.3); }
+  background: var(--panel-2); border: 1px solid var(--border); }
 .card img.cover { width: 100%; height: 100%; object-fit: cover; display: block; }
 .card:hover .cover-wrap { border-color: var(--accent-2); }
 .cover-fallback { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 34px; color: var(--faint); }
@@ -418,7 +418,7 @@ select option { background: var(--bg-2); color: var(--text); }
   /* Unread-count badge: follows the theme — theme-raised background with
      gold text (--gold-text tracks light/dark and the custom scheme). */
   background: var(--bg-2); color: var(--gold-text); font-size: 12px; font-weight: 800;
-  box-shadow: 0 2px 8px rgba(0,0,0,.35), inset 0 0 0 1px rgba(212,175,55,.45);
+  box-shadow: inset 0 0 0 1px rgba(212,175,55,.45);
   display: flex; align-items: center; justify-content: center; }
 .badge.lib { left: auto; right: 8px; background: #059669; font-size: 11px; }
 /* Unread count: pinned to the card's top-right, raised slightly above the
@@ -432,7 +432,7 @@ select option { background: var(--bg-2); color: var(--text); }
 .continue-btn { position: absolute; right: 8px; bottom: 8px; z-index: 3; width: 34px; height: 34px;
   border-radius: 50%; display: flex; align-items: center; justify-content: center;
   background: var(--bg); color: var(--text); border: none;
-  box-shadow: 0 2px 8px rgba(0,0,0,.35); transition: transform .12s ease, filter .15s; }
+  transition: transform .12s ease, filter .15s; }
 .card-dismiss { position: absolute; top: 6px; right: 6px; z-index: 3; width: 28px; height: 28px; display: grid; place-items: center; border-radius: 999px; border: 1px solid var(--border); background: var(--panel); color: var(--text); opacity: 0; transition: opacity .15s; cursor: pointer; }
 .card:hover .card-dismiss, .card-dismiss:focus-visible { opacity: .95; }
 .card-dismiss:hover { background: var(--panel-2); }
