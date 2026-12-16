@@ -1294,9 +1294,18 @@ pub async fn set_downloads_paused(state: State<'_, Arc<S>>, paused: bool, hidden
             j.prog.cancel.store(true, AO::SeqCst);
         }
     } else {
-        // Global unpause: per-episode resume overrides are moot now.
+        // Global unpause: per-episode resume overrides are moot now, and
+        // Resume-all also clears per-job pauses in this scope (the header
+        // button promises to resume everything paused here — including
+        // downloads paused individually).
         for j in st.dl_queue.lock().unwrap().iter_mut() {
             j.override_pause = false;
+            if !j.hidden {
+                j.user_paused = false;
+                if j.state == "paused" {
+                    j.state = "queued".into();
+                }
+            }
         }
         state::pump_downloads(st.clone());
     }

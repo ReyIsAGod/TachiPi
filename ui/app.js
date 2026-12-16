@@ -2719,7 +2719,7 @@ function downloadsBodyHtml() {
                    <div class="row-sub"><span data-dl-text>${dlJobLabel(j)}</span> <span class="faint" data-dl-speed>${esc(fmtDlSpeed(dlJobSpeed(j)))}</span></div>`
                 : j.state === "paused"
                   ? `<div class="row-sub">Paused${(j.bytesDone > 0 || j.bytesTotal > 0) ? ` · ${dlJobLabel(j)}` : ""}</div>`
-                  : `<div class="row-sub">${d.paused ? "Paused" : "Waiting…"}</div>`}
+                  : `<div class="row-sub">${j.paused ? "Paused" : "Waiting…"}</div>`}
           </div>
           ${j.state === "failed" ? `<button class="btn small" data-dl-retry="${j.id}">Retry</button>` : ""}
           ${!(j.paused ?? (j.state === "paused")) && (j.state === "running" || j.state === "queued") ? `<button class="btn small" data-dl-pause="${j.id}" title="Pause this download">${icon("pause")} Pause</button>` : ""}
@@ -2745,18 +2745,31 @@ function bindDownloadsBody(scope) {
 function renderDownloads() {
   const root = $("#view-downloads");
   const d = S.downloads;
+  // Header buttons mirror the ACTUAL job states (per-job pause/resume and
+  // the global queue pause both feed each job's effective `paused`):
+  // Pause all whenever something is downloading, Resume all whenever
+  // something is paused — both when the queue is mixed. (Previously one
+  // toggle driven by the global flag, which individual pauses never moved.)
+  const jobs = dlJobsForMode();
+  const hasDownloading = jobs.some((j) => j.state === "running" || (j.state === "queued" && !j.paused));
+  const hasPaused = jobs.some((j) => j.paused || j.state === "paused");
   root.innerHTML = `
     <div class="view-head"><h1>${S.hiddenMode ? "Hidden · Downloads" : "Downloads"}</h1>
-      <button class="btn" id="dl-pause">${icon(d.paused ? "play" : "pause")} ${d.paused ? "Resume" : "Pause"}</button>
+      ${hasDownloading ? `<button class="btn" id="dl-pause-all">${icon("pause")} Pause all</button>` : ""}
+      ${hasPaused ? `<button class="btn" id="dl-resume-all">${icon("play")} Resume all</button>` : ""}
       <button class="btn danger" id="dl-cancel-all">Cancel all</button>
       <div class="spacer"></div>
       <span class="subtitle">Saving to <span class="code">${esc(d.dlDir || "")}</span></span>
     </div>
     <div id="dl-body">${downloadsBodyHtml()}</div>`;
-  $("#dl-pause", root).onclick = async () => {
-    await invoke("set_downloads_paused", { paused: !S.downloads.paused, hiddenScope: !!S.hiddenMode });
+  $("#dl-pause-all", root)?.addEventListener("click", async () => {
+    await invoke("set_downloads_paused", { paused: true, hiddenScope: !!S.hiddenMode });
     refreshDownloads();
-  };
+  });
+  $("#dl-resume-all", root)?.addEventListener("click", async () => {
+    await invoke("set_downloads_paused", { paused: false, hiddenScope: !!S.hiddenMode });
+    refreshDownloads();
+  });
   $("#dl-cancel-all", root).onclick = async () => { await invoke("cancel_all_downloads", { hiddenScope: !!S.hiddenMode }); refreshDownloads(); };
   bindDownloadsBody(root);
 }
