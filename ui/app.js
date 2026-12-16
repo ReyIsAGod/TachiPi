@@ -265,7 +265,7 @@ async function checkForAppUpdate() {
 }
 function commandBarCommands() {
   const cmds = [
-    ...Object.entries(TABS).map(([tab, t]) => ({
+    ...Object.entries(TABS).filter(([tab]) => tab !== "hidden" || powerUserFeaturesEnabled()).map(([tab, t]) => ({
       id: `go-${tab}`, label: `Go to ${t.label}`, hint: "Navigation",
       keywords: "open switch tab screen", iconHtml: navIcon(tab, false),
       run: () => gotoTab(tab),
@@ -3051,9 +3051,9 @@ function renderManga() {
           ${unreadIdx !== undefined && unreadIdx >= 0 ? `<button class="btn" id="m-resume">${icon("play")} ${esc(resumeLabel)}</button>` : ""}
           <button class="btn" id="m-download-menu">${icon("download")} Download ${icon("arrowDropDown", { cls: "ic ic-sm" })}</button>
           ${isManga ? `<button class="btn" id="m-markall">${S.chapters.length && S.chapters.every((c) => c.read) ? "Mark all unread" : "Mark all read"}</button>` : ""}
-          ${!m.hidden ? (S.hiddenHasPin
+          ${!m.hidden && powerUserFeaturesEnabled() ? (S.hiddenHasPin
             ? `<button class="btn" id="m-hide" title="Move this series into the locked Hidden section — its downloads folder and recents move with it. It disappears from your library until you unlock Hidden.">${icon("visibilityOff", { outline: true })} Hide</button>`
-            : `<span class="btn-wrap-disabled" title="You can't hide series yet because no PIN is set. Open the Hidden tab and set one first — then this button will work."><button class="btn" id="m-hide" disabled title="You can't hide series yet because no PIN is set. Open the Hidden tab and set one first — then this button will work.">${icon("visibilityOff", { outline: true })} Hide</button></span>`) : ""}
+            : `<span class="btn-wrap-disabled" title="You can't hide series yet because no PIN is set. Turn on Power user features and set a PIN in Settings, Advanced first - then this button will work."><button class="btn" id="m-hide" disabled title="You can't hide series yet because no PIN is set. Turn on Power user features and set a PIN in Settings, Advanced first - then this button will work.">${icon("visibilityOff", { outline: true })} Hide</button></span>`) : ""}
         </div>
         <div id="m-remove-box"></div>
       </div>
@@ -4825,6 +4825,19 @@ function openMetaSearch(term, sourceId) {
 /* ---- hidden ---- */
 async function renderHidden() {
   const root = $("#view-hidden");
+  // Hidden is a power-user feature: with power user features off the
+  // section doesn't appear at all (no PIN forms, nothing to unlock).
+  if (S.settings && !powerUserFeaturesEnabled()) {
+    root.innerHTML = `
+      <div class="empty">
+        <div class="lock-icon">${navIcon("hidden", false, "ic ic-hero")}</div>
+        <h3>Hidden is a power-user feature</h3>
+        <p>Turn on <strong>Power user features</strong> in Settings, Advanced to use the Hidden section.</p>
+        <button class="btn primary" id="hd-goto-settings" style="margin-top:14px">Open Settings</button>
+      </div>`;
+    $("#hd-goto-settings", root).onclick = () => gotoTab("settings");
+    return;
+  }
   // The Hidden gate. Once unlocked, Hidden is a MODE (enterHiddenMode):
   // the regular Library / Recents / Browse / Downloads views then render
   // the Hidden partition — its own library, shelves, sources, installed
@@ -4897,7 +4910,6 @@ const SETTINGS_SECTIONS = [
   { id: "browse", label: "Browse & search" },
   { id: "sync", label: "Sync" },
   { id: "downloads", label: "Downloads" },
-  { id: "hidden", label: "Hidden section" },
   { id: "appearance", label: "Appearance" },
   { id: "reader", label: "Reader/Player defaults" },
   { id: "keybinds", label: "Keybinds" },
@@ -5138,10 +5150,6 @@ function settingsTailHtml(s) {
       <div class="field"><label class="chk chk-first"><input type="checkbox" id="set-autodl" ${s.autoDownload ? "checked" : ""}> Auto-download new episodes/chapters (all library series, except any excluded on its series page)</label></div>
       <div class="field" style="margin-left:26px"><label class="chk chk-first"><input type="checkbox" id="set-autodl-unread" ${s.autoDlUnreadOnly ? "checked" : ""} ${s.autoDownload ? "" : "disabled"}> …unread only</label></div>
     </div>
-    <div class="set-section" data-set-section="hidden" id="set-sec-hidden"><h2>${icon("visibilityOff", { outline: true })} Hidden section</h2>
-      <p class="hint">Hidden is a locked section with its own Library, Recents, Browse (own sources/extensions) and Downloads. Hiding a series — or moving a whole source — physically moves its download folders into the Hidden folder (Settings → Downloads) and its recents/shelf with it; nothing hidden ever shows in the main app. It locks again whenever the app closes. Settings and theme are shared with the main app.</p>
-      <div id="set-hidden-pin">${hiddenPinSettingsHtml(s)}</div>
-    </div>
     <div class="set-section" data-set-section="appearance" id="set-sec-appearance"><h2>${icon("palette")} Appearance</h2>
       <div class="field"><label>Colour scheme</label>
         <div class="seg" id="set-theme">
@@ -5214,7 +5222,10 @@ function settingsTailHtml(s) {
     <div class="set-section" data-set-section="advanced" id="set-sec-advanced"><h2>${icon("extension")} Advanced</h2>
       <p class="hint">Maintenance actions: refreshing library metadata (also imports already-downloaded chapters and prunes the cover cache), managing shelves, and the cover cache.</p>
       <div class="field"><label class="chk chk-first"><input type="checkbox" id="set-power-user" ${s.powerUserFeatures ? "checked" : ""}> Power user features</label>
-        <span class="faint small">Press / anywhere outside the reader to open the command bar and run actions by name. Off by default - search stays on its own keybind (Ctrl+F, remappable in Keybinds).</span></div>
+        <span class="faint small">Press / anywhere outside the reader to open the command bar and run actions by name. Off by default - search stays on its own keybind (Ctrl+F, remappable in Keybinds). The Hidden section is also available only with this on.</span></div>
+      ${s.powerUserFeatures ? `<div class="section-title" style="margin-top:18px">${icon("visibilityOff", { outline: true })} Hidden section</div>
+      <p class="hint">Hidden is a locked section with its own Library, Recents, Browse (own sources/extensions) and Downloads. Hiding a series - or moving a whole source - physically moves its download folders into the Hidden folder (Settings, Downloads) and its recents/shelf with it; nothing hidden ever shows in the main app. It locks again whenever the app closes. Settings and theme are shared with the main app. Open it from the command bar (press /, type h).</p>
+      <div id="set-hidden-pin">${hiddenPinSettingsHtml(s)}</div>` : ""}
       <div class="field"><label>Metadata</label>
         <button class="btn" id="set-lib-meta">${icon("refresh")} Refresh metadata & covers</button>
         <span id="set-import-progress" class="spin-row"></span>
@@ -6269,6 +6280,12 @@ function bindSettingsTail(root, set) {
     await set("power_user_features", on ? "1" : "0");
     if (S.settings) S.settings.powerUserFeatures = on;
     toast(on ? "Power user features on - press / for the command bar" : "Power user features off");
+    // Hidden is power-user-only: turning this off while inside Hidden
+    // locks the section and exits to the regular view.
+    if (!on && S.hiddenMode) { await exitHiddenMode(); return; }
+    // The Advanced section gains/loses its Hidden block with the toggle.
+    await renderSettings();
+    scrollToSettingsSection($("#view-settings"), "advanced");
   });
   $("#set-lib-meta", root)?.addEventListener("click", async (e) => {
     const btn = e.currentTarget;
@@ -6424,7 +6441,7 @@ async function boot() {
         e.preventDefault();
         const btn = S.manga.hidden ? $("#m-unhide") : $("#m-hide");
         if (btn && !btn.disabled) btn.click();
-        else if (!S.manga.hidden) toast("Set a PIN in the Hidden tab first — then this series can be hidden", { err: true });
+        else if (!S.manga.hidden) toast("Hiding needs Power user features on and a PIN set (Settings, Advanced)", { err: true });
         return;
       }
     }
