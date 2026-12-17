@@ -8,11 +8,11 @@ A native desktop manga, light-novel reader and anime player written in Rust for 
 
 ## Download
 
-Grab the latest installers from the [**latest release**](https://github.com/ReyIsAGod/TachiPi/releases/latest) (v3.14.15 at the time of writing; see the [releases page](https://github.com/ReyIsAGod/TachiPi/releases) for all versions):
+Grab the latest installers from the [**latest release**](https://github.com/ReyIsAGod/TachiPi/releases/latest) (v3.14.16 at the time of writing; see the [releases page](https://github.com/ReyIsAGod/TachiPi/releases) for all versions):
 
-- **Windows x64:** `TachiPi-3.14.12-windows-x64-setup.exe` (installer, with the optional first-launch Suwayomi setup) or the portable `TachiPi-3.14.12-windows-x64.zip`
-- **Linux:** `TachiPi-3.14.12-linux-x64.deb` / `TachiPi-3.14.12-linux-arm64.deb` (and the portable `.tar.gz` archives)
-- **macOS:** `TachiPi-3.14.12-macos-arm64.dmg` (Apple silicon) or `TachiPi-3.14.12-macos-x64.dmg` (Intel) — drag `TachiPi.app` to `/Applications` (the `.tar.gz` archives contain the same app, ad-hoc signed but not notarized)
+- **Windows x64:** `TachiPi-3.14.16-windows-x64-setup.exe` (installer, with the optional first-launch Suwayomi setup) or the portable `TachiPi-3.14.16-windows-x64.zip`
+- **Linux:** `TachiPi-3.14.16-linux-x64.deb` / `TachiPi-3.14.16-linux-arm64.deb` (and the portable `.tar.gz` archives)
+- **macOS:** `TachiPi-3.14.16-macos-arm64.dmg` (Apple silicon) or `TachiPi-3.14.16-macos-x64.dmg` (Intel) — drag `TachiPi.app` to `/Applications` (the `.tar.gz` archives contain the same app, ad-hoc signed but not notarized)
 
 > **Platform support note:** Windows downloads a pinned mpv + ffmpeg bundle in-app and embeds mpv in a child window (a system mpv/ffmpeg on `PATH` is also detected as a fallback). macOS plays through AVPlayer and Linux through GStreamer — the system media engines behind the webview's `<video>` element, so there is no player download on those platforms and the video is ordinary DOM (identical HTML chrome, no native controls, works the same on Wayland and X11); their in-app Install button fetches the pinned ffmpeg used for thumbnails and episode downloads. Managed downloads (Suwayomi, Syncthing, Node, ffmpeg) are SHA-256-pinned and verified on every platform.
 
@@ -97,7 +97,7 @@ Data lives in the OS data dir under `TachiPi/library.db` (unchanged from the egu
 
 ## Releases
 
-The current release is **v3.14.12**. To cut a new one, either open **Actions → Release → Run workflow** and pick a bump (patch/minor) or type an explicit version — it bumps the version in `Cargo.toml`, `Cargo.lock`, `tauri.conf.json` and `package.json`, commits, tags `vX.Y.Z`, then builds on native Windows, Linux and macOS runners (each leg runs `cargo test` and verifies the built binary before packaging) and publishes everything on one GitHub Release. Locally, `.
+The current release is **v3.14.16**. To cut a new one, either open **Actions → Release → Run workflow** and pick a bump (patch/minor) or type an explicit version — it bumps the version in `Cargo.toml`, `Cargo.lock`, `tauri.conf.json` and `package.json`, commits, tags `vX.Y.Z`, then builds on native Windows, Linux and macOS runners (each leg runs `cargo test` and verifies the built binary before packaging) and publishes everything on one GitHub Release. Locally, `.
 elease.ps1` prompts for a version number and dispatches the same workflow with it (`gh workflow run release.yml -f version=x.y.z`). Commit and push everything first — the workflow builds from the pushed `master`, and its bump commit lands there too, so pull (rebase) before your next local commit afterwards. Major releases are cut by bumping the version files directly (`src-tauri/Cargo.toml`, lockfiles, `tauri.conf.json`, `package.json`) and pushing a matching `vX.Y.Z` tag — the workflow verifies the tag matches `Cargo.toml`:
 
 - **Windows:** `TachiPi-<version>-windows-x64-setup.exe` (Inno Setup; optional “Set up Suwayomi-Server on first launch” component) and the portable `TachiPi-<version>-windows-x64.zip`.
