@@ -4075,6 +4075,10 @@ pub async fn player_layout(state: State<'_, Arc<S>>, x: f64, y: f64, w: f64, h: 
 pub async fn player_overlay_cutout(state: State<'_, Arc<S>>, rects: Vec<(f64, f64, f64, f64)>, scale: f64, visible: bool) -> CmdResult<()> {
     let st = state.inner().clone();
     let _hide_popup = visible && !rects.is_empty();
+    // `scale` only feeds the Windows/Linux hole-punching below; the
+    // macOS/standalone path (popup hide) does not need it.
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let _ = scale;
     // Windows: clip holes out of the embedded child HWNDs (must run on the
     // main thread because window regions are UI-thread state).
     #[cfg(windows)]

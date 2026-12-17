@@ -3072,8 +3072,8 @@ mod tests {
         let v = cutout_visible_rects(200, 100, &[(10, 70, 60, 20), (120, 5, 50, 30)]);
         let area: i32 = v.iter().map(|r| r.2 * r.3).sum();
         assert_eq!(area, 200 * 100 - 60 * 20 - 50 * 30);
-        for (x, y, w, h) in &v {
-            let overlaps = |hx: i32, hy: i32, hw: i32, hh: i32| x < &(hx + hw) && hx < &(x + w) && y < &(hy + hh) && hy < &(y + h);
+        for &(x, y, w, h) in &v {
+            let overlaps = |hx: i32, hy: i32, hw: i32, hh: i32| x < hx + hw && hx < x + w && y < hy + hh && hy < y + h;
             assert!(!overlaps(10, 70, 60, 20) && !overlaps(120, 5, 50, 30), "rect {x},{y},{w},{h} intersects a hole");
         }
     }
