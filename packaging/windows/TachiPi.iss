@@ -44,7 +44,10 @@ Type: files; Name: "{localappdata}\TachiPi\setup-suwayomi.flag"
 Type: files; Name: "{localappdata}\TachiPi\setup-syncthing.flag"
 
 [Run]
-Filename: "{app}\TachiPi.exe"; Description: "Launch TachiPi"; Flags: nowait postinstall skipifsilent
+; No skipifsilent: the in-app updater runs this setup /VERYSILENT, and the
+; postinstall launch is what restarts TachiPi on the new version once the
+; installer finishes (the running app is closed via Restart Manager).
+Filename: "{app}\TachiPi.exe"; Description: "Launch TachiPi"; Flags: nowait postinstall
 
 [Code]
 // GetTickCount64 is a WinAPI function, not a Pascal Script built-in (calling it

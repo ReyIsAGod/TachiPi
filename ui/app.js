@@ -245,22 +245,44 @@ function focusSearch() {
 function powerUserFeaturesEnabled() {
   return !!(S.settings && S.settings.powerUserFeatures);
 }
-/* App-update command: same check + banner as Settings -> About, shown in
-   a modal so Download & install is one click away without navigating. */
+/* App-update command: check, then install immediately (no extra click).
+   Shows progress while downloading; the backend relaunches/exits the app
+   after install where the platform supports it. */
 async function checkForAppUpdate() {
+  if (S._installingUpdate) { toast("Update is already installing\u2026"); return; }
   const back = openModal("App update", `<div id="cmd-update-host"><span class="spin-row"><span class="spinner"></span> Checking GitHub\u2026</span></div>`, [], icon("update"));
   const host = $("#cmd-update-host", back);
   try {
     const rel = await invoke("check_for_updates");
-    if (rel) {
-      S.updateAvailable = rel;
-      renderUpdateBanner(host, rel);
-    } else {
+    if (!rel) {
       S.updateAvailable = null;
       host.innerHTML = `<p class="muted">You're up to date (TachiPi ${esc(S.meta?.version || "")}).</p>`;
+      return;
     }
+    S.updateAvailable = rel;
+    const hasAsset = rel.hasAsset !== false && !!rel.assetName;
+    if (!hasAsset) {
+      // No auto-installable asset for this platform: show release notes.
+      renderUpdateBanner(host, rel);
+      return;
+    }
+    S._installingUpdate = true;
+    host.innerHTML = `<div class="banner" style="margin-top:4px"><div class="banner-ic">${icon("update")}</div>
+      <div class="grow"><strong>Installing TachiPi ${esc(rel.version)}\u2026</strong>
+      <div class="subtitle" id="updates-prog-text">Downloading the installer from GitHub\u2026</div></div></div>
+      <div id="updates-prog-wrap" style="margin-top:10px"><div class="progress" style="max-width:420px"><div id="updates-prog" style="width:0%"></div></div></div>`;
+    const msg = await invoke("download_and_install_update");
+    const txt = $("#updates-prog-text", host);
+    if (txt) txt.textContent = msg || "Installing\u2026 TachiPi will restart when the installer finishes.";
+    toast(msg || "Installing update\u2026");
+    // The backend exits/relaunches on success when it can; on fallback
+    // paths (e.g. opened DMG/.deb manually) it returns without exiting,
+    // so allow a retry.
+    S._installingUpdate = false;
   } catch (e) {
-    host.innerHTML = `<p style="color:var(--bad)">Update check failed: ${esc(e)}</p>`;
+    S._installingUpdate = false;
+    host.innerHTML = `<p style="color:var(--bad)">Update failed: ${esc(e)}</p>`;
+    toast(String(e), { err: true });
   }
 }
 function commandBarCommands() {
@@ -274,7 +296,7 @@ function commandBarCommands() {
     { id: "global-search", label: "Global search", hint: "Search all sources", keywords: "find series everywhere", iconHtml: icon("public"), run: () => openGlobalSearch("") },
     { id: "toggle-sidebar", label: S.collapsed ? "Expand sidebar" : "Collapse sidebar", hint: formatBinding(keybinds.toggleSidebar), keywords: "toggle collapse expand rail icon sidebar", iconHtml: icon("dragHandle"), run: () => setCollapsed(!S.collapsed) },
     {
-      id: "update-app", label: "Update app", hint: "Check for a new TachiPi release", keywords: "upgrade download install version release", aliases: ["u", "update"], iconHtml: icon("update"),
+      id: "update-app", label: "Update app", hint: "Check for and install a new TachiPi release", keywords: "upgrade download install version release restart", aliases: ["u", "update"], iconHtml: icon("update"),
       run: () => checkForAppUpdate(),
     },
     {
@@ -322,72 +344,50 @@ function commandBarCommands() {
 function openCommandBar() {
   if (!powerUserFeaturesEnabled()) return;
   const cmds = commandBarCommands();
-  let visible = cmds;
-  let activeIdx = 0;
-  const back = openModal("Commands", `
+  // Just a text box: no suggestions dropdown, nothing to select or
+  // navigate. Enter runs the best match for what was typed.
+  const back = openModal(null, `
     <div class="cmd-bar">
       <label class="search-box cmd-search">${icon("search")}<input type="search" id="cmd-q" placeholder="Type a command." aria-label="Command"></label>
-      <div class="cmd-list" id="cmd-list" role="listbox" aria-label="Commands"></div>
-      <p class="faint small cmd-foot">Up/Dn navigate &middot; Enter run &middot; Esc close</p>
-    </div>`, [], icon("keyboard"));
+    </div>`, []);
   const input = $("#cmd-q", back);
-  const list = $("#cmd-list", back);
   function runCommand(cmd) {
     if (!cmd) return;
     closeModal();
     Promise.resolve().then(() => cmd.run()).catch(() => {});
   }
-  function renderList() {
-    activeIdx = Math.max(0, Math.min(activeIdx, visible.length - 1));
-    list.innerHTML = visible.length ? visible.map((c, i) => `
-      <button type="button" class="cmd-item${i === activeIdx ? " active" : ""}" data-cmd="${esc(c.id)}" role="option" aria-selected="${i === activeIdx}">
-        <span class="cmd-ic-wrap">${c.iconHtml || ""}</span>
-        <span class="cmd-label">${esc(c.label)}</span>
-        <span class="cmd-hint">${esc(c.hint)}</span>
-      </button>`).join("") : `<p class="cmd-empty">No commands match.</p>`;
-    list.querySelectorAll("[data-cmd]").forEach((b) => {
-      const cmd = cmds.find((x) => x.id === b.dataset.cmd);
-      b.addEventListener("mouseenter", () => {
-        const i = visible.indexOf(cmd);
-        if (i >= 0 && i !== activeIdx) { activeIdx = i; renderList(); }
-      });
-      b.addEventListener("click", () => runCommand(cmd));
-    });
-    list.querySelector(".cmd-item.active")?.scrollIntoView({ block: "nearest" });
-  }
-  function applyQuery() {
+  // Resolve the typed text to the single best command: an exact alias
+  // ("u", "h", "c", "update", ...) wins outright; otherwise every token
+  // must word-prefix-match the command, scored by label hits first.
+  function resolveCommand() {
     const raw = input.value.trim().toLowerCase();
+    if (!raw) return null;
+    const exact = cmds.find((c) => (c.aliases || []).includes(raw));
+    if (exact) return exact;
     const toks = raw.split(/\s+/).filter(Boolean);
-    visible = !toks.length ? cmds : cmds.filter((c) => {
-      const hay = `${c.label} ${c.hint} ${c.keywords || ""} ${(c.aliases || []).join(" ")}`.toLowerCase();
-      return toks.every((t) => hay.includes(t));
-    });
-    // An exact alias match ("h"/"hidden", "c"/"close", "u"/"update")
-    // outranks the substring matches, so a bare Enter runs that command
-    // instead of some other "h"/"c"/"u" hit.
-    if (raw) {
-      const exact = visible.filter((c) => (c.aliases || []).includes(raw));
-      if (exact.length) visible = [...exact, ...visible.filter((c) => !exact.includes(c))];
+    let best = null, bestScore = 0;
+    for (const c of cmds) {
+      const labelWords = c.label.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+      const otherWords = `${c.hint} ${c.keywords || ""} ${(c.aliases || []).join(" ")}`.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+      let score = 0, ok = true;
+      for (const t of toks) {
+        if (labelWords.some((w) => w.startsWith(t))) score += 3;
+        else if (otherWords.some((w) => w.startsWith(t))) score += 1;
+        else { ok = false; break; }
+      }
+      if (ok && score > bestScore) { best = c; bestScore = score; }
     }
-    activeIdx = 0;
-    renderList();
+    return best;
   }
-  input.addEventListener("input", applyQuery);
   input.addEventListener("keydown", (e) => {
-    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    if (e.key === "Enter") {
       e.preventDefault();
-      if (!visible.length) return;
-      activeIdx = e.key === "ArrowDown" ? (activeIdx + 1) % visible.length : (activeIdx + visible.length - 1) % visible.length;
-      renderList();
-    } else if (e.key === "Enter") {
-      e.preventDefault();
-      runCommand(visible[activeIdx]);
+      runCommand(resolveCommand());
     } else if (e.key === "Escape") {
       e.preventDefault();
       closeModal();
     }
   });
-  renderList();
   input.focus();
   input.select?.();
 }
@@ -630,6 +630,10 @@ const ICON_PATHS = {
   pin: '<path d="M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7zm0 9.5c-1.38 0-2.5-1.12-2.5-2.5S10.62 6.5 12 6.5s2.5 1.12 2.5 2.5-1.12 2.5-2.5 2.5z"/>',
   play: '<path d="M8 5v14l11-7z"/>',
   pause: '<path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/>',
+  // Material volume_up (waves) / volume_off-style (speaker + slash): the
+  // mute button next to each volume slider toggles between them.
+  volumeUp: '<path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.5v8.5c1.48-1.21 2.5-2.73 2.5-4.5zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-9s-2.99-8.09-7-9z"/>',
+  volumeOff: '<path d="M3 9v6h4l5 5V4L7 9H3z"/><path d="M4.6 2.9 2.9 4.6 19.4 21.1l1.7-1.7z"/>',
   skipNext: '<path d="m6 18 8.5-6L6 6v12zM16 6v12h2V6h-2z"/>',
   skipPrevious: '<path d="M6 6h2v12H6zm3.5 6 8.5 6V6z"/>',
   fullscreen: '<path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/>',
@@ -696,26 +700,39 @@ const SORTS = [
 function toast(msg, opts = {}) {
   const root = $("#toast-root");
   // Identical toasts don't stack: watchers re-fire the same message on ticks.
-  if (!opts.undo) {
+  if (!opts.undo && !opts.actionLabel) {
     const dup = [...root.querySelectorAll(".toast")].find((t) => t._msg === String(msg) && (t.classList.contains("err") === !!opts.err));
     if (dup) return;
   }
   const el = document.createElement("div");
   el.className = "toast" + (opts.err ? " err" : "");
-  el.innerHTML = `<span>${esc(msg)}</span>`;
+  el.innerHTML = msg ? `<span>${esc(msg)}</span>` : "";
   if (opts.undo) {
     const b = document.createElement("button");
     b.className = "btn small primary"; b.innerHTML = `${icon("undo")} Undo`;
     b.onclick = () => { opts.undo(); dismiss(); };
     el.appendChild(b);
   }
+  // Action-button toast (e.g. the player's resume notice): the button
+  // runs onAction then dismisses; the close X always stays available.
+  if (opts.actionLabel) {
+    const b = document.createElement("button");
+    b.className = "btn small ghost toast-action-btn";
+    b.textContent = opts.actionLabel;
+    b.onclick = () => { opts.onAction?.(); dismiss(); };
+    el.appendChild(b);
+  }
   el._msg = String(msg);
   const x = document.createElement("button");
   x.className = "icon-btn"; x.innerHTML = icon("close"); x.setAttribute("aria-label", "Dismiss");
-  const dismiss = () => { el.classList.add("out"); setTimeout(() => el.remove(), 320); };
+  const dismiss = () => { el.classList.add("out"); setTimeout(() => { el.remove(); refreshPlayerPopupCutout(); }, 320); };
   x.onclick = dismiss;
   el.appendChild(x);
   root.appendChild(el);
+  // A toast over the (native-window) player would be painted UNDER the
+  // video surface — refreshPlayerPopupCutout clips the toast rect out
+  // of the video windows while the player is on screen.
+  refreshPlayerPopupCutout();
   setTimeout(dismiss, opts.ms || 5000);
 }
 
@@ -1116,15 +1133,27 @@ function setCollapsed(c, persist = true) {
 function dlJobsForMode() {
   return (S.downloads.jobs || []).filter((j) => !!j.hidden === !!S.hiddenMode);
 }
+/* Active (not finished/failed) job count for the Downloads nav badge:
+   EVERYTHING in the queue — running, waiting and paused — not just the
+   currently-running one (with a whole series queued the badge showed
+   "1" while dozens were queued behind it). */
+function dlActiveCount() {
+  return dlJobsForMode().filter((j) => j.state === "running" || j.state === "queued" || j.state === "paused").length;
+}
 function renderNav() {
   const nav = $("#nav");
   nav.innerHTML = "";
-  const dlCount = dlJobsForMode().filter((j) => j.state === "running").length;
-  // Hidden mode has its OWN fixed sidebar (Library / Recents / Browse /
+  const dlCount = dlActiveCount();
+  // Hidden mode has its OWN sidebar (Library / Recents / Browse /
   // Downloads), but visibility follows the shared sidebar settings: a tab
   // hidden in Settings → Sidebar stays hidden here too. Library always
   // remains (it's the section's landing tab).
-  const tabKeys = S.hiddenMode ? ["library", "recents", "browse", "downloads"] : S.navOrder;
+  // Hidden tabs follow the SHARED sidebar order (Settings → Sidebar):
+  // a hardcoded list here ignored the user's reorder, so Hidden showed
+  // a different order than the main app.
+  const hiddenTabKeys = ["library", "recents", "browse", "downloads"];
+  const orderedHidden = (S.navOrder || []).filter((k) => hiddenTabKeys.includes(k));
+  const tabKeys = S.hiddenMode ? (orderedHidden.length ? orderedHidden : hiddenTabKeys) : S.navOrder;
   for (const key of tabKeys) {
     // Settings lives at the bottom of the sidebar (see renderSideFoot), and
     // Hidden has no sidebar entry at all — neither appears in the main list.
@@ -1179,9 +1208,14 @@ function renderSideFoot() {
     actions.appendChild(tb);
   }
   if (S.hiddenMode) {
-    // Lock sits BETWEEN the theme toggle and Settings (expanded: theme,
-    // lock, spacer, settings; collapsed rail: theme, lock, settings).
+    // Lock sits CENTERED between the theme toggle and Settings
+    // (expanded: theme, spacer, lock, spacer, settings — the lock is
+    // the row's midpoint; collapsed rail: theme, lock, settings). A
+    // single spacer after the lock left it hugging the theme button.
     // Settings and theme stay shared/available inside Hidden.
+    const preSpacer = document.createElement("span");
+    preSpacer.className = "spacer";
+    actions.appendChild(preSpacer);
     const lb = document.createElement("button");
     lb.className = "side-foot-btn";
     lb.title = "Lock Hidden & exit to the main app";
@@ -1288,13 +1322,18 @@ function openModal(title, bodyHtml, footButtons = [], titleIcon = "") {
   closeModal();
   const back = document.createElement("div");
   back.className = "modal-backdrop"; back.id = "modal-backdrop";
-  back.innerHTML = `<div class="modal" role="dialog" aria-modal="true">
-    <div class="modal-head"><h2>${titleIcon ? `${titleIcon} ` : ""}${esc(title)}</h2><button class="icon-btn" data-close aria-label="Close">${icon("close")}</button></div>
+  // title === null renders a headless modal (no title row, no close
+  // button) — the command bar is a bare search box; Esc / backdrop
+  // click still close it.
+  back.innerHTML = `<div class="modal${title == null ? " modal-bare" : ""}" role="dialog" aria-modal="true">
+    ${title != null ? `<div class="modal-head"><h2>${titleIcon ? `${titleIcon} ` : ""}${esc(title)}</h2><button class="icon-btn" data-close aria-label="Close">${icon("close")}</button></div>` : ""}
     <div class="modal-body">${bodyHtml}</div>
     ${footButtons.length ? `<div class="modal-foot"></div>` : ""}
   </div>`;
   $("#modal-root").appendChild(back);
-  back.querySelector("[data-close]").onclick = closeModal;
+  refreshPlayerPopupCutout(); // a modal over the player must cover the video, not sit behind it
+  const closeBtn = back.querySelector("[data-close]");
+  if (closeBtn) closeBtn.onclick = closeModal;
   back.addEventListener("mousedown", (e) => { if (e.target === back) closeModal(); });
   const foot = back.querySelector(".modal-foot");
   for (const b of footButtons) {
@@ -1305,27 +1344,49 @@ function openModal(title, bodyHtml, footButtons = [], titleIcon = "") {
   }
   return back;
 }
-function closeModal() { $("#modal-backdrop")?.remove(); }
+function closeModal() { $("#modal-backdrop")?.remove(); refreshPlayerPopupCutout(); }
+let _menuAnchorEl = null;
 function openMenu(anchor, items, opts = {}) {
+  // Re-clicking the anchor that opened this menu closes it (toggle).
+  // The document mousedown closer must also leave the anchor alone
+  // (see its handler) — otherwise the mousedown closes the menu and
+  // the click immediately reopens it, so it could never be closed by
+  // clicking its own dropdown button again.
+  if (!opts.keepOpen && _menuAnchorEl && _menuAnchorEl === anchor) { closeMenu(); return; }
   closeMenu();
+  _menuAnchorEl = anchor;
   const m = document.createElement("div");
   m.className = "menu"; m.id = "ctx-menu";
   if (opts.keepOpen) m.dataset.keepOpen = "1";
   for (const it of items) {
-    if (it.sep) { m.innerHTML += `<div class="sep"></div>`; continue; }
+    // NOTE: no `m.innerHTML +=` here — re-serializing the menu would
+    // destroy the onclick handlers already assigned to earlier items
+    // (that made every item above a separator dead: "only delete works").
+    if (it.sep) { const s = document.createElement("div"); s.className = "sep"; m.appendChild(s); continue; }
     const b = document.createElement("button");
     b.className = "item" + (it.danger ? " danger" : "") + (it.selected ? " sort-selected" : "");
     if (it.keyValue) b.dataset.keyValue = it.keyValue;
     b.innerHTML = `${it.icon ? `<span class="menu-ic">${typeof it.icon === "string" && it.icon.startsWith("<svg") ? it.icon : icon(it.icon, it.outline ? { outline: true } : {})}</span>` : ""}<span>${esc(it.label)}</span>${it.trailing ? `<span class="sort-dir">${it.trailing}</span>` : ""}`;
-    b.onclick = () => { if (!opts.keepOpen) closeMenu(); it.onClick?.(); };
+    b.onclick = () => {
+      if (!opts.keepOpen) closeMenu();
+      // Menu actions must never fail silently (a rejected invoke used
+      // to read as "that menu item does nothing"): surface it.
+      try {
+        const r = it.onClick?.();
+        if (r && typeof r.catch === "function") r.catch((err) => toast(String(err), { err: true }));
+      } catch (err) { toast(String(err), { err: true }); }
+    };
     m.appendChild(b);
   }
   document.body.appendChild(m);
   const r = anchor.getBoundingClientRect();
   m.style.left = `${Math.min(r.left, innerWidth - 250)}px`;
   m.style.top = `${Math.min(r.bottom + 6, innerHeight - m.offsetHeight - 10)}px`;
+  // Paint over the native player window when a menu opens in the
+  // player (chapter ⋯ menu, dropdowns) — otherwise the video covers it.
+  refreshPlayerPopupCutout();
 }
-function closeMenu() { $("#ctx-menu")?.remove(); }
+function closeMenu() { $("#ctx-menu")?.remove(); _menuAnchorEl = null; refreshPlayerPopupCutout(); }
 /* ---- rounded dropdown buttons (app-wide) ----
    Native <select> popups are OS-rendered and cannot be given rounded corners
    in WebView2/Chromium, so every dropdown is a pill button opening the
@@ -1363,7 +1424,10 @@ function bindSelectBtn(btn, onChange) {
 }
 document.addEventListener("mousedown", (e) => {
   const m = $("#ctx-menu");
-  if (m && !m.contains(e.target)) closeMenu();
+  // Don't close on mousedown on the menu's own anchor: its click
+  // handler toggles (openMenu / select buttons), and closing here
+  // would just make the click reopen it.
+  if (m && !m.contains(e.target) && !(_menuAnchorEl && _menuAnchorEl.contains(e.target))) closeMenu();
   const cp = $("#color-pop");
   if (cp && !cp.contains(e.target) && !e.target.closest?.("[data-color-swatch]")) closeColorPop();
 });
@@ -1437,7 +1501,10 @@ const defaultShelfIdForKind = (kind) => {
 };
 function cardHtml(m, opts = {}) {
   const id = m.id ?? m.mangaId;
-  return `<div class="card" data-id="${id}" draggable="${opts.draggable ? "true" : "false"}" title="${esc(m.title)}">
+  // draggable stays false even in manual-sort mode: the reorder is
+  // pointer-driven (HTML5 drag is unreliable in WebView2, and a native
+  // drag start would swallow the pointermove stream).
+  return `<div class="card" data-id="${id}" draggable="false" title="${esc(m.title)}">
     ${m.unread > 0 ? `<span class="badge unread">${m.unread}</span>` : ""}
     <div class="cover-wrap">${coverImg(m.cover, m.title)}
       ${opts.inLibrary ? `<span class="badge lib">${icon("checkCircle")} In library</span>` : ""}
@@ -1504,6 +1571,17 @@ function bindCards(root, items, onOpen, opts = {}) {
     };
     return;
   }
+  // Draggable (manual-sort) mode: drop any delegated handlers a previous
+  // non-drag bind left on this persistent root (they would fire alongside
+  // the per-card ones below), and kill native HTML5 drag outright —
+  // the reorder below is pointer-driven (HTML5 drag never starts
+  // reliably in WebView2; see the settings sidebar drag).
+  root.onmousedown = null; root.onmouseup = null; root.onclick = null;
+  if (!root._libDragGuarded) {
+    root._libDragGuarded = true;
+    root.addEventListener("dragstart", (e) => e.preventDefault());
+  }
+  let suppressClickUntil = 0;
   root.querySelectorAll(".card").forEach((el) => {
     const id = +el.dataset.id;
     const item = byId.get(id);
@@ -1547,33 +1625,88 @@ function bindCards(root, items, onOpen, opts = {}) {
     });
     el.addEventListener("click", (e) => {
       if (e.target.closest?.("[data-continue]")) return;
+      if (Date.now() < suppressClickUntil) return; // just finished a drag
       if (!el.classList.contains("dragging")) onOpen(item, el);
     });
     if (opts.draggable) {
-      el.addEventListener("dragstart", (e) => {
-        el.classList.add("dragging");
-        e.dataTransfer.setData("text/plain", String(id));
-        e.dataTransfer.effectAllowed = "move";
+      // Pointer-event drag reorder (same approach as Settings → Sidebar):
+      // HTML5 drag-and-drop never starts reliably in WebView2, which is
+      // why library drag reorder did nothing. Press, move past a small
+      // threshold to start (the card follows the pointer), hit-test the
+      // card rects to find the insertion point, release to commit.
+      // Pointer capture keeps move/up flowing to this card off-element.
+      let pDrag = null; // { fromIdx, startX, startY, active, rects }
+      const clearDragMarks = () => root.querySelectorAll(".card").forEach((c) => c.classList.remove("drop-target"));
+      const dropIndexAt = (clientX, clientY) => {
+        const rects = pDrag.rects;
+        let insertAt = rects.length;
+        for (let idx = 0; idx < rects.length; idx++) {
+          const r = rects[idx];
+          const cy = r.top + r.height / 2, cx = r.left + r.width / 2;
+          const afterCard = clientY > cy + r.height * 0.3 || (Math.abs(clientY - cy) <= r.height * 0.3 && clientX > cx);
+          if (!afterCard) { insertAt = idx; break; }
+          insertAt = idx + 1;
+        }
+        return insertAt;
+      };
+      const markDropAt = (clientX, clientY) => {
+        const cards = [...root.querySelectorAll(".card")];
+        const insertAt = dropIndexAt(clientX, clientY);
+        clearDragMarks();
+        const target = cards[Math.min(insertAt, cards.length - 1)];
+        if (target && target !== el) target.classList.add("drop-target");
+        return insertAt;
+      };
+      el.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0) return;
+        if (e.target.closest?.("[data-continue]") || e.target.closest?.("[data-dismiss]")) return;
+        try { el.setPointerCapture(e.pointerId); } catch {}
+        pDrag = { fromIdx: items.findIndex((x) => (x.id ?? x.mangaId) === id), startX: e.clientX, startY: e.clientY, active: false, rects: null };
       });
-      el.addEventListener("dragend", () => {
+      el.addEventListener("pointermove", (e) => {
+        if (!pDrag) return;
+        const dx = e.clientX - pDrag.startX, dy = e.clientY - pDrag.startY;
+        if (!pDrag.active) {
+          if (Math.hypot(dx, dy) < 6) return;
+          pDrag.active = true;
+          pDrag.rects = [...root.querySelectorAll(".card")].map((c) => c.getBoundingClientRect());
+          el.classList.add("dragging");
+          el.style.zIndex = "6";
+        }
+        el.style.transform = `translate(${dx}px, ${dy}px)`;
+        markDropAt(e.clientX, e.clientY);
+      }, { passive: true });
+      const endDrag = async (e) => {
+        if (!pDrag) return;
+        const wasActive = pDrag.active;
+        const fromIdx = pDrag.fromIdx;
+        pDrag = null;
         el.classList.remove("dragging");
-        root.querySelectorAll(".card").forEach((c) => c.classList.remove("drop-target"));
-      });
-      el.addEventListener("dragover", (e) => {
-        e.preventDefault();
-        root.querySelectorAll(".card").forEach((c) => c.classList.toggle("drop-target", c === el));
-      });
-      el.addEventListener("drop", async (e) => {
-        e.preventDefault();
-        const fromId = +e.dataTransfer.getData("text/plain");
-        if (!fromId || fromId === id) return;
+        el.style.transform = "";
+        el.style.zIndex = "";
+        clearDragMarks();
+        if (!wasActive || fromIdx < 0) return;
+        suppressClickUntil = Date.now() + 400;
+        // Recompute with the rects snapshot from drag start.
+        const rects = [...root.querySelectorAll(".card")].map((c) => c.getBoundingClientRect());
+        pDrag = { rects };
+        const insertAt = dropIndexAt(e.clientX, e.clientY);
+        pDrag = null;
+        if (insertAt === fromIdx || insertAt === fromIdx + 1) return; // dropped back home
         const ids = items.map((x) => x.id ?? x.mangaId);
-        const from = ids.indexOf(fromId), to = ids.indexOf(id);
-        if (from < 0 || to < 0) return;
-        const [moved] = ids.splice(from, 1); ids.splice(to, 0, moved);
+        const [moved] = ids.splice(fromIdx, 1);
+        ids.splice(insertAt > fromIdx ? insertAt - 1 : insertAt, 0, moved);
         await invoke("set_library_order", { ids });
         toast("Library order updated");
         await renderLibrary();
+      };
+      el.addEventListener("pointerup", (e) => { endDrag(e); });
+      el.addEventListener("pointercancel", () => {
+        pDrag = null;
+        el.classList.remove("dragging");
+        el.style.transform = "";
+        el.style.zIndex = "";
+        clearDragMarks();
       });
     }
   });
@@ -2022,6 +2155,11 @@ async function loadSources(force = false) {
   try { S.sources = (await invoke("list_sources", { hiddenScope: !!S.hiddenMode })) || []; }
   catch { S.sources = []; }
   S.sourcesLoading = false;
+  // Remember the server state this list was fetched under: a list taken
+  // while the managed server was still starting lacks every
+  // server-backed (comics) source, and must be refetched once it runs
+  // (see renderBrowse) instead of being cached forever.
+  S._sourcesLoadedServerState = S.server?.state || null;
 }
 function persistPinnedSources() {
   invoke("set_setting", { key: "pinned_sources", value: [...S.pinnedSources].join(",") }).catch(() => {});
@@ -2059,6 +2197,9 @@ async function renderBrowse() {
     });
   }
   if (!S.sources.length && !S.sourcesLoading) await loadSources();
+  // Refetch a list cached from before the server finished starting
+  // (it has the offline anime entries but no comics sources at all).
+  if (S.sources.length && S._sourcesLoadedServerState && S._sourcesLoadedServerState !== "running" && S.server?.state === "running") await loadSources(true);
   if (S.curSource) return renderListing();
   const langs = S.browseTab === "sources" ? [...new Set(S.sources.map((s) => canonicalLang(s.lang)).filter((l) => l && l !== "all"))].sort() : [];
   const f = S.sourceFilter.trim().toLowerCase();
@@ -2668,10 +2809,10 @@ function dlJobLabel(j) {
 function updateDownloadsBadge() {
   const btn = document.querySelector('#nav [data-tab="downloads"]');
   if (!btn) return;
-  const dlCount = dlJobsForMode().filter((j) => j.state === "running").length;
+  const dlCount = dlActiveCount();
   const label = btn.querySelector(".nav-label");
   if (label) label.textContent = "Downloads" + (dlCount ? ` · ${dlCount}` : "");
-  btn.title = S.collapsed ? "Downloads" + (dlCount ? ` (${dlCount} running)` : "") : "";
+  btn.title = S.collapsed ? "Downloads" + (dlCount ? ` (${dlCount} active)` : "") : "";
 }
 /* Update the visible Downloads rows in place from S.downloads (progress bar +
    label only). Returns true when every visible row was updated in place;
@@ -2684,6 +2825,12 @@ function updateDownloadsInPlace() {
   const rows = body.querySelectorAll("[data-dl-row]");
   const modeJobs = dlJobsForMode();
   if (rows.length !== modeJobs.length) return false;
+  // A reorder (drag & drop) changes row ORDER without changing the set:
+  // the in-place patch below only updates bars/text, so bail to a full
+  // re-render whenever the DOM order no longer matches the queue order.
+  for (let i = 0; i < rows.length; i++) {
+    if (String(modeJobs[i].id) !== rows[i].dataset.dlRow) return false;
+  }
   for (const rowEl of rows) {
     const job = modeJobs.find((j) => String(j.id) === rowEl.dataset.dlRow);
     if (!job) return false;
@@ -2708,7 +2855,8 @@ function downloadsBodyHtml() {
   return jobs.length === 0
     ? `<div class="empty"><div class="big">⬇</div><h3>No active downloads</h3><p>Queue chapters from a series page.</p></div>`
     : `<div class="list">${jobs.map((j) => `
-        <div class="row${j.mangaId ? " dl-row-open" : ""}" data-dl-row="${j.id}"${j.mangaId ? ` data-dl-manga="${j.mangaId}"` : ""} title="${j.mangaId ? "Open series page" : ""}">
+        <div class="row dl-row${j.mangaId ? " dl-row-open" : ""}" data-dl-row="${j.id}"${j.mangaId ? ` data-dl-manga="${j.mangaId}"` : ""} title="${j.mangaId ? "Open series page" : ""}">
+          <span class="nav-grip dl-grip" data-dl-grip title="Drag to change priority" aria-label="Drag to reorder">${icon("dragHandle")}</span>
           <div class="row-main">
             <strong>${esc(j.mangaTitle)}</strong>
             <div class="row-sub">${esc(j.chapterName)}</div>
@@ -2734,42 +2882,159 @@ function bindDownloadsBody(scope) {
   root.querySelectorAll("[data-dl-manga]").forEach((row) =>
     row.addEventListener("click", (e) => {
       if (e.target.closest("button")) return;
+      if (Date.now() < _dlSuppressOpenUntil) return; // just finished a priority drag
       openManga(+row.dataset.dlManga);
     }));
   root.querySelectorAll("[data-dl-cancel]").forEach((b) => b.onclick = async () => { await invoke("cancel_download", { id: +b.dataset.dlCancel }); refreshDownloads(); });
   root.querySelectorAll("[data-dl-retry]").forEach((b) => b.onclick = async () => { await invoke("retry_download", { id: +b.dataset.dlRetry }); refreshDownloads(); });
   root.querySelectorAll("[data-dl-pause]").forEach((b) => b.onclick = async () => { await invoke("pause_download", { id: +b.dataset.dlPause }); refreshDownloads(); });
   root.querySelectorAll("[data-dl-resume]").forEach((b) => b.onclick = async () => { await invoke("resume_download", { id: +b.dataset.dlResume }); refreshDownloads(); });
+  bindDownloadsDrag(root);
+}
+
+/* ---- Downloads-tab priority drag & drop ----
+   Drag a row by its grip handle to reorder the queue: earlier = higher
+   priority (the pump starts queued jobs in queue order). Pointer events
+   only (HTML5 DnD is unreliable in WebView2 — same approach as the
+   library and Settings→Sidebar drags), bound ONCE on the persistent
+   #dl-body host so per-tick rebinds can't stack handlers and progress
+   re-renders mid-drag (which replace the rows) can't lose the gesture:
+   move/up listeners live on the host, and a drag whose row was replaced
+   underneath it aborts cleanly. */
+let _dlDrag = null; // { id, rowEl, startY, active, rects: [{id, top, height}] }
+let _dlSuppressOpenUntil = 0;
+function dlDragClearMarks(host) {
+  host.querySelectorAll("[data-dl-row]").forEach((r) => r.classList.remove("dl-drop-before", "dl-drop-after"));
+}
+function dlDropIndexAt(clientY, rects) {
+  let insertAt = rects.length;
+  for (let i = 0; i < rects.length; i++) {
+    if (clientY < rects[i].top + rects[i].height / 2) { insertAt = i; break; }
+    insertAt = i + 1;
+  }
+  return insertAt;
+}
+function bindDownloadsDrag(scope) {
+  const host = scope.id === "dl-body" ? scope : $("#dl-body", scope);
+  if (!host || host._dlDragBound) return;
+  host._dlDragBound = true;
+  host.addEventListener("dragstart", (e) => e.preventDefault());
+  host.addEventListener("selectstart", (e) => { if (_dlDrag && _dlDrag.active) e.preventDefault(); });
+  host.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    const grip = e.target.closest?.("[data-dl-grip]");
+    if (!grip) return; // row clicks/buttons keep their normal behaviour
+    const row = grip.closest("[data-dl-row]");
+    if (!row) return;
+    try { host.setPointerCapture(e.pointerId); } catch {}
+    _dlDrag = { id: +row.dataset.dlRow, rowEl: row, startY: e.clientY, active: false, rects: null };
+  });
+  host.addEventListener("pointermove", (e) => {
+    if (!_dlDrag) return;
+    const dy = e.clientY - _dlDrag.startY;
+    if (!_dlDrag.active) {
+      if (Math.abs(dy) < 5) return;
+      _dlDrag.active = true;
+      _dlDrag.rects = [...host.querySelectorAll("[data-dl-row]")].map((r) => {
+        const rc = r.getBoundingClientRect();
+        return { id: +r.dataset.dlRow, top: rc.top, height: rc.height };
+      });
+      _dlDrag.rowEl.classList.add("dl-dragging");
+    }
+    _dlDrag.rowEl.style.transform = `translateY(${dy}px)`;
+    const rects = _dlDrag.rects;
+    const insertAt = dlDropIndexAt(e.clientY, rects);
+    const rows = host.querySelectorAll("[data-dl-row]");
+    dlDragClearMarks(host);
+    if (insertAt < rects.length) rows[insertAt]?.classList.add("dl-drop-before");
+    else rows[rows.length - 1]?.classList.add("dl-drop-after");
+  }, { passive: true });
+  const endDrag = async (e, commit) => {
+    if (!_dlDrag) return;
+    const drag = _dlDrag;
+    _dlDrag = null;
+    drag.rowEl.classList.remove("dl-dragging");
+    drag.rowEl.style.transform = "";
+    dlDragClearMarks(host);
+    if (!commit || !drag.active) return;
+    // The row was replaced by a progress re-render mid-drag: abort
+    // rather than commit against a stale snapshot.
+    if (!drag.rowEl.isConnected) return;
+    const ids = dlJobsForMode().map((j) => j.id);
+    const fromIdx = ids.indexOf(drag.id);
+    if (fromIdx < 0) return;
+    const insertAt = dlDropIndexAt(e.clientY, drag.rects || []);
+    if (insertAt === fromIdx || insertAt === fromIdx + 1) return; // dropped back home
+    const [moved] = ids.splice(fromIdx, 1);
+    ids.splice(insertAt > fromIdx ? insertAt - 1 : insertAt, 0, moved);
+    _dlSuppressOpenUntil = Date.now() + 400;
+    try {
+      await invoke("reorder_downloads", { ids, hiddenScope: !!S.hiddenMode });
+      toast("Queue order updated — earlier downloads start first");
+    } catch (err) { toast(String(err), { err: true }); }
+    refreshDownloads();
+  };
+  host.addEventListener("pointerup", (e) => { endDrag(e, true); });
+  host.addEventListener("pointercancel", (e) => { endDrag(e, false); });
+}
+
+/* Pause-all / Resume-all visibility, exactly one rule each:
+   Pause all shows iff at least one job is actively downloading
+   (running/queued AND not effectively paused — a job the global pause
+   has cancelled but whose worker hasn't exited yet is NOT actively
+   downloading, which is why Pause all used to linger after being
+   clicked); Resume all shows iff at least one job is paused. The
+   header buttons refresh in place on every downloads tick
+   (updateDownloadsHeaderButtons) so individual pause/resume clicks
+   move them too, not just full page re-renders. */
+function dlPauseResumeVisibility(jobs) {
+  return {
+    hasDownloading: jobs.some((j) => !j.paused && (j.state === "running" || j.state === "queued")),
+    hasPaused: jobs.some((j) => j.paused || j.state === "paused"),
+  };
+}
+function dlHeaderButtonsHtml(jobs) {
+  const { hasDownloading, hasPaused } = dlPauseResumeVisibility(jobs);
+  return `${hasDownloading ? `<button class="btn" id="dl-pause-all">${icon("pause")} Pause all</button>` : ""}${hasPaused ? `<button class="btn" id="dl-resume-all">${icon("play")} Resume all</button>` : ""}`;
+}
+function bindDlHeaderButtons(scope) {
+  const pauseBtn = $("#dl-pause-all", scope);
+  if (pauseBtn) pauseBtn.onclick = async () => { await invoke("set_downloads_paused", { paused: true, hiddenScope: !!S.hiddenMode }); refreshDownloads(); };
+  const resumeBtn = $("#dl-resume-all", scope);
+  if (resumeBtn) resumeBtn.onclick = async () => { await invoke("set_downloads_paused", { paused: false, hiddenScope: !!S.hiddenMode }); refreshDownloads(); };
+}
+function updateDownloadsHeaderButtons() {
+  const host = $("#dl-header-actions");
+  if (!host) return;
+  const jobs = dlJobsForMode();
+  const countEl = $("#dl-queue-count");
+  if (countEl) {
+    const t = jobs.length ? `${jobs.length} in queue` : "";
+    if (countEl.textContent !== t) countEl.textContent = t;
+  }
+  const { hasDownloading, hasPaused } = dlPauseResumeVisibility(jobs);
+  const sig = `${hasDownloading ? 1 : 0}:${hasPaused ? 1 : 0}`;
+  if (host.dataset.sig === sig) return;
+  host.dataset.sig = sig;
+  host.innerHTML = dlHeaderButtonsHtml(jobs);
+  bindDlHeaderButtons(host);
 }
 
 function renderDownloads() {
   const root = $("#view-downloads");
   const d = S.downloads;
-  // Header buttons mirror the ACTUAL job states (per-job pause/resume and
-  // the global queue pause both feed each job's effective `paused`):
-  // Pause all whenever something is downloading, Resume all whenever
-  // something is paused — both when the queue is mixed. (Previously one
-  // toggle driven by the global flag, which individual pauses never moved.)
   const jobs = dlJobsForMode();
-  const hasDownloading = jobs.some((j) => j.state === "running" || (j.state === "queued" && !j.paused));
-  const hasPaused = jobs.some((j) => j.paused || j.state === "paused");
+  const vis = dlPauseResumeVisibility(jobs);
   root.innerHTML = `
     <div class="view-head"><h1>${S.hiddenMode ? "Hidden · Downloads" : "Downloads"}</h1>
-      ${hasDownloading ? `<button class="btn" id="dl-pause-all">${icon("pause")} Pause all</button>` : ""}
-      ${hasPaused ? `<button class="btn" id="dl-resume-all">${icon("play")} Resume all</button>` : ""}
+      <span class="subtitle" id="dl-queue-count">${jobs.length ? `${jobs.length} in queue` : ""}</span>
+      <span id="dl-header-actions" data-sig="${vis.hasDownloading ? 1 : 0}:${vis.hasPaused ? 1 : 0}">${dlHeaderButtonsHtml(jobs)}</span>
       <button class="btn danger" id="dl-cancel-all">Cancel all</button>
       <div class="spacer"></div>
       <span class="subtitle">Saving to <span class="code">${esc(d.dlDir || "")}</span></span>
     </div>
     <div id="dl-body">${downloadsBodyHtml()}</div>`;
-  $("#dl-pause-all", root)?.addEventListener("click", async () => {
-    await invoke("set_downloads_paused", { paused: true, hiddenScope: !!S.hiddenMode });
-    refreshDownloads();
-  });
-  $("#dl-resume-all", root)?.addEventListener("click", async () => {
-    await invoke("set_downloads_paused", { paused: false, hiddenScope: !!S.hiddenMode });
-    refreshDownloads();
-  });
+  bindDlHeaderButtons(root);
   $("#dl-cancel-all", root).onclick = async () => { await invoke("cancel_all_downloads", { hiddenScope: !!S.hiddenMode }); refreshDownloads(); };
   bindDownloadsBody(root);
 }
@@ -3208,16 +3473,26 @@ function bindMangaActions(unreadIdx) {
   if (unreadIdx !== undefined && unreadIdx >= 0)
     $("#m-resume", root).onclick = () => openReader(unreadIdx);
   $("#m-download-menu", root).onclick = (e) => {
+    // Anime series download EPISODES, not chapters (the menu used to say
+    // "All chapters / Next 5 unread" on anime pages too), and unwatched
+    // episodes aren't "unread" — anime gets its own wording throughout.
+    const isAnimeKind = seriesKind(m) === "anime";
+    const unit = isAnimeKind ? "episode" : "chapter";
+    const unreadWord = isAnimeKind ? "unwatched" : "unread";
     openMenu(e.currentTarget, [
-      { label: "Next unread chapter", icon: "download", onClick: () => bulkDl("next1") },
-      { label: "Next 5 unread", icon: "download", onClick: () => bulkDl("next5") },
-      { label: "Next 10 unread", icon: "download", onClick: () => bulkDl("next10") },
-      { label: "All unread", icon: "download", onClick: () => bulkDl("unread") },
+      { label: `Next ${unreadWord} ${unit}`, icon: "download", onClick: () => bulkDl("next1") },
+      { label: `Next 5 ${unreadWord} ${unit}s`, icon: "download", onClick: () => bulkDl("next5") },
+      { label: `Next 10 ${unreadWord} ${unit}s`, icon: "download", onClick: () => bulkDl("next10") },
+      { label: `All ${unreadWord} ${unit}s`, icon: "download", onClick: () => bulkDl("unread") },
       { sep: true },
-      { label: "All chapters", icon: "download", onClick: () => bulkDl("all") },
+      { label: `All ${unit}s`, icon: "download", onClick: () => bulkDl("all") },
     ]);
     async function bulkDl(mode) {
-      try { const n = await invoke("bulk_download", { mangaId: m.id, mode }); if (n > 0) toast(`Queued ${n} chapter(s)`); }
+      try {
+        const n = await invoke("bulk_download", { mangaId: m.id, mode });
+        if (n > 0) toast(`Queued ${n} ${unit}${n === 1 ? "" : "s"}`);
+        else toast(`Nothing new to download — already downloaded or queued`);
+      }
       catch (err) { toast(String(err), { err: true }); }
       refreshChapters();
     }
@@ -3431,7 +3706,13 @@ function renderChapterList() {
     const dl = e.target.closest("[data-dl]");
     if (dl) {
       (async () => {
-        try { await invoke("queue_chapter_download", { mangaId: S.manga.id, chapterId: +dl.dataset.dl }); toast("Queued"); }
+        try {
+          const n = await invoke("queue_chapter_download", { mangaId: S.manga.id, chapterId: +dl.dataset.dl });
+          // n === 0 = the chapter is already queued/on disk. Saying
+          // "Queued" anyway left users staring at an empty Downloads
+          // page wondering where their download went.
+          toast(n === 0 ? "Already downloaded or in the queue" : "Queued");
+        }
         catch (err) { toast(String(err), { err: true }); }
         refreshChapters();
       })();
@@ -3440,9 +3721,24 @@ function renderChapterList() {
     const more = e.target.closest("[data-more]");
     if (more) {
       const i = +more.dataset.more; const c = S.chapters[i];
+      // Optimistic flip + revert-on-error: these used to await the IPC
+      // and then a full get_manga reload with no error surface at all,
+      // so any failure in that chain read as "mark read/unread/bookmark
+      // do nothing" (delete — the only item that toasts — worked).
+      const readWord = seriesKind(S.manga) === "anime" ? "watched" : "read";
       const items = [
-        { label: c.read ? "Mark as unread" : "Mark as read", icon: "checkCircle", outline: c.read, onClick: async () => { await invoke("mark_chapter_read", { chapterId: c.id, read: !c.read }); refreshChapters(true); } },
-        { label: c.bookmark ? "Remove bookmark" : "Bookmark", icon: "bookmark", outline: !c.bookmark, onClick: async () => { await invoke("set_chapter_bookmark", { chapterId: c.id, bookmark: !c.bookmark }); refreshChapters(true); } },
+        { label: c.read ? `Mark as un${readWord}` : `Mark as ${readWord}`, icon: "checkCircle", outline: c.read, onClick: async () => {
+            const was = c.read; c.read = !was; renderChapterList();
+            try { await invoke("mark_chapter_read", { chapterId: c.id, read: c.read }); }
+            catch (err) { c.read = was; renderChapterList(); toast(String(err), { err: true }); return; }
+            refreshChapters(true);
+          } },
+        { label: c.bookmark ? "Remove bookmark" : "Bookmark", icon: "bookmark", outline: !c.bookmark, onClick: async () => {
+            const was = c.bookmark; c.bookmark = !was; renderChapterList();
+            try { await invoke("set_chapter_bookmark", { chapterId: c.id, bookmark: c.bookmark }); }
+            catch (err) { c.bookmark = was; renderChapterList(); toast(String(err), { err: true }); return; }
+            refreshChapters(true);
+          } },
         { label: "Mark previous as read", icon: "checkCircle", onClick: () => markPrevious(i, true) },
         { label: "Mark previous as unread", icon: "radioUnchecked", onClick: () => markPrevious(i, false) },
       ];
@@ -3546,6 +3842,11 @@ async function openPlayer(chapterIdx, pin = {}) {
     pages: [], html: null, loading: true, error: null, page: 0, startPage: 0,
     mode: "paged", rtl: false, dual: false, custom: false, lastVisible: 0, wide: new Map(), reqId: 0,
     playerState: prev && prev.idx === chapterIdx ? prev.playerState : null,
+    // Where the viewer left off when this episode was opened (seconds):
+    // the player chrome's "Resume" button seeks back here. Preserved
+    // across same-episode re-opens (quality switches keep the object).
+    resumeSecs: (prev && prev.idx === chapterIdx && prev.resumeSecs) ? prev.resumeSecs : (!ch.read && (ch.progressSecs || 0) > 10 ? ch.progressSecs : 0),
+    buffering: false,
     hosters: prev && prev.idx === chapterIdx ? prev.hosters || null : null,
     curHoster: pin.hosterName || (prev && prev.idx === chapterIdx ? prev.curHoster || null : null),
     curVideoUrl: pin.videoUrl || (prev && prev.idx === chapterIdx ? prev.curVideoUrl || null : null),
@@ -3613,6 +3914,9 @@ async function playHosterVideo(hoster, req, startSecs) {
   rd.curVideoUrl = video.url;
   rd.timestamps = video.timestamps || [];
   rd.loading = true;
+  rd.buffering = false;
+  rd._plStarted = false;
+  rd._plFirstPos = null;
   renderReader();
   const curPos = rd.playerState && Number.isFinite(Number(rd.playerState.timePos)) ? Number(rd.playerState.timePos) : (ch && ch.progressSecs) || 0;
   await invoke("player_open", {
@@ -3621,9 +3925,14 @@ async function playHosterVideo(hoster, req, startSecs) {
     startSecs: startSecs != null ? startSecs : (curPos > 0 && !ch.read ? curPos : 0),
   });
   if (!S.reader || S.reader.reqId !== req) return;
+  // Phase 2: the player window is open but the stream may still be
+  // connecting/buffering — show the labelled "Loading video…" overlay
+  // (native video window hidden meanwhile) until playback actually
+  // starts (plSetBuffering(false) from the progress/media events).
   S.reader.loading = false;
+  // Unless playback already reported in during the open call.
+  S.reader.buffering = !S.reader._plStarted;
   renderReader();
-  toast("Now playing");
 }
 async function loadReaderChapter(idx, lastPage = false) {
   const rd = S.reader; if (!rd) return;
@@ -3780,6 +4089,38 @@ async function closeReader() {
 }
 
 
+/* Chapter options menu for inside the reader/player bars (the same
+   actions as the series-page chapter "…" menu: mark read/unread,
+   bookmark, delete download). Errors surface as toasts instead of
+   silently doing nothing. */
+function readerChapterMenuItems(rd, ch) {
+  if (!ch) return [];
+  // Episodes are watched, not read — same wording as the download menu.
+  const readWord = rd.kind === "anime" ? "watched" : "read";
+  const items = [
+    { label: ch.read ? `Mark as un${readWord}` : `Mark as ${readWord}`, icon: "checkCircle", outline: ch.read, onClick: async () => {
+        const was = ch.read;
+        try {
+          await invoke("mark_chapter_read", { chapterId: ch.id, read: !was });
+          ch.read = !was;
+          toast(ch.read ? `Marked as ${readWord}` : `Marked as un${readWord}`);
+        } catch (err) { toast(String(err), { err: true }); }
+      } },
+    { label: ch.bookmark ? "Remove bookmark" : "Bookmark", icon: "bookmark", outline: !ch.bookmark, onClick: () => toggleReaderBookmark() },
+  ];
+  if (ch.downloaded) {
+    items.push({ sep: true });
+    items.push({ label: "Delete download", icon: "delete", danger: true, onClick: async () => {
+        try {
+          await invoke("delete_chapter_download", { mangaId: rd.mangaId, chapterId: ch.id });
+          ch.downloaded = false;
+          toast("Download deleted");
+        } catch (err) { toast(String(err), { err: true }); }
+      } });
+  }
+  return items;
+}
+
 function renderReader() {
   const root = $("#view-reader");
   const rd = S.reader;
@@ -3814,6 +4155,7 @@ function renderReader() {
         <label class="chk" style="color:#c6cdde"><input type="checkbox" id="rd-dual" ${rd.dual ? "checked" : ""}> Two pages</label>` : ""}
       ${rd.custom ? `<button class="btn small ghost" id="rd-reset" title="Back to defaults for this series">Reset</button>` : ""}
       <button class="btn small ${ch.bookmark ? "on" : ""}" id="rd-bookmark" title="Bookmark this chapter (B)">${icon("bookmark", { outline: !ch.bookmark })} ${ch.bookmark ? "Bookmarked" : "Bookmark"}</button>
+      <button class="btn small" id="rd-more" title="Chapter options" aria-label="Chapter options">${icon("moreHoriz")}</button>
       <button class="btn small" id="rd-fullscreen" title="Toggle fullscreen (F)">${icon(rd.fullscreen ? "fullscreenExit" : "fullscreen")}</button>
     </div>
     <div class="reader-progressbar${rd.rtl && rd.mode === "paged" ? " rtl" : ""}"><div style="width:${pct}%"></div></div>
@@ -3866,6 +4208,7 @@ function bindReaderChrome(first, second) {
     renderReader(); saveReaderProgress();
   });
   $("#rd-bookmark", root).onclick = () => toggleReaderBookmark();
+  $("#rd-more", root)?.addEventListener("click", (e) => openMenu(e.currentTarget, readerChapterMenuItems(rd, rd.chapters[rd.idx])));
   $("#rd-fullscreen", root)?.addEventListener("click", () => toggleReaderFullscreen());
   $("#rd-next-btn", root)?.addEventListener("click", () => gotoChapter(rd.idx - 1, false));
   const step = (dir) => {
@@ -4007,6 +4350,7 @@ function renderNovelReader(root, rd) {
       <label class="chk" style="color:#c6cdde">Font <input type="number" id="rd-n-font" min="14" max="28" value="${rd.fontSize}" style="width:56px"></label>
       <label class="chk" style="color:#c6cdde">Width <input type="number" id="rd-n-width" min="480" max="1000" step="20" value="${rd.width}" style="width:64px"></label>
       <button class="btn small ${ch.bookmark ? "on" : ""}" id="rd-bookmark" title="Bookmark this chapter (B)">${icon("bookmark", { outline: !ch.bookmark })} ${ch.bookmark ? "Bookmarked" : "Bookmark"}</button>
+      <button class="btn small" id="rd-more" title="Chapter options" aria-label="Chapter options">${icon("moreHoriz")}</button>
       <button class="btn small" id="rd-fullscreen" title="Toggle fullscreen (F)">${icon(rd.fullscreen ? "fullscreenExit" : "fullscreen")}</button>
     </div>
     <div class="reader-progressbar"><div style="width:${pct}%"></div></div>
@@ -4024,6 +4368,7 @@ function renderNovelReader(root, rd) {
   $("#rd-retry", root)?.addEventListener("click", () => loadReaderChapter(rd.idx));
   $("#rd-next-btn", root)?.addEventListener("click", () => gotoChapter(rd.idx - 1, false));
   $("#rd-bookmark", root).onclick = () => toggleReaderBookmark();
+  $("#rd-more", root)?.addEventListener("click", (e) => openMenu(e.currentTarget, readerChapterMenuItems(rd, rd.chapters[rd.idx])));
   $("#rd-fullscreen", root)?.addEventListener("click", () => toggleReaderFullscreen());
   const fontInp = $("#rd-n-font", root);
   const widthInp = $("#rd-n-width", root);
@@ -4143,20 +4488,49 @@ function refreshPlayerPopupCutout() {
   const sendClear = () => {
     if (_playerPopupCutoutSent === "clear") return;
     _playerPopupCutoutSent = "clear";
-    invoke("player_overlay_cutout", { x: 0, y: 0, w: 0, h: 0, scale: 1, visible: false }).catch(() => {});
+    invoke("player_overlay_cutout", { rects: [], scale: 1, visible: false }).catch(() => {});
   };
-  const el = _playerPopupEl;
-  if (!el || !el.isConnected) { sendClear(); return; }
-  const r = el.getBoundingClientRect();
-  if (r.width <= 0 || r.height <= 0) { sendClear(); return; }
+  // The backend clips ONE rect out of the video windows, so every
+  // surface that must paint over the native video — the thumb/settings
+  // popup, the fullscreen overlay bar, and toasts (which were
+  // sometimes hidden under the player) - contributes its rect and the
+  // each of those rects is clipped as its own hole (see below).
+  // Wake/dim of the fs bar, popup open/close and
+  // toast show/dismiss all funnel through here.
+  const candidates = [];
+  const pushEl = (el, prio) => {
+    if (!el || !el.isConnected) return;
+    const r = el.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) candidates.push({ r, prio });
+  };
+  pushEl(_playerPopupEl, 1);
+  const rd = S.reader;
+  if (rd && rd.kind === "anime") {
+    pushEl($("#modal-backdrop"), 0);
+    pushEl($("#ctx-menu"), 2);
+    const bar = $(".player-fs-bar");
+    if (bar && rd.fullscreen && !bar.classList.contains("fs-dim")) pushEl(bar, 3);
+    // EVERYTHING that must paint over the native video: both toast
+    // stacks, context menus (chapter ⋯ menu, dropdowns), and modals
+    // (full-screen backdrop — while one is open the video hides
+    // behind its dim instead of shining through it).
+    const toastRoot = $("#toast-root");
+    if (toastRoot && toastRoot.querySelector(".toast")) pushEl(toastRoot, 4);
+  }
+  if (!candidates.length) { sendClear(); return; }
+  // Send EVERY candidate rect (the backend punches each hole
+  // individually): disjoint surfaces (seekbar thumb + fullscreen bar,
+  // toast + menu) no longer merge into one giant rectangle over the
+  // player. Pad each by a couple of px so edges/shadows aren't clipped.
   const scale = window.devicePixelRatio || 1;
-  // Pad by a couple of px so the popup's shadow/edge is not clipped.
-  const x = Math.floor(r.left) - 2, y = Math.floor(r.top) - 2;
-  const w = Math.ceil(r.width) + 4, h = Math.ceil(r.height) + 4;
-  const key = `${x},${y},${w},${h}@${scale}`;
+  const rects = candidates.map((c) => {
+    const r = c.r;
+    return [Math.floor(r.left) - 2, Math.floor(r.top) - 2, Math.ceil(r.width) + 4, Math.ceil(r.height) + 4];
+  });
+  const key = rects.map((r) => r.join(",")).join(";") + "@" + scale;
   if (key === _playerPopupCutoutSent) return;
   _playerPopupCutoutSent = key;
-  invoke("player_overlay_cutout", { x, y, w, h, scale, visible: true }).catch(() => {});
+  invoke("player_overlay_cutout", { rects, scale, visible: true }).catch(() => {});
 }
 let playerLayoutRO = null;
 function syncPlayerLayout() {
@@ -4173,9 +4547,13 @@ function syncPlayerLayout() {
   }
   const r = el.getBoundingClientRect();
   const scale = window.devicePixelRatio || 1;
-  // Playback keeps its exact rect — popups overlay it via the region
-  // cutout, never by resizing/moving the video.
-  if (inTauri()) invoke("player_layout", { x: r.x, y: r.y, w: r.width, h: r.height, scale, visible: r.width > 0 && r.height > 0 }).catch(() => {});
+  // Playback keeps its exact rect - popups overlay it via the region
+  // cutout, never by resizing/moving the video. While the stream is
+  // still loading (buffering phase) the native window stays HIDDEN so
+  // the HTML "Loading video…" spinner shows instead of a black frame;
+  // plSetBuffering(false) re-syncs with visible=true once it plays.
+  const buffering = !!(S.reader && S.reader.buffering);
+  if (inTauri()) invoke("player_layout", { x: r.x, y: r.y, w: r.width, h: r.height, scale, visible: r.width > 0 && r.height > 0 && !buffering }).catch(() => {});
   // The host moved/resized: the stored cutout is stale in host-local
   // terms (backend re-applies against new bounds, and we re-send the
   // popup rect from its current layout position).
@@ -4255,6 +4633,73 @@ function plSetVolume(vol) {
     return Promise.resolve();
   }
   return invoke("player_set_volume", { volume: v130 });
+}
+/* Buffering phase ("Loading video…"): patched in place (overlay +
+   fs-bar hint) so playback events never rebuild the player DOM. While
+   buffering, syncPlayerLayout keeps the native video window hidden so
+   the HTML spinner shows instead of a black/endless frame; the first
+   playing evidence clears it (and shows the resume toast if any). */
+function plSetBuffering(rd, on) {
+  if (!rd || rd.kind !== "anime") return;
+  const was = !!rd.buffering;
+  rd.buffering = !!on;
+  const ov = $("#pl-buffering");
+  if (ov) ov.style.display = on ? "flex" : "none";
+  const fsSpin = $("#fs-buffering");
+  if (fsSpin) fsSpin.style.display = on ? "inline-flex" : "none";
+  if (!on) {
+    rd._plStarted = true;
+    if (was) {
+      syncPlayerLayout();
+      if (!rd._plNowToast) {
+        rd._plNowToast = true;
+        // Previously-started but unfinished episode: a bottom toast
+        // button (10s, dismissible via its close button) offering to
+        // jump back to where they left off.
+        if (rd.resumeSecs > 10 && !rd._resumeToastShown) {
+          rd._resumeToastShown = true;
+          toast("", {
+            actionLabel: `Resume where you left off — ${fmtSecs(rd.resumeSecs)}`,
+            onAction: () => { plSeek(Number(rd.resumeSecs) || 0).catch(() => {}); },
+            ms: 10000,
+          });
+        }
+      }
+    }
+  }
+}
+/* Mute toggle (button next to each volume slider, and the M key):
+   remembers the pre-mute volume and restores it on unmute. */
+function plToggleMute(rd) {
+  if (!rd) return;
+  const ps = rd.playerState || (rd.playerState = {});
+  const cur = Number(ps.volume ?? 100);
+  if (cur > 0) {
+    rd._plVolBeforeMute = cur;
+    plSetVolume(0).catch(() => {});
+    const el = $("#pl-vol"); if (el) el.value = 0;
+    const fsEl = $("#fs-vol"); if (fsEl) fsEl.value = 0;
+  } else {
+    const back = rd._plVolBeforeMute > 0 ? rd._plVolBeforeMute : 100;
+    plSetVolume(back).catch(() => {});
+    const el = $("#pl-vol"); if (el) el.value = back;
+    const fsEl = $("#fs-vol"); if (fsEl) fsEl.value = back;
+  }
+  // The backend volume event patches the real state in a moment; make
+  // the button face match right now.
+  ps.volume = cur > 0 ? 0 : (rd._plVolBeforeMute || 100);
+  updateMuteButtons(rd);
+}
+function updateMuteButtons(rd) {
+  const muted = Number((rd && rd.playerState && rd.playerState.volume) ?? 100) <= 0;
+  $$(".pl-mute-btn").forEach((b) => {
+    // Runs on every progress tick: only touch the DOM on a real flip.
+    if (b.dataset.muted === String(muted)) return;
+    b.dataset.muted = String(muted);
+    b.innerHTML = icon(muted ? "volumeOff" : "volumeUp");
+    b.title = muted ? "Unmute" : "Mute";
+    b.setAttribute("aria-label", muted ? "Unmute" : "Mute");
+  });
 }
 function plSetSpeed(speed) {
   if (isWebVideoPlayer()) {
@@ -4349,6 +4794,13 @@ function bindWebVideoEvents(v) {
     patchPlayerChrome(rd);
   });
   v.addEventListener("play", () => { const rd = rdNow(); if (rd) { rd.playerState = { ...(rd.playerState || {}), paused: false }; patchPlayerChrome(rd); } });
+  // Buffering phases: startup wait and mid-playback rebuffers show the
+  // labelled spinner; only "playing" (first frame actually rendering —
+  // canplay fires earlier) hides it again.
+  v.addEventListener("playing", () => { const rd = rdNow(); if (rd) plSetBuffering(rd, false); });
+  const onStall = () => { const rd = rdNow(); if (rd && rd._plStarted && !v.paused) plSetBuffering(rd, true); };
+  v.addEventListener("waiting", onStall);
+  v.addEventListener("stalled", onStall);
   v.addEventListener("pause", () => { const rd = rdNow(); if (rd) { rd.playerState = { ...(rd.playerState || {}), paused: true, timePos: v.currentTime || 0 }; savePos(rd, false); patchPlayerChrome(rd); } });
   v.addEventListener("seeked", () => { const rd = rdNow(); if (rd) { rd.playerState = { ...(rd.playerState || {}), timePos: v.currentTime || 0 }; savePos(rd, false); patchPlayerChrome(rd); } });
   v.addEventListener("volumechange", () => { const rd = rdNow(); if (rd) { rd.playerState = { ...(rd.playerState || {}), volume: Math.round(v.volume * 130) }; patchPlayerChrome(rd); } });
@@ -4365,6 +4817,9 @@ function bindWebVideoEvents(v) {
   if (v.textTracks) v.textTracks.addEventListener("change", () => { const rd = rdNow(); if (rd) { rebuildWebVideoTrackList(rd, v); patchPlayerChrome(rd); } });
   if (v.audioTracks) v.audioTracks.addEventListener("change", () => { const rd = rdNow(); if (rd) { rebuildWebVideoTrackList(rd, v); patchPlayerChrome(rd); } });
   v.addEventListener("dblclick", () => { const rd = rdNow(); if (rd) togglePlayerFullscreen(rd); });
+  // Right-click pauses (same as the mpv bridge); left click has no
+  // action so double-click-to-fullscreen can never leak a pause.
+  v.addEventListener("contextmenu", (e) => { const rd = rdNow(); if (!rd) return; e.preventDefault(); plTogglePause().catch(() => {}); });
 }
 function syncWebVideo(rd) {
   if (!isWebVideoPlayer() || !rd || rd.kind !== "anime") return;
@@ -4518,6 +4973,13 @@ function patchPlayerChrome(rd) {
     fsPP.dataset.paused = String(!!ps.paused);
     fsPP.innerHTML = `${icon(ps.paused ? "play" : "pause")} ${ps.paused ? "Play" : "Pause"}`;
   }
+  // Mute buttons follow the volume state (backend volume events land here).
+  updateMuteButtons(rd);
+  // Buffering hint/overlay follow the buffering phase.
+  const fsSpin = $("#fs-buffering");
+  if (fsSpin) fsSpin.style.display = rd.buffering ? "inline-flex" : "none";
+  const ov = $("#pl-buffering");
+  if (ov) ov.style.display = rd.buffering ? "flex" : "none";
 }
 /* Manga / light-novel reader fullscreen (Todo.md): same window-fullscreen
    backend toggle as the player, with the app chrome hidden and the reader
@@ -4569,23 +5031,36 @@ async function togglePlayerFullscreen(rd) {
    HWND (raised HWND_TOP) can never cover it. Auto-dims to a progress
    sliver after inactivity; any mouse move wakes it. uosc inside mpv is
    flashed on entering fullscreen by the backend; this bar is the floor. */
-let _fsWakeTimer = null, _fsDimTimer = null, _fsMouseBound = false;
+let _fsDimTimer = null, _fsMouseBound = false;
+/* The fullscreen bar is an overlay (no layout space, so the video never
+   shifts): shown on demand, hidden again quickly. Pointer proximity to
+   the BOTTOM edge wakes it — moving the mouse around mid-screen does
+   not keep it alive. Explicit control interactions call wakeFsBar()
+   directly. The bar's rect is clipped out of the native video window
+   while visible (refreshPlayerPopupCutout) and restored when it dims. */
 function wakeFsBar() {
   const bar = $(".player-fs-bar");
   if (!bar) return;
   bar.classList.remove("fs-dim");
+  refreshPlayerPopupCutout();
   clearTimeout(_fsDimTimer);
-  _fsDimTimer = setTimeout(() => { const b = $(".player-fs-bar"); if (b) b.classList.add("fs-dim"); }, 3500);
+  _fsDimTimer = setTimeout(() => {
+    const b = $(".player-fs-bar");
+    if (b) b.classList.add("fs-dim");
+    refreshPlayerPopupCutout();
+  }, 1600);
   if (!_fsMouseBound) {
     _fsMouseBound = true;
-    document.addEventListener("mousemove", () => {
-      if (S.reader && S.reader.kind === "anime" && S.reader.fullscreen) wakeFsBar();
+    document.addEventListener("mousemove", (e) => {
+      if (S.reader && S.reader.kind === "anime" && S.reader.fullscreen && e.clientY >= innerHeight - 110) wakeFsBar();
     }, { passive: true });
   }
 }
 function stopFsBar() {
   clearTimeout(_fsDimTimer);
-  if (_fsWakeTimer) { clearTimeout(_fsWakeTimer); _fsWakeTimer = null; }
+  const b = $(".player-fs-bar");
+  if (b) b.classList.add("fs-dim");
+  refreshPlayerPopupCutout();
 }
 function fsBarHtml(rd, ps, ch, pos, dur, pct) {
   // String concatenation, NOT a template literal: this is interpolated
@@ -4605,8 +5080,10 @@ function fsBarHtml(rd, ps, ch, pos, dur, pct) {
     + '<button class="btn small" id="fs-fwd10" title="Forward 10 seconds" aria-label="Forward 10 seconds">+10s</button>'
     + '<button class="btn small" id="fs-nextch" title="Next episode" aria-label="Next episode" ' + (canNext ? '' : 'disabled') + '>' + icon("skipNext") + '</button>'
     + '<input type="range" class="fs-seek" id="fs-seek" min="0" max="' + Math.max(1, Math.round(dur)) + '" value="' + Math.round(pos) + '" aria-label="Seek">'
+    + '<span class="fs-buffering" id="fs-buffering" style="display:none"><span class="spinner"></span> Loading…</span>'
     + '<span class="reader-page-ind player-time">' + fmtSecs(pos) + (dur > 0 ? ' / ' + fmtSecs(dur) : '') + '</span>'
     + '<label class="chk fs-vol">Vol <input type="range" id="fs-vol" min="0" max="130" value="' + Math.round(Number(ps.volume ?? 100) || 100) + '" aria-label="Volume"></label>'
+    + '<button class="btn small pl-mute-btn" id="fs-mute" title="Mute" aria-label="Mute">' + icon(Number(ps.volume ?? 100) <= 0 ? "volumeOff" : "volumeUp") + '</button>'
     + '<button class="btn small player-settings-btn" id="fs-settings" data-player-settings title="Player settings: quality, subtitles, audio, speed" aria-label="Player settings">' + icon("settings") + '</button>'
     + '<button class="btn small" id="fs-exit" title="Exit fullscreen (Esc/F)">' + icon("fullscreenExit") + ' Exit fullscreen</button>'
     + '</div>'
@@ -4627,8 +5104,9 @@ function bindFsBar(root, rd) {
   $("#fs-back10", root)?.addEventListener("click", async () => { await plSeek(Math.max(0, curFsPos() - 10)).catch(() => {}); wakeFsBar(); });
   $("#fs-fwd10", root)?.addEventListener("click", async () => { await plSeek(curFsPos() + 10).catch(() => {}); wakeFsBar(); });
   $("#fs-settings", root)?.addEventListener("click", (e) => { openPlayerSettingsMenu(e.currentTarget, rd); wakeFsBar(); });
+  $("#fs-mute", root)?.addEventListener("click", () => { plToggleMute(rd); wakeFsBar(); });
   const volEl = $("#fs-vol", root);
-  volEl?.addEventListener("input", (e) => { rd._plVolHold = +e.target.value; plSetVolume(+e.target.value).catch(() => {}); wakeFsBar(); });
+  volEl?.addEventListener("input", (e) => { rd._plVolHold = +e.target.value; if (+e.target.value > 0) rd._plVolBeforeMute = +e.target.value; plSetVolume(+e.target.value).catch(() => {}); wakeFsBar(); });
   volEl?.addEventListener("change", async (e) => { rd._plVolHold = null; await plSetVolume(+e.target.value).catch(() => {}); wakeFsBar(); });
   const seekEl = $("#fs-seek", root);
   bindSeekThumb(seekEl);
@@ -4672,6 +5150,7 @@ function renderPlayerReader(root, rd) {
         <button class="btn small" id="rd-nextch" ${canNext ? "" : "disabled"} title="Next episode (newer)" aria-label="Next episode">${icon("skipNext")}</button>
       </div>
       <button class="btn small ${ch.bookmark ? "on" : ""}" id="rd-bookmark" title="Bookmark this episode (B)">${icon("bookmark", { outline: !ch.bookmark })} ${ch.bookmark ? "Bookmarked" : "Bookmark"}</button>
+      <button class="btn small" id="rd-more" title="Episode options" aria-label="Episode options">${icon("moreHoriz")}</button>
     </div>
     <div class="reader-stage player-stage" id="rd-stage">
       ${rd.error
@@ -4680,6 +5159,7 @@ function renderPlayerReader(root, rd) {
         : rd.loading
           ? `<div class="reader-loading"><span class="spinner lg"></span><span>Starting player…</span></div>`
           : `<div class="player-host" id="player-host">${isWebVideoPlayer() ? `<video id="pl-video" playsinline preload="auto"></video>` : ""}</div>
+             ${rd.buffering ? `<div class="player-buffering" id="pl-buffering"><span class="spinner lg"></span><span>Loading video…</span></div>` : ""}
              ${skipHtml}
              <div class="player-chrome">
                <button class="btn small" id="pl-playpause" data-paused="${!!ps.paused}" title="Play / pause (Space)">${icon(ps.paused ? "play" : "pause")} ${ps.paused ? "Play" : "Pause"}</button>
@@ -4687,6 +5167,7 @@ function renderPlayerReader(root, rd) {
                <button class="btn small" id="pl-fwd10" title="Forward 10 seconds">+10s</button>
                <input type="range" id="pl-seek" min="0" max="${Math.max(1, Math.round(dur))}" value="${Math.round(pos)}" style="flex:1" aria-label="Seek">
                <label class="chk">Volume <input type="range" id="pl-vol" min="0" max="130" value="${ps.volume ?? 100}" style="width:110px" aria-label="Volume"></label>
+               <button class="btn small pl-mute-btn" id="pl-mute" title="Mute" aria-label="Mute">${icon(Number(ps.volume ?? 100) <= 0 ? "volumeOff" : "volumeUp")}</button>
                <span class="reader-page-ind player-time">${fmtSecs(pos)}${dur > 0 ? ` / ${fmtSecs(dur)}` : ""}</span>
                <button class="btn small player-settings-btn" id="pl-settings" data-player-settings title="Player settings: quality, subtitles, audio, speed" aria-label="Player settings">${icon("settings")}</button>
                <button class="btn small" id="pl-fullscreen" title="Toggle fullscreen (F)">${icon(rd.fullscreen ? "fullscreenExit" : "fullscreen")} ${rd.fullscreen ? "Exit fullscreen" : "Fullscreen"}</button>
@@ -4701,6 +5182,7 @@ function renderPlayerReader(root, rd) {
     try { await invoke("player_install"); toast("Installing the anime player…"); } catch (e) { toast(String(e), { err: true }); }
   });
   $("#rd-bookmark", root).onclick = () => toggleReaderBookmark();
+  $("#rd-more", root)?.addEventListener("click", (e) => openMenu(e.currentTarget, readerChapterMenuItems(rd, rd.chapters[rd.idx])));
   const curPos = () => {
     const s = $("#pl-seek", root);
     const fromSlider = s && document.activeElement === s ? Number(s.value) : NaN;
@@ -4718,8 +5200,9 @@ function renderPlayerReader(root, rd) {
     $$(".player-time").forEach((el) => { el.textContent = label; });
   });
   seekEl?.addEventListener("change", async (e) => { rd._plSeekHold = null; await plSeek(+e.target.value).catch(() => {}); });
+  $("#pl-mute", root)?.addEventListener("click", () => plToggleMute(rd));
   const volEl = $("#pl-vol", root);
-  volEl?.addEventListener("input", (e) => { rd._plVolHold = +e.target.value; plSetVolume(+e.target.value).catch(() => {}); });
+  volEl?.addEventListener("input", (e) => { rd._plVolHold = +e.target.value; if (+e.target.value > 0) rd._plVolBeforeMute = +e.target.value; plSetVolume(+e.target.value).catch(() => {}); });
   volEl?.addEventListener("change", async (e) => { rd._plVolHold = null; await plSetVolume(+e.target.value).catch(() => {}); });
   $("#pl-fullscreen", root)?.addEventListener("click", () => togglePlayerFullscreen(rd));
   $("#pl-settings", root)?.addEventListener("click", (e) => openPlayerSettingsMenu(e.currentTarget, rd));
@@ -4742,6 +5225,8 @@ function renderPlayerReader(root, rd) {
   // Webvideo: (re)attach the pending player-media payload to the fresh
   // <video> element (a no-op for the mpv backend / when already applied).
   syncWebVideo(rd);
+  // Initial in-place state (mute faces, buffering hints) for this DOM.
+  patchPlayerChrome(rd);
 }
 
 // (tracker tokens are rendered in Settings; see TRACKER_SVCS below)
@@ -4932,6 +5417,33 @@ function settingsSectionMatches(el, q) {
   const text = (el.textContent || "").replace(/\s+/g, " ").toLowerCase();
   return text.split(q).length > 1 || text.includes(q);
 }
+/* Which settings section is at the top of the view right now, read from
+   the LIVE DOM. The scroll handler used to consult a cache of section
+   elements from the previous render: after navigating away and back,
+   renderSettings replaced the DOM (spinner first, then the page), the
+   detached cached elements all reported rect.top === 0, and the last
+   section ("about") won the highlight while the view sat at the top —
+   the "wrong section highlighted on return" bug. Reading live rects
+   (and ignoring the spinner-only DOM) keeps highlight and scroll in
+   agreement on every arrival. */
+function currentSettingsSectionAtTop(view) {
+  const secs = settingsSectionsInDom(view).filter((s) => !s.el.classList.contains("set-hidden"));
+  if (!secs.length) return "";
+  const top = view.getBoundingClientRect().top;
+  let cur = secs[0].id;
+  for (const sec of secs) {
+    if (sec.el.getBoundingClientRect().top <= top + 90) cur = sec.id;
+  }
+  return cur;
+}
+function syncSettingsNavHighlight(root) {
+  const view = $("#view-settings");
+  if (!view) return;
+  const cur = currentSettingsSectionAtTop(view);
+  if (!cur) return;
+  S.settingsSection = cur;
+  $$(".settings-nav-item", root || view).forEach((b) => b.classList.toggle("active", b.dataset.setNav === cur));
+}
 function buildSettingsNav(root) {
   const nav = $("#settings-nav", root);
   if (!nav) return;
@@ -4971,17 +5483,7 @@ function buildSettingsNav(root) {
       requestAnimationFrame(() => {
         ticking = false;
         if (S.tab !== "settings" || S.manga || S.reader) return;
-        const sectionsNow = S._settingsSectionsCache || (S._settingsSectionsCache = settingsSectionsInDom(document));
-        const top = view.getBoundingClientRect().top;
-        let current = "";
-        for (const sec of sectionsNow) {
-          if (sec.el.classList.contains("set-hidden")) continue;
-          if (sec.el.getBoundingClientRect().top <= top + 90) current = sec.id;
-        }
-        if (current && current !== S.settingsSection) {
-          S.settingsSection = current;
-          $$(".settings-nav-item", view).forEach((b) => b.classList.toggle("active", b.dataset.setNav === current));
-        }
+        syncSettingsNavHighlight(view);
       });
     }, { passive: true });
   }
@@ -4996,7 +5498,6 @@ function iconForSection(id) {
   return name ? icon(name, id === "hidden" ? { outline: true } : {}) : "";
 }
 function applySettingsQuery(root, scrollFirst = true) {
-  S._settingsSectionsCache = null;
   const q = (S.settingsQuery || "").trim().toLowerCase();
   const sections = settingsSectionsInDom(root);
   let firstMatch = null;
@@ -5127,6 +5628,11 @@ async function renderSettings() {
   applySettingsQuery(root, false);
   bindSettings(root);
   updateImportProgressUi();
+  // Arriving on Settings always lands at the top: make the nav
+  // highlight say so immediately (the scroll handler alone raced the
+  // spinner-phase DOM and highlighted a stale section).
+  root.scrollTop = 0;
+  requestAnimationFrame(() => syncSettingsNavHighlight(root));
 }
 
 
@@ -6097,6 +6603,8 @@ function renderUpdateBanner(host, rel) {
   $("#updates-open", host).onclick = () => invoke("open_external", { url: rel.url });
   const installBtn = $("#updates-install", host);
   if (installBtn) installBtn.onclick = async () => {
+    if (S._installingUpdate) { toast("Update is already installing\u2026"); return; }
+    S._installingUpdate = true;
     installBtn.disabled = true;
     const wrap = $("#updates-prog-wrap", host), txt = $("#updates-prog-text", host);
     if (wrap) wrap.style.display = "";
@@ -6104,8 +6612,10 @@ function renderUpdateBanner(host, rel) {
     try {
       const msg = await invoke("download_and_install_update");
       toast(msg || "Installing the update\u2026");
-      if (txt) txt.textContent = "Installing\u2026 TachiPi will close; reopen it once the installer finishes.";
+      if (txt) txt.textContent = msg || "Installing\u2026 TachiPi will restart when the installer finishes.";
+      S._installingUpdate = false;
     } catch (e) {
+      S._installingUpdate = false;
       installBtn.disabled = false;
       installBtn.textContent = "Download & install";
       if (txt) txt.textContent = String(e);
@@ -6484,7 +6994,9 @@ async function boot() {
       // trigger pause/seek/fullscreen — on macOS those are app/OS chords).
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       const seekBy = (d) => plSeek(Math.max(0, (Number(rd.playerState?.timePos || 0) || 0) + d)).catch(() => {});
+      if (rd.fullscreen) wakeFsBar();
       if (e.key === " " || e.key.toLowerCase() === "k") { e.preventDefault(); plTogglePause().catch(() => {}); return; }
+      if (e.key.toLowerCase() === "m") { e.preventDefault(); plToggleMute(rd); return; }
       if (e.key.toLowerCase() === "f") { e.preventDefault(); togglePlayerFullscreen(rd); return; }
       if (e.key === "ArrowLeft") { e.preventDefault(); seekBy(-10); return; }
       if (e.key === "ArrowRight") { e.preventDefault(); seekBy(10); return; }
@@ -6562,6 +7074,14 @@ async function boot() {
   await listen("player-fs-click", () => {
     const rd = S.reader;
     if (rd && rd.kind === "anime") togglePlayerFullscreen(rd);
+  });
+  // Mouse near the bottom of the mpv window (forwarded by the bridge):
+  // in fullscreen the native video window covers the webview, so DOM
+  // mousemove never fires there — this is the wake signal. Distances
+  // are physical px; the DOM proximity wake stays for webvideo.
+  await listen("player-mouse-pos", (p) => {
+    const rd = S.reader;
+    if (rd && rd.kind === "anime" && rd.fullscreen && Number.isFinite(Number(p?.dist)) && Number(p.dist) <= 110 * (window.devicePixelRatio || 1)) wakeFsBar();
   });
   // Esc pressed while the standalone mpv window has focus (macOS/Linux):
   // the bridge forwards it when windowed (fullscreen Esc arrives via
@@ -6643,6 +7163,17 @@ async function boot() {
     // In-place patch ONLY — property events (pause/track-list/volume/…)
     // must never trigger a full renderReader() during playback: that
     // rebuilds #player-host mid-gesture and drops every binding.
+    // First REAL playback ends the "Loading video…" phase: the playhead
+    // actually advancing. Duration/pause events fire as soon as mpv has
+    // parsed the container — the stream can still be buffering for
+    // seconds after that (black screen), which is exactly the gap the
+    // spinner must cover. Also recorded when it beats the buffering
+    // flag (event raced the open call), so the phase cannot stick.
+    if (!rd._plStarted && !rd.loading && name === "time-pos") {
+      const posEv = Number(ev.data) || 0;
+      if (rd._plFirstPos == null) rd._plFirstPos = posEv;
+      else if (posEv > rd._plFirstPos + 0.75) plSetBuffering(rd, false);
+    }
     if (!rd.loading && !rd.error) patchPlayerChrome(rd);
     } catch (err) {
       console.error("[player-progress] handler error", err, ev);
@@ -6651,6 +7182,11 @@ async function boot() {
   await listen("server-changed", (v) => {
     const prev = S.server;
     S.server = v;
+    // Server just became ready: a sources list fetched while it was
+    // still starting has no comics sources — refetch and re-render.
+    if (prev?.state !== "running" && v?.state === "running" && S.sources.length) {
+      loadSources(true).then(() => { if (S.tab === "browse" && !S.manga && !S.reader) renderBrowse(); });
+    }
     // First-launch default install finished: thank the user for waiting.
     if (S._firstLaunchInstall && prev?.state === "installing" && v?.state !== "installing") {
       S._firstLaunchInstall = false;
@@ -6714,9 +7250,12 @@ async function boot() {
       for (const k of [...dlSpeedSamples.keys()]) if (!seenIds.has(k)) dlSpeedSamples.delete(k);
     }
     S.downloads.jobs = jobs || [];
-    // Badge only — never re-render #nav: replacing the nav buttons mid-click
+    // Badge only - never re-render #nav: replacing the nav buttons mid-click
     // swallowed clicks (Todo.md item 6). Update rows in place when possible.
     updateDownloadsBadge();
+    // Pause-all/Resume-all visibility follows the job states on every
+    // tick (individual pauses/resumes move them, not just full renders).
+    updateDownloadsHeaderButtons();
     // Series page: patch the open episode/chapter rows in place from this
     // payload (smooth percent from `frac`, ~3 ticks/s) instead of leaving
     // the stale snapshot the user saw "jump" and never flip to Downloaded.
@@ -6755,7 +7294,13 @@ async function boot() {
   // the open series page's chapter list so runtimes appear without a
   // manual refresh (never while the reader/player is open).
   await listen("update-progress", (p) => {
-    const wrap = $("#updates-prog-wrap"), bar = $("#updates-prog"), txt = $("#updates-prog-text"), btn = $("#updates-install");
+    // The command-bar update modal and the Settings→About banner use the
+    // same progress element ids, and both can exist in the DOM at once
+    // (hidden views stay mounted): prefer the open modal's elements so
+    // progress lands where the user is looking.
+    const modal = $("#modal-backdrop");
+    const scope = (sel) => (modal ? $(sel, modal) : null) || $(sel);
+    const wrap = scope("#updates-prog-wrap"), bar = scope("#updates-prog"), txt = scope("#updates-prog-text"), btn = scope("#updates-install");
     if (!wrap || !bar || !p) return;
     wrap.style.display = "";
     const total = Number(p.total) || 0, done = Number(p.downloaded) || 0;

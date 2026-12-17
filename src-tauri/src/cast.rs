@@ -1318,6 +1318,7 @@ mod tests {
             super::set_endpoint_mute(p);
         }
         let _ = tone.kill();
+        let _ = tone.wait();
         let max = result.expect("loopback capture");
         eprintln!("max |sample| while endpoint muted: {max}");
         assert!(max > 0.05, "loopback silent while endpoint muted (max={max})");

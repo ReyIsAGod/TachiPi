@@ -906,6 +906,7 @@ impl Db {
     }
 
     /// Hidden favourites, like `library()` but for the Hidden section only.
+    #[allow(dead_code)] // test/entry-point surface; the UI lists via get_library{hiddenScope}
     pub fn hidden_library(&self) -> Vec<LibManga> {
         self.library().into_iter().filter(|m| m.hidden).collect()
     }

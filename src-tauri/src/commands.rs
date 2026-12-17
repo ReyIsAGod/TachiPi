@@ -1253,6 +1253,21 @@ pub async fn get_downloads(state: State<'_, Arc<S>>, hidden_scope: Option<bool>)
     }))
 }
 
+/// Restart a job outside the pump (resume / retry / unpause): bump its
+/// worker generation so a still-dying previous worker's finish is
+/// ignored (see DlJob::gen), swap in a fresh Progress (cancel cleared,
+/// byte counts preserved for the display until the worker reseeds
+/// them), and re-queue it for the pump.
+fn restart_download_job(j: &mut state::DlJob) {
+    let (bd, bt) = (j.prog.bytes_done.load(AO::SeqCst), j.prog.bytes_total.load(AO::SeqCst));
+    j.gen += 1;
+    j.prog = Arc::new(crate::downloads::Progress::default());
+    j.prog.bytes_done.store(bd, AO::SeqCst);
+    j.prog.bytes_total.store(bt, AO::SeqCst);
+    j.error.clear();
+    j.state = "queued".into();
+}
+
 #[tauri::command]
 pub async fn set_downloads_paused(state: State<'_, Arc<S>>, paused: bool, hidden_scope: Option<bool>) -> CmdResult<()> {
     let st = state.inner().clone();
@@ -1275,8 +1290,8 @@ pub async fn set_downloads_paused(state: State<'_, Arc<S>>, paused: bool, hidden
             } else {
                 j.user_paused = false;
                 j.override_pause = false;
-                if j.state == "paused" {
-                    j.state = "queued".into();
+                if j.state == "paused" || j.prog.cancel.load(AO::SeqCst) {
+                    restart_download_job(j);
                 }
             }
         }
@@ -1302,8 +1317,8 @@ pub async fn set_downloads_paused(state: State<'_, Arc<S>>, paused: bool, hidden
             j.override_pause = false;
             if !j.hidden {
                 j.user_paused = false;
-                if j.state == "paused" {
-                    j.state = "queued".into();
+                if j.state == "paused" || j.prog.cancel.load(AO::SeqCst) {
+                    restart_download_job(j);
                 }
             }
         }
@@ -1357,14 +1372,22 @@ pub async fn cancel_download(state: State<'_, Arc<S>>, id: u64) -> CmdResult<()>
     {
         let mut q = st.dl_queue.lock().unwrap();
         if let Some(pos) = q.iter().position(|j| j.id == id) {
-            if q[pos].state == "running" {
-                q[pos].prog.cancel.store(true, AO::SeqCst);
-            } else {
-                q.remove(pos);
-            }
+            // Cancel is immediate and final on the FIRST click: flag the
+            // worker to stop at its next checkpoint AND drop the job from
+            // the queue right away. The old flow only set the flag for
+            // running jobs and left removal to finish_download — which
+            // resurrects the job as "paused"/"queued" whenever the global
+            // pause or a stale per-job pause is on, so one Cancel click
+            // read as "it only paused" and needed a second click. A
+            // worker whose job is already gone finishes as a no-op in
+            // finish_download (its partial _tmp folder stays for a later
+            // re-download/resume).
+            q[pos].prog.cancel.store(true, AO::SeqCst);
+            q.remove(pos);
         }
     }
     state::emit_jobs(&st.app, &st);
+    state::pump_downloads(st.clone());
     Ok(())
 }
 
@@ -1375,12 +1398,16 @@ pub async fn cancel_all_downloads(state: State<'_, Arc<S>>, hidden_scope: Option
     guard_scope(&st, hidden).map_err(|e| e.to_string())?;
     {
         let mut q = st.dl_queue.lock().unwrap();
+        // Same immediate-cancel semantics as cancel_download: flag the
+        // running workers to stop, then drop every job in this scope
+        // (running ones finish as no-ops in finish_download).
         for j in q.iter().filter(|j| j.state == "running" && j.hidden == hidden) {
             j.prog.cancel.store(true, AO::SeqCst);
         }
-        q.retain(|j| j.state == "running" || j.hidden != hidden);
+        q.retain(|j| j.hidden != hidden);
     }
     state::emit_jobs(&st.app, &st);
+    state::pump_downloads(st.clone());
     Ok(())
 }
 
@@ -1390,11 +1417,9 @@ pub async fn retry_download(state: State<'_, Arc<S>>, id: u64) -> CmdResult<()> 
     {
         let mut q = st.dl_queue.lock().unwrap();
         if let Some(j) = q.iter_mut().find(|j| j.id == id) {
-            j.state = "queued".into();
             j.user_paused = false;
             j.override_pause = false;
-            j.error.clear();
-            j.prog = Arc::new(downloads::Progress::default());
+            restart_download_job(j);
         }
     }
     state::pump_downloads(st.clone());
@@ -1434,13 +1459,55 @@ pub async fn resume_download(state: State<'_, Arc<S>>, id: u64) -> CmdResult<()>
             // Resuming THIS episode works even while the global pause is
             // on: the pump may run override jobs despite dl_paused.
             j.override_pause = true;
-            if j.state == "paused" {
-                j.state = "queued".into();
+            // Restart under a fresh generation when paused or dying
+            // (cancel requested but worker not yet exited): the stale
+            // worker's finish must not remove this resumed run.
+            if j.state == "paused" || j.prog.cancel.load(AO::SeqCst) {
+                restart_download_job(j);
             }
         }
     }
     state::pump_downloads(st.clone());
     state::emit_jobs(&st.app, &st);
+    Ok(())
+}
+
+/// Reorder this section's jobs in the queue (Downloads-tab drag & drop):
+/// `ids` is the section's job ids in their new priority order. Queue
+/// order is the start order the pump uses, so earlier = downloads first.
+/// Only this partition's slots in the shared queue are permuted (the
+/// other section's jobs keep their exact positions); ids that are gone
+/// or unknown are skipped, and jobs missing from `ids` (queued by a
+/// race) keep their relative order after the listed ones.
+#[tauri::command]
+pub async fn reorder_downloads(state: State<'_, Arc<S>>, ids: Vec<u64>, hidden_scope: Option<bool>) -> CmdResult<()> {
+    let st = state.inner().clone();
+    let hidden = scope_of(hidden_scope);
+    guard_scope(&st, hidden).map_err(|e| e.to_string())?;
+    {
+        let mut q = st.dl_queue.lock().unwrap();
+        let slots: Vec<usize> = q
+            .iter()
+            .enumerate()
+            .filter(|(_, j)| j.hidden == hidden)
+            .map(|(i, _)| i)
+            .collect();
+        let mut cur: Vec<u64> = slots.iter().map(|&i| q[i].id).collect();
+        for (k, want) in ids.iter().enumerate() {
+            if k >= slots.len() {
+                break;
+            }
+            if cur[k] == *want {
+                continue;
+            }
+            if let Some(pos) = cur[k..].iter().position(|x| x == want) {
+                q.swap(slots[k], slots[k + pos]);
+                cur.swap(k, k + pos);
+            }
+        }
+    }
+    state::emit_jobs(&st.app, &st);
+    state::pump_downloads(st.clone());
     Ok(())
 }
 
@@ -1651,27 +1718,7 @@ pub async fn get_stats(state: State<'_, Arc<S>>, hidden_scope: Option<bool>) -> 
 
 // ---- hidden ----
 
-#[tauri::command]
-pub async fn get_hidden(state: State<'_, Arc<S>>) -> CmdResult<Vec<LibMangaDto>> {
-    let st = state.inner().clone();
-    run_blocking(move || {
-        if !st.hidden_unlocked.load(AO::SeqCst) {
-            anyhow::bail!("Hidden section is locked");
-        }
-        let db = st.db();
-        let cats = db.manga_categories();
-        Ok(db
-            .hidden_library()
-            .iter()
-            .map(|m| {
-                let mut d = LibMangaDto::from(m);
-                d.category_id = *cats.get(&m.id).unwrap_or(&0);
-                d
-            })
-            .collect())
-    })
-    .await
-}
+
 
 #[tauri::command]
 pub async fn hidden_status(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Value> {
@@ -3752,6 +3799,12 @@ pub async fn player_open(state: State<'_, Arc<S>>, manga_id: i64, chapter_id: i6
                     let _ = app2.emit("player-fs-click", serde_json::json!({}));
                 } else if name == "tachipi-esc" {
                     let _ = app2.emit("player-esc", serde_json::json!({}));
+                } else if name == "tachipi-mouse-pos" {
+                    // Distance from the mpv window's bottom edge (physical
+                    // px) — the fullscreen-bar wake signal while the
+                    // native window covers the webview (no DOM mousemove).
+                    let dist = ev["args"][1].as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(f64::MAX);
+                    let _ = app2.emit("player-mouse-pos", serde_json::json!({ "dist": dist }));
                 } else if name == "tachipi-thumb-render" {
                     let raw = ev["args"][1].as_str().unwrap_or("");
                     if let Ok(mut data) = serde_json::from_str::<serde_json::Value>(raw) {
@@ -4016,12 +4069,13 @@ pub async fn player_layout(state: State<'_, Arc<S>>, x: f64, y: f64, w: f64, h: 
 /// Thumbfast preview / player-settings popup (HTML, CSS z-index above
 /// the video) paints over playback at that rect — playback itself never
 /// moves or resizes. The frontend reports the popup's rect (CSS px +
-/// scale factor); `visible=false` (or w/h <= 0) restores the full video
+/// scale factor); `visible=false` (or an empty rect list) restores the full video
 /// surface. Must run on the main thread (window regions).
 #[tauri::command]
-pub async fn player_overlay_cutout(state: State<'_, Arc<S>>, x: f64, y: f64, w: f64, h: f64, scale: f64, visible: bool) -> CmdResult<()> {
+pub async fn player_overlay_cutout(state: State<'_, Arc<S>>, rects: Vec<(f64, f64, f64, f64)>, scale: f64, visible: bool) -> CmdResult<()> {
     let st = state.inner().clone();
-    // Windows: clip a hole out of the embedded child HWNDs (must run on the
+    let _hide_popup = visible && !rects.is_empty();
+    // Windows: clip holes out of the embedded child HWNDs (must run on the
     // main thread because window regions are UI-thread state).
     #[cfg(windows)]
     {
@@ -4029,20 +4083,13 @@ pub async fn player_overlay_cutout(state: State<'_, Arc<S>>, x: f64, y: f64, w: 
         let app2 = app.clone();
         let _ = app.run_on_main_thread(move || {
             let Some(parent) = main_window_hwnd(&app2) else { return };
-            if !visible || w <= 0.0 || h <= 0.0 {
-                st.player.set_overlay_cutout(parent, None);
-                return;
-            }
             let s = if scale > 0.0 { scale } else { 1.0 };
-            st.player.set_overlay_cutout(
-                parent,
-                Some((
-                    (x * s).round() as i32,
-                    (y * s).round() as i32,
-                    (w * s).round() as i32,
-                    (h * s).round() as i32,
-                )),
-            );
+            let phys: Vec<(i32, i32, i32, i32)> = if visible {
+                rects.iter().filter(|r| r.2 > 0.0 && r.3 > 0.0).map(|(rx, ry, rw, rh)| ((rx * s).round() as i32, (ry * s).round() as i32, (rw * s).round() as i32, (rh * s).round() as i32)).collect()
+            } else {
+                Vec::new()
+            };
+            st.player.set_overlay_cutout(parent, phys);
         });
     }
     // Linux embedded (X11 host): shape a popup-shaped hole out of the host
@@ -4053,20 +4100,13 @@ pub async fn player_overlay_cutout(state: State<'_, Arc<S>>, x: f64, y: f64, w: 
         let app2 = app.clone();
         let _ = app.run_on_main_thread(move || {
             let Some(parent) = main_window_hwnd(&app2) else { return };
-            if !visible || w <= 0.0 || h <= 0.0 {
-                st.player.set_overlay_cutout(parent, None);
-                return;
-            }
             let s = if scale > 0.0 { scale } else { 1.0 };
-            st.player.set_overlay_cutout(
-                parent,
-                Some((
-                    (x * s).round() as i32,
-                    (y * s).round() as i32,
-                    (w * s).round() as i32,
-                    (h * s).round() as i32,
-                )),
-            );
+            let phys: Vec<(i32, i32, i32, i32)> = if visible {
+                rects.iter().filter(|r| r.2 > 0.0 && r.3 > 0.0).map(|(rx, ry, rw, rh)| ((rx * s).round() as i32, (ry * s).round() as i32, (rw * s).round() as i32, (rh * s).round() as i32)).collect()
+            } else {
+                Vec::new()
+            };
+            st.player.set_overlay_cutout(parent, phys);
         });
         return Ok(());
     }
@@ -4077,9 +4117,8 @@ pub async fn player_overlay_cutout(state: State<'_, Arc<S>>, x: f64, y: f64, w: 
     // backends no-op in set_popup_hidden: popups are plain DOM there.)
     #[cfg(not(windows))]
     {
-        let _ = (x, y, w, h, scale);
         run_blocking(move || {
-            st.player.set_popup_hidden(visible);
+            st.player.set_popup_hidden(_hide_popup);
             Ok(())
         })
         .await?;

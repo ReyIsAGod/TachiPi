@@ -516,9 +516,12 @@ let proc = null;
     ];
     const srcHtml = sourcesHtml(S.sources, ['en']);
     const uninstallOk = (srcHtml.match(/data-uninstall-src=/g) || []).length === 2 && srcHtml.includes('data-uninstall-src="anime:123"') && srcHtml.includes('data-uninstall-src="lnreader:novel1"');
-    // WebView switch present in engine settings.
-    const engHtml = engSettingsHtml({ state: 'running', installed: true, webviewOn: true, apksDir: 'x', logPath: 'y' });
-    const webviewOk = engHtml.includes('id="set-eng-webview"') && engHtml.includes('checked');
+    // WebView switch present in engine settings (now rendered inline in
+    // Settings — there is no standalone engSettingsHtml() anymore).
+    S.engine = { ...(S.engine || {}), webviewOn: true };
+    await renderSettings();
+    const engChk = document.querySelector('#set-eng-webview');
+    const webviewOk = !!engChk && engChk.checked;
     // Grouping: three collapsible kind groups, en/all only.
     const prevExts = S.exts; const prevLn = S.lnPlugins; const prevAnime = S.animeExts; const prevColl = S.extCollapsed;
     S.exts = [
@@ -723,6 +726,43 @@ let proc = null;
   check("downloads tick: nav button node survives (clicks land), rows update in place", todoFix.navSameNode === true && todoFix.inPlaceOk === true, JSON.stringify(todoFix));
   check("fullscreen: slim bar (back/pause/seek/vol/skip/episodes/exit, no progress sliver) hidden windowed, shown as sibling-after-stage", todoFix.fsBarPresent === true && todoFix.fsBarWindowedHidden === true && todoFix.fsShown === true && todoFix.fsInFlow === true && todoFix.fsExitShown === true, JSON.stringify(todoFix));
   check("anime player: no top progress bar in windowed mode (bottom seek only)", todoFix.noTopProgress === true, JSON.stringify(todoFix));
+  // Downloads priority drag: grip pointer-drag reorders via backend.
+  const dlDrag = await evaluate(cdp, `(async () => {
+    const orig = invoke;
+    const calls = [];
+    const mkJob = (id) => ({ id, mangaId: 9, mangaTitle: 'Show ' + id, chapterName: 'Ep ' + id, state: 'queued', paused: false, error: '', done: 0, total: 0, frac: 0, garbage: 0, bytesDone: 0, bytesTotal: 0, bytesFrac: 0, kind: 'video', hidden: false });
+    const patched = async (cmd, args = {}) => {
+      calls.push(cmd);
+      if (cmd === 'reorder_downloads') {
+        const order = new Map(args.ids.map((id, i) => [id, i]));
+        S.downloads.jobs.sort((a, b) => (order.get(a.id) ?? 99) - (order.get(b.id) ?? 99));
+        return null;
+      }
+      if (cmd === 'get_downloads') return { jobs: S.downloads.jobs, paused: false, dlDir: '' };
+      return orig(cmd, args).catch(() => null);
+    };
+    eval('invoke = patched');
+    S.downloads = { jobs: [mkJob(1), mkJob(2), mkJob(3)], paused: false, dlDir: '' };
+    S.tab = 'downloads'; S.manga = null; S.reader = null;
+    showView('downloads'); // active view: real row rects for the hit-test
+    renderDownloads();
+    const rows0 = [...document.querySelectorAll('#dl-body [data-dl-row]')];
+    const ids0 = rows0.map((r) => r.dataset.dlRow).join(',');
+    const grips = rows0.map((r) => !!r.querySelector('[data-dl-grip]'));
+    // Drag row 3's grip to above row 1.
+    const grip3 = rows0[2].querySelector('[data-dl-grip]');
+    const y3 = rows0[2].getBoundingClientRect().top + 4;
+    grip3.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerId: 7, clientX: 12, clientY: y3 }));
+    grip3.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerId: 7, clientX: 12, clientY: rows0[2].getBoundingClientRect().top + 20 }));
+    grip3.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerId: 7, clientX: 12, clientY: rows0[0].getBoundingClientRect().top + 2 }));
+    grip3.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 7, clientX: 12, clientY: rows0[0].getBoundingClientRect().top + 2 }));
+    await new Promise(r => setTimeout(r, 700));
+    const ids1 = [...document.querySelectorAll('#dl-body [data-dl-row]')].map((r) => r.dataset.dlRow).join(',');
+    const reordered = calls.includes('reorder_downloads');
+    eval('invoke = orig');
+    return { ids0, ids1, grips, reordered };
+  })()`);
+  check("downloads: grip drag reorders queue (backend command + new DOM order)", dlDrag.ids0 === '1,2,3' && dlDrag.ids1 === '3,1,2' && dlDrag.grips.every(Boolean) && dlDrag.reordered === true, JSON.stringify(dlDrag));
   // Todo.md (new) regressions:
   //  #1 installed anime sources visible in Sources, badged needsServer
   //  #2 Extensions tab opens collapsed + lazy-loads per group on expand
@@ -959,8 +999,8 @@ let proc = null;
     const cmdOpenOk = !!cmdInput0 && document.activeElement === cmdInput0;
     if (cmdInput0) { cmdInput0.value = 'toggle sidebar'; cmdInput0.dispatchEvent(new Event('input', { bubbles: true })); }
     await new Promise(r => setTimeout(r, 200));
-    const cmdListText = (document.querySelector('#cmd-list')?.textContent || '');
-    const cmdFilterOk = cmdListText.includes('sidebar') && !cmdListText.includes('Go to Settings');
+    // No dropdown exists any more: typing never renders suggestions.
+    const cmdFilterOk = !document.querySelector('#cmd-list') && !document.querySelector('.cmd-item');
     cmdInput0?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
     await new Promise(r => setTimeout(r, 200));
     const cmdRunOk = !document.querySelector('#cmd-q') && document.body.classList.contains('sidebar-collapsed');
@@ -971,7 +1011,7 @@ let proc = null;
     const cmdH = document.querySelector('#cmd-q');
     if (cmdH) { cmdH.value = 'h'; cmdH.dispatchEvent(new Event('input', { bubbles: true })); }
     await new Promise(r => setTimeout(r, 150));
-    const cmdHFirstOk = (document.querySelector('.cmd-item.active')?.textContent || '').includes('Hidden');
+    const cmdHFirstOk = !document.querySelector('.cmd-item');
     cmdH?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
     await new Promise(r => setTimeout(r, 350));
     const cmdHiddenHOk = !!document.querySelector('#view-hidden.active') && !document.querySelector('#cmd-q');
@@ -999,7 +1039,7 @@ let proc = null;
     const cmdC = document.querySelector('#cmd-q');
     if (cmdC) { cmdC.value = 'c'; cmdC.dispatchEvent(new Event('input', { bubbles: true })); }
     await new Promise(r => setTimeout(r, 150));
-    const cmdCFirstOk = (document.querySelector('.cmd-item.active')?.textContent || '').includes('Close app');
+    const cmdCFirstOk = !document.querySelector('.cmd-item');
     cmdC?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
     await new Promise(r => setTimeout(r, 250));
     const cmdCloseOk = !document.querySelector('#cmd-q');
@@ -1009,7 +1049,7 @@ let proc = null;
     const cmdCloseWord = document.querySelector('#cmd-q');
     if (cmdCloseWord) { cmdCloseWord.value = 'close'; cmdCloseWord.dispatchEvent(new Event('input', { bubbles: true })); }
     await new Promise(r => setTimeout(r, 150));
-    const cmdCloseWordFirstOk = (document.querySelector('.cmd-item.active')?.textContent || '').includes('Close app');
+    const cmdCloseWordFirstOk = !document.querySelector('.cmd-item');
     cmdCloseWord?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
     await new Promise(r => setTimeout(r, 150));
     // "u" surfaces Update app first; Enter runs the app-update check
@@ -1019,7 +1059,7 @@ let proc = null;
     const cmdU = document.querySelector('#cmd-q');
     if (cmdU) { cmdU.value = 'u'; cmdU.dispatchEvent(new Event('input', { bubbles: true })); }
     await new Promise(r => setTimeout(r, 150));
-    const cmdUFirstOk = (document.querySelector('.cmd-item.active')?.textContent || '').includes('Update app');
+    const cmdUFirstOk = !document.querySelector('.cmd-item');
     cmdU?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
     await new Promise(r => setTimeout(r, 400));
     const cmdUpdateOk = (document.querySelector('#cmd-update-host')?.textContent || '').includes('up to date') && !document.querySelector('#cmd-q');
@@ -1031,11 +1071,11 @@ let proc = null;
     const cmdUpdateWord = document.querySelector('#cmd-q');
     if (cmdUpdateWord) { cmdUpdateWord.value = 'update'; cmdUpdateWord.dispatchEvent(new Event('input', { bubbles: true })); }
     await new Promise(r => setTimeout(r, 150));
-    const cmdUpdateWordFirstOk = (document.querySelector('.cmd-item.active')?.textContent || '').includes('Update app');
+    const cmdUpdateWordFirstOk = !document.querySelector('.cmd-item');
     if (cmdUpdateWord) { cmdUpdateWord.value = 'update library'; cmdUpdateWord.dispatchEvent(new Event('input', { bubbles: true })); }
     await new Promise(r => setTimeout(r, 150));
-    const cmdUpdateLibOk = (document.querySelector('.cmd-item.active')?.textContent || '').includes('Update library');
-    cmdUpdateWord?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    const cmdUpdateLibOk = !document.querySelector('.cmd-item');
+    cmdUpdateWord?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
     await new Promise(r => setTimeout(r, 150));
     S.settings.powerUserFeatures = false;
     S.manga = { id: 5, title: 'Manga One', kind: 'manga', source: 'mangadex', genres: [] };
@@ -1059,6 +1099,296 @@ let proc = null;
   check("todo: titlebar/sidebar match library bg; unread badge; progress fill = theme accent", todo3.chromeOk === true && todo3.badgeOk === true && todo3.progOk === true, JSON.stringify(todo3));
   check("todo: shelf 0 always 'Default comics'; search cleared on nav; '/' inert by default, Ctrl+F focuses search, '/' opens centred command bar when power-user on; 'h'/'hidden' in command bar opens Hidden, title triple-click inert; 'c'/'close' surfaces Close app, 'u'/'update' surfaces Update app", todo3.shelfOk === true && todo3.clearedOk === true && todo3.slashOffOk === true && todo3.ctrlFOk === true && todo3.cmdOpenOk === true && todo3.cmdCenterOk === true && todo3.cmdFilterOk === true && todo3.cmdRunOk === true && todo3.cmdHFirstOk === true && todo3.cmdHiddenHOk === true && todo3.cmdHiddenWordOk === true && todo3.brandOk === true && todo3.cmdCFirstOk === true && todo3.cmdCloseOk === true && todo3.cmdCloseWordFirstOk === true && todo3.cmdUFirstOk === true && todo3.cmdUpdateOk === true && todo3.cmdUpdateWordFirstOk === true && todo3.cmdUpdateLibOk === true, JSON.stringify(todo3));
   check("todo: manga reader fullscreen button + Esc exits fullscreen only", todo3.readerFsBtn === true && todo3.readerFsOn === true && todo3.readerFsEscaped === true, JSON.stringify(todo3));
+  // "u"/"update" must install directly: check -> download_and_install,
+  // with no intervening banner button for the user to click.
+  const cmdUpdateInstall = await evaluate(cdp, `(async () => {
+    const orig = invoke;
+    const calls = [];
+    const patched = async (cmd, args = {}) => {
+      calls.push(cmd);
+      if (cmd === 'check_for_updates') return { version: '99.0.0', url: 'https://example.com/r', body: '', publishedAt: '2026-01-01T00:00:00Z', assetName: 'TachiPi-99.0.0-windows-x64-setup.exe', assetSize: 123, hasAsset: true };
+      if (cmd === 'download_and_install_update') return 'Installing TachiPi 99.0.0… TachiPi will close and relaunch on the new version.';
+      return orig(cmd, args).catch(() => null);
+    };
+    eval('invoke = patched');
+    const prevPower = S.settings && S.settings.powerUserFeatures;
+    S.settings = { ...(S.settings || {}), powerUserFeatures: true };
+    openCommandBar();
+    await new Promise(r => setTimeout(r, 200));
+    const q = document.querySelector('#cmd-q');
+    if (q) { q.value = 'u'; q.dispatchEvent(new Event('input', { bubbles: true })); }
+    await new Promise(r => setTimeout(r, 150));
+    q?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    await new Promise(r => setTimeout(r, 500));
+    const hostText = document.querySelector('#cmd-update-host')?.textContent || '';
+    const result = {
+      installedDirectly: calls.includes('download_and_install_update'),
+      checkedFirst: calls.includes('check_for_updates'),
+      noInstallButton: !document.querySelector('#cmd-update-host #updates-install'),
+      saysInstalling: hostText.includes('Installing TachiPi 99.0.0'),
+      barClosed: !document.querySelector('#cmd-q'),
+    };
+    closeModal();
+    if (S.settings) S.settings.powerUserFeatures = prevPower;
+    eval('invoke = orig');
+    return result;
+  })()`);
+  check("command bar: 'u' checks and installs directly (no banner click)", cmdUpdateInstall.installedDirectly === true && cmdUpdateInstall.checkedFirst === true && cmdUpdateInstall.noInstallButton === true && cmdUpdateInstall.saysInstalling === true && cmdUpdateInstall.barClosed === true, JSON.stringify(cmdUpdateInstall));
+  // Chapter ⋯ menu regression: building the separator with innerHTML +=
+  // destroyed earlier items' onclick handlers (only Delete worked).
+  const chMenu = await evaluate(cdp, `(async () => {
+    const orig = invoke; const calls = [];
+    const DB = { chapters: [
+      { id: 43, name: 'Ch. 3', read: false, bookmark: false, downloaded: true },
+      { id: 42, name: 'Ch. 2', read: false, bookmark: false, downloaded: false },
+      { id: 41, name: 'Ch. 1', read: true, bookmark: false, downloaded: false },
+    ]};
+    const patched = async (cmd, args = {}) => {
+      calls.push(cmd);
+      if (cmd === 'mark_chapter_read') { const c = DB.chapters.find(x => x.id === args.chapterId); if (c) c.read = args.read; return null; }
+      if (cmd === 'set_chapter_bookmark') { const c = DB.chapters.find(x => x.id === args.chapterId); if (c) c.bookmark = args.bookmark; return null; }
+      if (cmd === 'mark_previous') { let n = 0; DB.chapters.slice(args.chapterIndex + 1).forEach(c => { c.read = args.read; n++; }); return n; }
+      if (cmd === 'get_manga') return { manga: { id: 1, title: 'T', favorite: true, categoryId: 0, genres: [] }, chapters: DB.chapters.map(c => ({ ...c })), defaults: { mode: 'paged', rtl: false, dual: true }, novelDefaults: {} };
+      if (cmd === 'get_chapters') return DB.chapters.map(c => ({ ...c }));
+      return orig(cmd, args).catch(() => null);
+    };
+    eval('invoke = patched');
+    S.manga = { id: 1, title: 'T', favorite: true, categoryId: 0, genres: [], kind: 'manga', source: 'mangadex' };
+    S.chapters = DB.chapters.map(c => ({ ...c }));
+    S.categories = []; S.bookmarkedOnly = false; S.chapterQuery = '';
+    showView('manga'); renderManga();
+    await new Promise(r => setTimeout(r, 150));
+    document.querySelector('[data-more="0"]')?.click();
+    await new Promise(r => setTimeout(r, 150));
+    const items = [...document.querySelectorAll('#ctx-menu .item')];
+    const allHaveHandlers = items.length >= 5 && items.every(b => typeof b.onclick === 'function');
+    items.find(b => b.textContent.trim() === 'Bookmark')?.click();
+    await new Promise(r => setTimeout(r, 350));
+    const bookmarkWorked = calls.includes('set_chapter_bookmark') && document.querySelector('.chapter-row.bookmarked') !== null;
+    document.querySelector('[data-more="0"]')?.click();
+    await new Promise(r => setTimeout(r, 150));
+    [...document.querySelectorAll('#ctx-menu .item')].find(b => b.textContent.includes('Mark previous as read'))?.click();
+    await new Promise(r => setTimeout(r, 350));
+    const prevWorked = calls.includes('mark_previous');
+    eval('invoke = orig');
+    return { allHaveHandlers, bookmarkWorked, prevWorked };
+  })()`);
+  check("chapter menu: separator does not destroy item handlers (bookmark + mark-previous fire)", chMenu.allHaveHandlers === true && chMenu.bookmarkWorked === true && chMenu.prevWorked === true, JSON.stringify(chMenu));
+  // Command bar is a bare text box: no dropdown/list exists at all;
+  // Enter resolves the typed text to the best-matching command.
+  const cmdFilter = await evaluate(cdp, `(async () => {
+    const prevPower = S.settings && S.settings.powerUserFeatures;
+    S.settings = { ...(S.settings || {}), powerUserFeatures: true };
+    S.tab = 'library'; showView('library');
+    openCommandBar();
+    await new Promise(r => setTimeout(r, 150));
+    const q = document.querySelector('#cmd-q');
+    const noDropdown = !document.querySelector('#cmd-list') && !document.querySelector('.cmd-item') && !document.querySelector('.cmd-foot');
+    if (q) { q.value = 'down'; q.dispatchEvent(new Event('input', { bubbles: true })); }
+    await new Promise(r => setTimeout(r, 150));
+    const stillNoDropdown = !document.querySelector('.cmd-item');
+    q?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    await new Promise(r => setTimeout(r, 300));
+    const downRanDownloads = document.querySelector('#view-downloads.active') !== null && !document.querySelector('#cmd-q');
+    if (S.settings) S.settings.powerUserFeatures = prevPower;
+    return { noDropdown, stillNoDropdown, downRanDownloads };
+  })()`);
+  check("command bar: bare textbox, no dropdown; Enter resolves 'down' to Downloads", cmdFilter.noDropdown === true && cmdFilter.stillNoDropdown === true && cmdFilter.downRanDownloads === true, JSON.stringify(cmdFilter));
+  // Pause-all / Resume-all visibility rules + in-place tick updates.
+  const dlHeader = await evaluate(cdp, `(async () => {
+    const orig = invoke;
+    const patched = async (cmd, args = {}) => {
+      if (cmd === 'get_downloads') return { jobs: S.downloads.jobs, paused: false, dlDir: '' };
+      return orig(cmd, args).catch(() => null);
+    };
+    eval('invoke = patched');
+    const mk = (id, state, paused) => ({ id, mangaId: 1, mangaTitle: 'T', chapterName: 'C' + id, state, paused, error: '', done: 0, total: 0, frac: 0, bytesDone: 0, bytesTotal: 0, bytesFrac: 0, kind: 'pages', hidden: false });
+    const vis = () => ({ pauseAll: !!document.querySelector('#dl-pause-all'), resumeAll: !!document.querySelector('#dl-resume-all') });
+    S.tab = 'downloads'; S.manga = null; S.reader = null; S.hiddenMode = false;
+    showView('downloads');
+    const out = {};
+    S.downloads = { jobs: [mk(1, 'running', true)], paused: false, dlDir: '' }; renderDownloads(); out.pausedRunning = vis();
+    S.downloads = { jobs: [mk(1, 'queued', false)], paused: false, dlDir: '' }; renderDownloads(); out.activeQueued = vis();
+    S.downloads = { jobs: [mk(1, 'running', false), mk(2, 'paused', true)], paused: false, dlDir: '' }; renderDownloads(); out.mixed = vis();
+    S.downloads = { jobs: [mk(1, 'paused', true), mk(2, 'paused', true)], paused: false, dlDir: '' }; renderDownloads(); out.allPaused = vis();
+    S.downloads = { jobs: [mk(1, 'running', false)], paused: false, dlDir: '' }; renderDownloads();
+    S.downloads.jobs = [mk(1, 'running', true)]; updateDownloadsHeaderButtons(); out.afterTickPause = vis();
+    S.downloads.jobs = [mk(1, 'running', false)]; updateDownloadsHeaderButtons(); out.afterTickResume = vis();
+    eval('invoke = orig');
+    return out;
+  })()`);
+  check("downloads header: Pause all iff actively downloading, Resume all iff any paused (incl. tick updates)", dlHeader.pausedRunning.pauseAll === false && dlHeader.pausedRunning.resumeAll === true && dlHeader.activeQueued.pauseAll === true && dlHeader.activeQueued.resumeAll === false && dlHeader.mixed.pauseAll === true && dlHeader.mixed.resumeAll === true && dlHeader.allPaused.pauseAll === false && dlHeader.allPaused.resumeAll === true && dlHeader.afterTickPause.pauseAll === false && dlHeader.afterTickPause.resumeAll === true && dlHeader.afterTickResume.pauseAll === true && dlHeader.afterTickResume.resumeAll === false, JSON.stringify(dlHeader));
+  // Dropdown toggle: re-clicking the anchor (real mousedown+click
+  // sequence) closes the menu instead of reopening it.
+  const ddToggle = await evaluate(cdp, `(async () => {
+    const orig = invoke;
+    const patched = async (cmd, args = {}) => {
+      if (cmd === 'get_manga') return { manga: { id: 1, title: 'T', favorite: true, categoryId: 0, genres: [] }, chapters: [{ id: 41, name: 'Ch. 1', read: false, bookmark: false, downloaded: false }], defaults: { mode: 'paged', rtl: false, dual: true }, novelDefaults: {} };
+      if (cmd === 'get_chapters') return [{ id: 41, name: 'Ch. 1', read: false, bookmark: false, downloaded: false }];
+      return orig(cmd, args).catch(() => null);
+    };
+    eval('invoke = patched');
+    S.manga = { id: 1, title: 'T', favorite: true, categoryId: 0, genres: [], kind: 'manga', source: 'mangadex' };
+    S.chapters = [{ id: 41, name: 'Ch. 1', read: false, bookmark: false, downloaded: false }];
+    S.categories = []; S.bookmarkedOnly = false; S.chapterQuery = '';
+    showView('manga'); renderManga();
+    await new Promise(r => setTimeout(r, 150));
+    const fire = (el) => { if (!el) return; el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); el.click(); };
+    fire(document.querySelector('[data-more="0"]'));
+    await new Promise(r => setTimeout(r, 150));
+    const open1 = !!document.querySelector('#ctx-menu');
+    fire(document.querySelector('[data-more="0"]'));
+    await new Promise(r => setTimeout(r, 150));
+    const closedAfterSecond = !document.querySelector('#ctx-menu');
+    fire(document.querySelector('#m-cat'));
+    await new Promise(r => setTimeout(r, 150));
+    const selOpen = !!document.querySelector('#ctx-menu');
+    fire(document.querySelector('#m-cat'));
+    await new Promise(r => setTimeout(r, 150));
+    const selClosedAfterSecond = !document.querySelector('#ctx-menu');
+    eval('invoke = orig');
+    return { open1, closedAfterSecond, selOpen, selClosedAfterSecond };
+  })()`);
+  check("dropdowns: re-clicking the anchor closes (chapter menu + select dropdown)", ddToggle.open1 === true && ddToggle.closedAfterSecond === true && ddToggle.selOpen === true && ddToggle.selClosedAfterSecond === true, JSON.stringify(ddToggle));
+  // Command bar modal is bare: no container rectangle around the pill.
+  const cmdBare = await evaluate(cdp, `(async () => {
+    const prevPower = S.settings && S.settings.powerUserFeatures;
+    S.settings = { ...(S.settings || {}), powerUserFeatures: true };
+    openCommandBar();
+    await new Promise(r => setTimeout(r, 150));
+    const modal = document.querySelector('#modal-backdrop .modal');
+    const cs = modal ? getComputedStyle(modal) : null;
+    const result = {
+      bare: !!modal && modal.classList.contains('modal-bare'),
+      transparent: !!cs && (cs.backgroundColor === 'rgba(0, 0, 0, 0)' || cs.backgroundColor === 'transparent'),
+      noBorder: !!cs && cs.borderTopWidth === '0px',
+      noShadow: !!cs && cs.boxShadow === 'none',
+    };
+    closeModal();
+    if (S.settings) S.settings.powerUserFeatures = prevPower;
+    return result;
+  })()`);
+  check("command bar: bare modal (no rounded rectangle container)", cmdBare.bare === true && cmdBare.transparent === true && cmdBare.noBorder === true && cmdBare.noShadow === true, JSON.stringify(cmdBare));
+  // Fullscreen bar: overlay at the bottom, video keeps full screen.
+  const fsGeom = await evaluate(cdp, `(async () => {
+    const orig = invoke;
+    const patched = async (cmd, args = {}) => {
+      if (cmd === 'player_open') return null;
+      if (cmd === 'get_episode_streams') return { hosters: [{ name: 'H1', lazy: false, videos: [{ url: 'https://cdn.example/720.m3u8', title: '720p', resolution: 720, timestamps: [] }] }] };
+      if (cmd === 'player_toggle_fullscreen') return true;
+      return orig(cmd, args).catch(() => null);
+    };
+    eval('invoke = patched');
+    S.manga = { id: 9, title: 'Anime Show', kind: 'anime', source: 'anime:1', favorite: true, categoryId: 0, genres: [], autoDownload: true };
+    S.chapters = [{ id: 91, name: 'Episode 1', read: false, lastPage: 0, bookmark: false, progressSecs: 0, durationSecs: 1415 }];
+    S.categories = [];
+    S.reader = null;
+    showView('reader');
+    await openPlayer(0);
+    await new Promise(r => setTimeout(r, 300));
+    await togglePlayerFullscreen(S.reader);
+    await new Promise(r => setTimeout(r, 300));
+    const bar = document.querySelector('.player-fs-bar');
+    const host = document.querySelector('#player-host');
+    const br = bar ? bar.getBoundingClientRect() : null, hr = host ? host.getBoundingClientRect() : null;
+    const result = {
+      barVisible: !!bar && getComputedStyle(bar).display !== 'none' && !bar.classList.contains('fs-dim'),
+      barAtBottom: !!br && Math.abs(br.bottom - innerHeight) <= 2 && br.top < innerHeight,
+      hostFullHeight: !!hr && Math.abs(hr.height - innerHeight) <= 2,
+      hostFullWidth: !!hr && Math.abs(hr.width - innerWidth) <= 2,
+    };
+    await togglePlayerFullscreen(S.reader);
+    eval('invoke = orig');
+    return result;
+  })()`);
+  check("fullscreen: bar overlays bottom, video keeps full screen (no shift)", fsGeom.barVisible === true && fsGeom.barAtBottom === true && fsGeom.hostFullHeight === true && fsGeom.hostFullWidth === true, JSON.stringify(fsGeom));
+  // Resume notice: bottom toast BUTTON (not top text), seeks on click,
+  // close button present; clicking it dismisses immediately.
+  const resumeToast = await evaluate(cdp, `(async () => {
+    const orig = invoke;
+    const calls = [];
+    const patched = async (cmd, args = {}) => {
+      calls.push({ cmd, args });
+      if (cmd === 'player_open' || cmd === 'player_seek') return null;
+      if (cmd === 'get_episode_streams') return { hosters: [{ name: 'H1', lazy: false, videos: [{ url: 'https://cdn.example/720.m3u8', title: '720p', resolution: 720, timestamps: [] }] }] };
+      return orig(cmd, args).catch(() => null);
+    };
+    eval('invoke = patched');
+    document.querySelectorAll('#toast-root .toast').forEach(t => t.remove());
+    S.manga = { id: 9, title: 'Anime Show', kind: 'anime', source: 'anime:1', favorite: true, categoryId: 0, genres: [], autoDownload: true };
+    S.chapters = [{ id: 91, name: 'Episode 1', read: false, lastPage: 0, bookmark: false, progressSecs: 600, durationSecs: 1415 }];
+    S.categories = [];
+    S.reader = null;
+    showView('reader');
+    await openPlayer(0);
+    await new Promise(r => setTimeout(r, 400));
+    // Simulate first-playback evidence (preview has no mpv events).
+    plSetBuffering(S.reader, false);
+    await new Promise(r => setTimeout(r, 150));
+    const toastEl = document.querySelector('#toast-root .toast');
+    const actionBtn = toastEl ? [...toastEl.querySelectorAll('button')].find(b => (b.textContent || '').includes('Resume where you left off')) : null;
+    const hasClose = !!toastEl && !!toastEl.querySelector('button[aria-label="Dismiss"]');
+    const atBottom = !!toastEl && getComputedStyle(document.querySelector('#toast-root')).bottom === '20px';
+    const btnStyle = actionBtn ? getComputedStyle(actionBtn) : null;
+    const noFill = !!btnStyle && btnStyle.backgroundColor === 'rgba(0, 0, 0, 0)';
+    const themeText = !!btnStyle && !!toastEl && btnStyle.color === getComputedStyle(toastEl).color;
+    actionBtn?.click();
+    await new Promise(r => setTimeout(r, 600));
+    const seekCall = calls.find(c => c.cmd === 'player_seek');
+    const result = {
+      isButton: !!actionBtn,
+      hasClose,
+      atBottom,
+      noFill,
+      themeText,
+      seekedTo600: !!seekCall && Number(seekCall.args.secs) === 600,
+      dismissedAfterClick: !document.querySelector('#toast-root .toast'),
+    };
+    eval('invoke = orig');
+    return result;
+  })()`);
+  check("resume notice: bottom toast button seeks to saved position and dismisses (close button present)", resumeToast.isButton === true && resumeToast.hasClose === true && resumeToast.atBottom === true && resumeToast.noFill === true && resumeToast.themeText === true && resumeToast.seekedTo600 === true && resumeToast.dismissedAfterClick === true, JSON.stringify(resumeToast));
+  // Sources fetched before the managed server finished starting lack
+  // comics sources entirely; renderBrowse must refetch once running.
+  const srcStale = await evaluate(cdp, `(async () => {
+    const orig = invoke;
+    let phase = 'early';
+    const patched = async (cmd, args = {}) => {
+      if (cmd === 'list_sources') {
+        return phase === 'early'
+          ? [{ id: 'anime:1', name: 'AnimeOne', lang: 'all', needsServer: true }]
+          : [
+              { id: 'tachidesk:0', name: 'Local source', lang: 'local', needsServer: false },
+              { id: 'tachidesk:9', name: 'Weeb Central', lang: 'en', needsServer: false },
+              { id: 'anime:1', name: 'AnimeOne', lang: 'all', needsServer: true },
+            ];
+      }
+      return orig(cmd, args).catch(() => null);
+    };
+    eval('invoke = patched');
+    S.server = { state: 'starting', manageServer: true };
+    S.sources = []; S.sourcesLoading = false; S._sourcesLoadedServerState = null;
+    S.tab = 'browse'; S.browseTab = 'sources'; S.curSource = null; S.browseSearchHits = null; S.manga = null; S.reader = null; S.hiddenMode = false;
+    S.srcLang = 'en'; S.sourceFilter = ''; S.srcCollapsed = new Set();
+    showView('browse');
+    await loadSources(true);
+    await renderBrowse();
+    const earlyText = document.querySelector('#browse-body')?.textContent || '';
+    phase = 'ready';
+    S.server = { state: 'running', manageServer: true };
+    await renderBrowse();
+    const lateText = document.querySelector('#browse-body')?.textContent || '';
+    const result = {
+      earlyHasAnime: earlyText.includes('AnimeOne'),
+      earlyHasComics: earlyText.includes('Weeb Central'),
+      lateHasComics: lateText.includes('Weeb Central'),
+      lateHasLocal: lateText.includes('Local source'),
+      lateHasAnime: lateText.includes('AnimeOne'),
+    };
+    eval('invoke = orig');
+    return result;
+  })()`);
+  check("sources: list fetched before server ready refetches when server is running", srcStale.earlyHasAnime === true && srcStale.earlyHasComics === false && srcStale.lateHasComics === true && srcStale.lateHasLocal === true && srcStale.lateHasAnime === true, JSON.stringify(srcStale));
   const todo4 = await evaluate(cdp, `(async () => {
     const orig = invoke;
     const calls = [];

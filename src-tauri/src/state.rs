@@ -37,6 +37,13 @@ pub struct DlJob {
     /// pump may run it despite `dl_paused`. Cleared when a global pause
     /// cancels it back to queued, and on global unpause/retry.
     pub override_pause: bool,
+    /// Worker generation: bumped whenever a job is (re)started outside
+    /// the pump (resume/retry/unpause-restart). A worker captures the
+    /// gen at spawn; finish_download ignores completions whose gen no
+    /// longer matches — otherwise pausing then quickly resuming (while
+    /// the cancelled worker is still dying) let the stale worker's
+    /// finish remove/transition the freshly resumed job.
+    pub gen: u64,
     /// Partition the job belongs to (series was Hidden when queued):
     /// downloads tabs/events filter on it so Hidden jobs never surface in
     /// the main app's Downloads tab (and vice versa).
@@ -61,6 +68,9 @@ pub struct AppState {
     pub dl_queue: Mutex<Vec<DlJob>>,
     pub dl_paused: AtomicBool,
     pub dl_next_id: AtomicU64,
+    /// A single progress-ticker thread serves the whole queue while any
+    /// job runs (claimed via CAS by pump_downloads; see ensure_dl_ticker).
+    pub dl_ticker_active: AtomicBool,
     pub hidden_unlocked: AtomicBool,
     pub app: AppHandle,
     /// Base URL (`http://127.0.0.1:<port>`) of the app's own loopback image
@@ -151,6 +161,7 @@ impl AppState {
             dl_queue: Mutex::new(Vec::new()),
             dl_paused: AtomicBool::new(false),
             dl_next_id: AtomicU64::new(0),
+            dl_ticker_active: AtomicBool::new(false),
             hidden_unlocked: AtomicBool::new(false),
             app,
             image_base: Mutex::new(String::new()),
@@ -952,57 +963,101 @@ pub fn emit_jobs(app: &AppHandle, state: &AppState) {
 
 // ---------- downloads engine ----------
 
+/// One queued job handed to a worker thread:
+/// (id, source, manga key, chapter key, manga dir, chapter dirname, cbz,
+/// progress, chapter id, hidden partition, worker generation).
+type DlJobRun = (u64, Arc<dyn Source>, String, String, PathBuf, String, bool, Arc<Progress>, i64, bool, u64);
+
+/// The single progress-ticker thread for the whole queue: push snapshots
+/// while any job is running, but only when something actually changed
+/// (a paused job used to re-serialize and emit the whole queue every
+/// 300ms forever). Claimed via CAS so concurrent jobs share one ticker
+/// instead of one thread (and one event burst) per job.
+fn ensure_dl_ticker(state: Arc<AppState>) {
+    if state.dl_ticker_active.compare_exchange(false, true, AO::SeqCst, AO::SeqCst).is_err() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let mut last_sig = String::new();
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let (sig, still_active) = {
+                let q = state.dl_queue.lock().unwrap();
+                let sig = q
+                    .iter()
+                    .map(|j| {
+                        format!(
+                            "{}:{}:{}:{}:{}:{}:{}:{}",
+                            j.id,
+                            j.state,
+                            j.prog.done.load(AO::SeqCst),
+                            j.prog.total.load(AO::SeqCst),
+                            j.prog.bytes_done.load(AO::SeqCst),
+                            j.prog.bytes_total.load(AO::SeqCst),
+                            j.user_paused,
+                            j.override_pause
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                // Only RUNNING jobs have progress to report; paused-only
+                // queues don't need a ticker waking every 300ms (state
+                // changes there are emitted by the commands directly).
+                (sig, q.iter().any(|j| j.state == "running"))
+            };
+            if sig != last_sig {
+                last_sig = sig;
+                emit_jobs(&state.app, &state);
+            }
+            if !still_active {
+                // Release the claim, then re-check: a pump that raced us
+                // (its CAS failed while we still held the claim) must not
+                // be left without a ticker for the job it just started.
+                state.dl_ticker_active.store(false, AO::SeqCst);
+                let still2 = state.dl_queue.lock().unwrap().iter().any(|j| j.state == "running");
+                if still2 && !state.dl_ticker_active.swap(true, AO::SeqCst) {
+                    continue;
+                }
+                break;
+            }
+        }
+    });
+}
+
 pub fn pump_downloads(state: Arc<AppState>) {
     let global_paused = state.dl_paused.load(AO::SeqCst);
-    let job = {
+    // Start EVERY eligible queued job, not one per pump call. The pump
+    // used to start a single job and rely on each queue call pumping
+    // once more — so individual download clicks ran concurrently (one
+    // pump per click) while a bulk "download all" (one pump for the
+    // whole batch) ran strictly one chapter/episode at a time, and
+    // mixed batches ran one-per-batch. Starting all eligible jobs
+    // here makes bulk queues behave like repeated individual clicks.
+    // A job explicitly resumed while the global pause is on
+    // (override_pause) may run despite it; everything else waits.
+    let jobs: Vec<DlJobRun> = {
         let mut q = state.dl_queue.lock().unwrap();
-        // A job explicitly resumed while the global pause is on
-        // (override_pause) may run despite it; everything else waits.
-        let Some(j) = q.iter_mut().find(|j| j.state == "queued" && !j.user_paused && (!global_paused || j.override_pause)) else { return };
-        j.state = "running".into();
-        (j.id, j.src.clone(), j.mkey.clone(), j.ckey.clone(), j.mdir.clone(), j.dirname.clone(), j.cbz, j.prog.clone(), j.chapter_id, j.hidden)
-    };
-    let (id, src, mk, ck, dir, name, cbz, prog, chapter_id, job_hidden) = job;
-    // progress ticker: push snapshots while this job runs, but only when
-    // something actually changed (a paused job used to re-serialize and
-    // emit the whole queue every 300ms forever).
-    {
-        let st = state.clone();
-        std::thread::spawn(move || {
-            let mut last_sig = String::new();
-            loop {
-                std::thread::sleep(std::time::Duration::from_millis(300));
-                let (sig, still_running) = {
-                    let q = st.dl_queue.lock().unwrap();
-                    let sig = q
-                        .iter()
-                        .map(|j| {
-                            format!(
-                                "{}:{}:{}:{}:{}:{}:{}:{}",
-                                j.id,
-                                j.state,
-                                j.prog.done.load(AO::SeqCst),
-                                j.prog.total.load(AO::SeqCst),
-                                j.prog.bytes_done.load(AO::SeqCst),
-                                j.prog.bytes_total.load(AO::SeqCst),
-                                j.user_paused,
-                                j.override_pause
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    (sig, q.iter().any(|j| j.id == id && (j.state == "running" || j.state == "paused")))
-                };
-                if !still_running {
-                    break;
-                }
-                if sig != last_sig {
-                    last_sig = sig;
-                    emit_jobs(&st.app, &st);
-                }
+        let mut v = Vec::new();
+        for j in q.iter_mut() {
+            if j.state == "queued" && !j.user_paused && (!global_paused || j.override_pause) {
+                j.state = "running".into();
+                v.push((j.id, j.src.clone(), j.mkey.clone(), j.ckey.clone(), j.mdir.clone(), j.dirname.clone(), j.cbz, j.prog.clone(), j.chapter_id, j.hidden, j.gen));
             }
-        });
+        }
+        v
+    };
+    if jobs.is_empty() {
+        return;
     }
+    ensure_dl_ticker(state.clone());
+    for job in jobs {
+        spawn_download_job(state.clone(), job);
+    }
+    emit_jobs(&state.app, &state);
+}
+
+fn spawn_download_job(state: Arc<AppState>, job: DlJobRun) {
+    let (id, src, mk, ck, dir, name, cbz, prog, chapter_id, job_hidden, gen) = job;
     let st = state.clone();
     std::thread::spawn(move || {
         // Hidden jobs write under the Hidden root: make sure it exists and
@@ -1114,9 +1169,8 @@ pub fn pump_downloads(state: Arc<AppState>) {
         } else {
             downloads::download_chapter(&*src, &mk, &ck, &dir, &name, cbz, &prog)
         };
-        finish_download(&st, id, r);
+        finish_download(&st, id, gen, r);
     });
-    emit_jobs(&state.app, &state);
 }
 
 /// User's anime Sub/Dub preference ("sub" | "dub" | "auto"; default "sub"
@@ -1178,10 +1232,13 @@ pub fn anime_audio_pref_for_chapter(db: &Db, chapter_id: i64) -> String {
     }
 }
 
-pub fn finish_download(state: &Arc<AppState>, id: u64, r: anyhow::Result<()>) {
+pub fn finish_download(state: &Arc<AppState>, id: u64, gen: u64, r: anyhow::Result<()>) {
     {
         let mut q = state.dl_queue.lock().unwrap();
-        if let Some(pos) = q.iter().position(|j| j.id == id) {
+        // Stale worker (job was restarted under it — gen bumped by
+        // resume/retry/unpause): its result must not transition or
+        // remove the fresh run. The fresh worker owns the job now.
+        if let Some(pos) = q.iter().position(|j| j.id == id && j.gen == gen) {
             let cancelled = q[pos].prog.cancel.load(AO::SeqCst);
             match r {
                 Ok(()) => {
@@ -1229,8 +1286,8 @@ pub fn finish_download(state: &Arc<AppState>, id: u64, r: anyhow::Result<()>) {
     pump_downloads(state.clone());
 }
 
-/// After a background merge changed the DB, ask the frontend to refresh
-/// (library/progress views). Emitted by the sync watcher itself.
+// (After a background merge changes the DB, the sync watcher itself
+// emits the refresh the frontend needs — see sync.rs.)
 
 /// Queues the given chapters of one series (skipping on-disk/queued ones).
 pub fn queue_chapter_rows(state: &AppState, m: &db::Manga, chs: Vec<db::Chapter>) -> anyhow::Result<usize> {
@@ -1263,6 +1320,7 @@ pub fn queue_chapter_rows(state: &AppState, m: &db::Manga, chs: Vec<db::Chapter>
                 error: String::new(),
                 user_paused: false,
                 override_pause: false,
+                gen: 0,
                 hidden: m.hidden,
             });
             added += 1;

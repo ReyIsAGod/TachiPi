@@ -75,8 +75,6 @@ body.player-fullscreen #app, body.reader-fullscreen #app { border-radius: 0; }
 .thumb-fallback { display: flex; align-items: center; justify-content: center; color: var(--faint); }
 .manga-cover-fallback { display: flex; align-items: center; justify-content: center; }
 .badge.lib .ic { width: 12px; height: 12px; vertical-align: -2px; }
-.bm-mark { display: inline-flex; align-items: center; margin-left: 6px; color: var(--gold-text); vertical-align: -3px; }
-.bm-mark .ic { width: 14px; height: 14px; }
 .menu-ic { display: inline-flex; align-items: center; flex: 0 0 auto; }
 .menu-ic .ic { width: 18px; height: 18px; }
 .reader-error-ic { display: inline-flex; }
@@ -124,7 +122,6 @@ body.player-fullscreen #app, body.reader-fullscreen #app { border-radius: 0; }
 [data-icon-variant="dark"] .cover-fallback { color: var(--muted); }
 [data-icon-variant="dark"] .manga-cover-fallback { color: var(--muted); }
 [data-icon-variant="dark"] .reader-bar .ic { fill: currentColor; color: inherit; }
-[data-icon-variant="dark"] .bm-mark { color: var(--gold-text); }
 [data-icon-variant="light"] .nav-item { color: var(--muted); }
 [data-icon-variant="light"] .nav-item:hover { color: var(--text); }
 [data-icon-variant="light"] .nav-item.active { color: var(--text); }
@@ -178,7 +175,6 @@ body.hidden-mode #sidebar { background: var(--panel); }
 [data-theme="light"] .cover-fallback { color: var(--muted); }
 [data-theme="light"] .manga-cover-fallback { color: var(--muted); }
 [data-theme="light"] .reader-bar .ic { fill: currentColor; color: inherit; }
-[data-theme="light"] .bm-mark { color: var(--gold-text); }
 
 /* ---------- shell + sidebar ---------- */
 #shell { display: flex; flex: 1; min-height: 0; }
@@ -416,9 +412,10 @@ select option { background: var(--bg-2); color: var(--text); }
 .cover-fallback { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 34px; color: var(--faint); }
 .badge { position: absolute; top: 8px; left: 8px; min-width: 24px; height: 22px; padding: 0 7px; border-radius: 7px;
   /* Unread-count badge: follows the theme — theme-raised background with
-     gold text (--gold-text tracks light/dark and the custom scheme). */
+     gold text and a thin golden border (--gold-text tracks light/dark
+     and the custom scheme). */
   background: var(--bg-2); color: var(--gold-text); font-size: 12px; font-weight: 800;
-  box-shadow: inset 0 0 0 1px rgba(212,175,55,.45);
+  border: 1px solid rgba(212,175,55,.85);
   display: flex; align-items: center; justify-content: center; }
 .badge.lib { left: auto; right: 8px; background: #059669; font-size: 11px; }
 /* Unread count: pinned to the card's top-right, raised slightly above the
@@ -444,6 +441,9 @@ select option { background: var(--bg-2); color: var(--text); }
   -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; min-height: 32px; }
 .card .card-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
 .card.dragging { opacity: .45; } .card.drop-target .cover-wrap { outline: 3px solid var(--accent-2); outline-offset: 2px; }
+/* Library drag reorder uses pointer events (HTML5 DnD is unreliable in
+   WebView2); keep the cover image from starting its own native drag. */
+.card img.cover { -webkit-user-drag: none; }
 img.cover-broken { display: none !important; }
 
 
@@ -481,6 +481,18 @@ img.cover-broken { display: none !important; }
 .novel-field label { font-size: 12px; }
 .dl-row-open { cursor: pointer; }
 .dl-row-open:hover { background: var(--panel); }
+/* Downloads priority drag: grip handle (reuses .nav-grip), the dragged
+   row follows the pointer, and a thin gold line marks the insertion
+   point (same indicator as Settings → Sidebar rows). */
+.dl-row { position: relative; }
+.dl-row.dl-dragging { opacity: .6; z-index: 6; box-shadow: var(--shadow); }
+.dl-row.dl-drop-before::after, .dl-row.dl-drop-after::after {
+  content: ""; position: absolute; left: 6px; right: 6px; height: 2px;
+  background: linear-gradient(90deg, transparent 0%, #f9e79f 10%, #d4af37 50%, #b8860b 90%, transparent 100%);
+  clip-path: polygon(0 50%, 6% 0, 94% 0, 100% 50%, 94% 100%, 6% 100%);
+  pointer-events: none; }
+.dl-row.dl-drop-before::after { top: -1px; }
+.dl-row.dl-drop-after::after { bottom: -1px; }
 .src-row:hover { background: var(--panel); }
 .row-title:hover { color: var(--accent-2); }
 .row-sub { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
@@ -550,14 +562,15 @@ img.cover-broken { display: none !important; }
 .btn-wrap-disabled { display: inline-flex; cursor: not-allowed; }
 .chapter-row.read .row-title { color: var(--faint); font-weight: 500; }
 .chapter-row { cursor: pointer; }
-/* Long episode lists (One Piece: 1,100+ rows): skip layout/paint for
-   off-screen rows instead of laying out the whole list on every render.
-   `auto` remembers each row's real height after its first render. */
-.chapter-row { content-visibility: auto; contain-intrinsic-size: auto 48px; }
-/* Same skip for the other large-N surfaces (library/browse card grids,
-   downloads/browse row lists): off-screen entries skip layout/paint. */
-#lib-body .card, #browse-body .card { content-visibility: auto; contain-intrinsic-size: auto 270px; }
-#dl-body .row, #browse-body .row { content-visibility: auto; contain-intrinsic-size: auto 60px; }
+/* NO content-visibility on chapter rows / cards / list rows: paint
+   containment clips painting to the element's (rounded) border box, so
+   off-screen entries lost their bottom edge (bookmark underside, row
+   border), card titles were cut by the corner curve, and the raised
+   unread badge lost its top. The expensive paint in card grids is the
+   cover image — covers already load="lazy", and the cover box itself
+   (overflow:hidden + radius, so containment clips nothing new) is
+   skipped when off-screen instead: */
+#lib-body .cover-wrap, #browse-body .cover-wrap { content-visibility: auto; }
 .chapter-row:focus-visible { outline: 2px solid var(--accent-2); outline-offset: -2px; }
 .section-title { font-size: 16px; font-weight: 700; margin: 20px 0 10px; display: flex; align-items: center; gap: 10px; }
 
@@ -638,20 +651,23 @@ body.player-fullscreen #view-reader.player-fullscreen { inset: 0; padding: 0; }
 #view-reader.player-fullscreen .reader-progressbar { display: none; }
 #view-reader.player-fullscreen .player-stage { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
 #view-reader.player-fullscreen .player-host { position: absolute; inset: 0; }
-/* Fullscreen slim bar: the guaranteed-visible HTML affordance. It is a
-   SIBLING after .player-stage in the reader's flex column (never inside
-   the stage, whose fullscreen .player-host is inset:0 under the native
-   video HWND raised HWND_TOP — anything inside the stage is covered),
-   so it always gets its own reserved strip and stays clickable:
-   Back, play/pause, seek, time, Exit fullscreen. It collapses to a 3px
-   progress sliver a few seconds after the last mouse move; moving the
-   mouse revives it. (uosc removed round 13 — this bar plus the windowed
-   chrome are the only player UI.) */
+/* Fullscreen slim bar: an OVERLAY pinned to the bottom of the screen,
+   floating ON TOP of the video (it is a sibling after .player-stage,
+   and refreshPlayerPopupCutout clips its rect out of the native video
+   window so it paints/clicks above the HWND). It reserves NO layout
+   space — the video keeps the full screen in both states and never
+   shifts when the bar appears/disappears. Shown when the pointer is
+   near the bottom edge (or after a control interaction), and fully
+   hidden again after a short idle (fs-dim: opacity 0, no clicks).
+   Back, play/pause, seek, time, volume/mute, Exit fullscreen.
+   (uosc removed round 13 — this bar plus the windowed chrome are the
+   only player UI.) */
 .player-fs-bar { display: none; }
 #view-reader.player-fullscreen .player-fs-bar { display: flex; align-items: center; gap: 10px; padding: 8px 14px;
-  background: var(--bg-2); border-top: 1px solid var(--border); color: var(--text); flex: 0 0 auto; }
-#view-reader.player-fullscreen .player-fs-bar.fs-dim { padding: 2px 14px; }
-#view-reader.player-fullscreen .player-fs-bar.fs-dim .fs-bar-row { display: none; }
+  background: var(--bg-2); border-top: 1px solid var(--border); color: var(--text);
+  position: absolute; left: 0; right: 0; bottom: 0; z-index: 55;
+  transition: opacity .22s ease, transform .22s ease; }
+#view-reader.player-fullscreen .player-fs-bar.fs-dim { opacity: 0; pointer-events: none; transform: translateY(8px); }
 #view-reader.player-fullscreen .player-fs-bar .fs-bar-row { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; }
 .player-fs-bar .fs-seek { flex: 1; min-width: 80px; height: 20px; accent-color: var(--accent); cursor: pointer; }
 .player-fs-bar .fs-vol { color: var(--muted); font-weight: 600; flex: 0 0 auto; }
@@ -662,6 +678,17 @@ body.player-fullscreen #view-reader.player-fullscreen { inset: 0; padding: 0; }
 .player-chrome #pl-vol { height: 18px; accent-color: var(--accent); cursor: pointer; }
 .player-chrome .btn.small { padding: 4px 9px; }
 .reader-bar.player-bar { padding: 8px 12px; }
+/* "Loading video…" overlay: covers the stage while the player window is
+   open but the stream has not started playing yet (native video window
+   hidden via player_layout in this phase, so the spinner is visible).
+   pointer-events stay off — it is purely informational. */
+.player-buffering { position: absolute; inset: 0; z-index: 5; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 14px; color: var(--muted);
+  background: rgba(0,0,0,.45); pointer-events: none; }
+/* Fullscreen-bar buffering hint (visible whenever the bar is shown). */
+.fs-buffering { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12.5px; flex: 0 0 auto; }
+/* Mute toggle sits right after the volume slider and follows the
+   theme like every other chrome button (no special colour). */
 /* RTL paged mode: the bar fills from the right edge (reading starts right). */
 .reader-progressbar.rtl > div { margin-left: auto; }
 
@@ -780,6 +807,10 @@ body.player-fullscreen #view-reader.player-fullscreen { inset: 0; padding: 0; }
   display: flex; align-items: center; justify-content: center; z-index: 50; animation: fadeIn .15s; }
 .modal { width: min(640px, 92vw); max-height: 86vh; display: flex; flex-direction: column;
   background: var(--bg-2); border: 1px solid var(--border); border-radius: 18px; box-shadow: var(--shadow); overflow: hidden; }
+/* Headless modal (command bar): no container box at all — just the
+   search pill floating on the dimmed backdrop, no rounded rectangle. */
+.modal.modal-bare { background: transparent; border: none; border-radius: 0; box-shadow: none; overflow: visible; }
+.modal.modal-bare .modal-body { padding: 0; overflow: visible; }
 .modal-head { display: flex; align-items: center; gap: 10px; padding: 18px 22px 12px; }
 .modal-head h2 { font-size: 18px; font-weight: 750; flex: 1; }
 .modal-body { padding: 4px 22px 18px; overflow-y: auto; color: var(--muted); font-size: 13.5px; line-height: 1.6; }
@@ -791,6 +822,11 @@ body.player-fullscreen #view-reader.player-fullscreen { inset: 0; padding: 0; }
   background: var(--bg-2); border: 1px solid var(--border); color: var(--text); border-radius: 12px;
   padding: 12px 16px; font-size: 13.5px; box-shadow: var(--shadow); animation: toastIn .2s ease; }
 .toast.err { border-color: rgba(248,113,113,.5); }
+/* Action button inside a toast (player resume notice): no fill of its
+   own - theme text on the toast's themed background (white-on-black in
+   dark mode, dark-on-ivory in light mode), underline on hover only. */
+.toast .toast-action-btn { color: var(--text); font-weight: 700; background: transparent; border-color: transparent; }
+.toast .toast-action-btn:hover { background: transparent; text-decoration: underline; }
 @keyframes toastIn { from { opacity: 0; transform: translateY(8px); } }
 .toast.out { opacity: 0; transition: opacity .3s; }
 .menu { position: absolute; z-index: 60; min-width: 210px; background: var(--bg-2); border: 1px solid var(--border);
@@ -818,20 +854,8 @@ body.player-fullscreen #view-reader.player-fullscreen { inset: 0; padding: 0; }
 .cmd-search:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--panel-2); }
 .cmd-search input[type="search"] { flex: 1; min-width: 0; border: none; background: transparent; border-radius: 0; padding: 11px 0; font-size: 15px; }
 .cmd-search input[type="search"]:focus { border-color: transparent; box-shadow: none; }
-.cmd-list { margin-top: 10px; max-height: 320px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
-.cmd-item { display: flex; align-items: center; gap: 10px; width: 100%; padding: 9px 12px; border-radius: 10px;
-  background: transparent; border: 1px solid transparent; color: var(--text); font-size: 13.5px; text-align: left; }
-.cmd-item:hover, .cmd-item.active { background: var(--panel-2); border-color: var(--border); }
-.cmd-ic-wrap { display: inline-flex; flex: 0 0 auto; color: var(--muted); }
-.cmd-ic-wrap .ic, .cmd-ic-wrap .nav-svg { width: 18px; height: 18px; }
-/* Command-bar glyphs follow the theme colour in BOTH modes (without this
-   they keep the SVG default black fill and vanish on dark backgrounds;
-   light mode only worked via the [data-theme="light"] fill rules). */
-.cmd-ic-wrap svg { fill: currentColor; }
-.cmd-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cmd-hint { color: var(--faint); font-size: 12px; flex: 0 0 auto; }
-.cmd-empty { color: var(--muted); padding: 10px 4px; }
-.cmd-foot { margin-top: 10px; }
+/* No suggestion dropdown: the command bar is a bare text box; Enter
+   runs the best match for the typed text. */
 .lock-icon { font-size: 56px; margin-bottom: 16px; }
 .spin-row { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 13px; }
 @media (prefers-reduced-motion: reduce) { * { animation-duration: .01ms !important; transition-duration: .01ms !important; } }

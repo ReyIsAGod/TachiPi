@@ -1,10 +1,10 @@
 -- tachipi-bridge.lua — TachiPi mpv bridge (loaded via --script alongside
 -- the bundled thumbfast.lua; the player still runs --no-config --osc=no).
 --
--- 1) Clicks on the video surface: single click toggles pause, double click
---    asks the frontend to toggle window fullscreen (message "tachipi-fs").
---    A short timer disambiguates single vs double clicks. The host HWND
---    forwards input to mpv's child window, so script key bindings see it.
+-- 1) Clicks on the video surface: right click toggles pause, double
+--    left click asks the frontend to toggle window fullscreen (message
+--    "tachipi-fs"). The host HWND forwards input to mpv's child window,
+--    so script key bindings see it.
 -- 2) Forwards the playlist-entry http headers to thumbfast's thumbnailer
 --    subprocess (its spawn otherwise opens the URL header-less and gated
 --    CDNs 403) through user-data, which the bundled thumbfast.lua reads
@@ -18,19 +18,58 @@ local function kill(name)
 end
 
 local click_timer = nil
-local function on_single()
-    mp.commandv("cycle", "pause")
+
+-- Fullscreen UI wake: while the native mpv window covers the screen,
+-- webview mousemove events never fire, so the "mouse near the bottom"
+-- signal has to come from here. Observe the mouse-pos property (a
+-- {x, y} table in window px; note mp.get_mouse_pos() returns a plain
+-- number in mpv 0.42 and indexing it killed this timer on first fire)
+-- and forward the distance from the bottom edge, on change only, as
+-- "tachipi-mouse-pos"; the frontend wakes its fullscreen bar then.
+local last_mouse_dist = nil
+mp.observe_property("mouse-pos", "native", function(_, pos)
+    if type(pos) ~= "table" then return end
+    local y = tonumber(pos.y)
+    if not y then return end
+    local h = tonumber(mp.get_property("osd-height")) or tonumber(mp.get_property("window-height"))
+    if not h or h <= 0 then return end
+    local dist = h - y
+    if last_mouse_dist == nil or math.abs(dist - last_mouse_dist) > 4 then
+        last_mouse_dist = dist
+        mp.commandv("script-message", "tachipi-mouse-pos", tostring(dist))
+    end
+end)
+
+-- Pause lives on RIGHT click, not left: the old single-left-click
+-- pause (deferred behind a double-click disambiguation timer) leaked
+-- into double-clicks — the pending pause fired just before/right as
+-- fullscreen toggled. Left click now does nothing on its own;
+-- double-click (either a fast second plain click or mpv's native
+-- MBTN_LEFT_DBL event, deduped) toggles fullscreen.
+local last_fs_at = -1
+local function send_fs()
+    local now = mp.get_time()
+    if now - last_fs_at < 0.6 then return end
+    last_fs_at = now
+    mp.commandv("script-message", "tachipi-fs")
 end
 
 local function register_clicks()
+    mp.add_forced_key_binding("MBTN_RIGHT", "tachipi-pause-right", function()
+        mp.commandv("cycle", "pause")
+    end)
     mp.add_forced_key_binding("MBTN_LEFT", "tachipi-click", function()
         if click_timer and click_timer:is_enabled() then
             click_timer:kill()
-            mp.commandv("script-message", "tachipi-fs")
+            send_fs()
             return
         end
         if click_timer then click_timer:kill() end
-        click_timer = mp.add_timeout(0.28, on_single)
+        click_timer = mp.add_timeout(0.45, function() end)
+    end)
+    mp.add_forced_key_binding("MBTN_LEFT_DBL", "tachipi-dblclick", function()
+        if click_timer then click_timer:kill() end
+        send_fs()
     end)
 end
 register_clicks()

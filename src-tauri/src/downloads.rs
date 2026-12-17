@@ -643,7 +643,11 @@ fn episode_log(msg: &str) {
 
 /// One ffmpeg download attempt into `out`, reporting through `prog`.
 /// Returns Ok on a clean exit; Err carries ffmpeg's stderr tail.
-fn run_episode_ffmpeg(ffmpeg: &Path, video: &crate::source::VideoEntry, out: &Path, prog: &Progress, mode: EpisodeCodecMode) -> Result<Option<f64>> {
+/// `seek_secs` > 0 input-seeks the source (resume: only the remainder is
+/// fetched, into a second part file) and `base_bytes` is the size of the
+/// partial file already held — both only affect the progress accounting
+/// (percent/bytes continue from the partial instead of restarting at 0).
+fn run_episode_ffmpeg(ffmpeg: &Path, video: &crate::source::VideoEntry, out: &Path, prog: &Progress, mode: EpisodeCodecMode, seek_secs: f64, base_bytes: u64) -> Result<Option<f64>> {
     let mut cmd = std::process::Command::new(ffmpeg);
     cmd.arg("-y");
     // Input options MUST precede `-i`: `-headers` (and stream-read args) placed
@@ -699,6 +703,11 @@ fn run_episode_ffmpeg(ffmpeg: &Path, video: &crate::source::VideoEntry, out: &Pa
     if mode != EpisodeCodecMode::Copy {
         cmd.arg("-fflags").arg("+genpts");
         cmd.arg("-err_detect").arg("ignore_err");
+    }
+    // Resume only: input-seek to the end of the partial already on disk.
+    // Must stay an INPUT option (before `-i`) alongside the headers.
+    if seek_secs > 0.5 {
+        cmd.arg("-ss").arg(format!("{seek_secs:.3}"));
     }
     cmd.arg("-i").arg(&video.url);
     match mode {
@@ -784,7 +793,7 @@ fn run_episode_ffmpeg(ffmpeg: &Path, video: &crate::source::VideoEntry, out: &Pa
                     duration_us = ((parts[0] * 3600.0) + (parts[1] * 60.0) + parts[2]) * 1_000_000.0;
                     est_total = episode_total_estimate(duration_us, &banner);
                     if est_total > 0 {
-                        prog.bytes_total.store(est_total.max(last_bytes.get()), AO::SeqCst);
+                        prog.bytes_total.store(est_total.max(base_bytes + last_bytes.get()), AO::SeqCst);
                     }
                 }
             }
@@ -794,21 +803,25 @@ fn run_episode_ffmpeg(ffmpeg: &Path, video: &crate::source::VideoEntry, out: &Pa
                 if b > last_bytes.get() {
                     last_bytes.set(b);
                 }
-                prog.bytes_done.store(last_bytes.get(), AO::SeqCst);
+                prog.bytes_done.store(base_bytes + last_bytes.get(), AO::SeqCst);
             }
         }
         if let Some(v) = line.strip_prefix("out_time_ms=") {
             if let Ok(us) = v.trim().parse::<f64>() {
+                // With an input seek (resume), out_time counts from the
+                // seek point; the episode position is seek + out_time.
+                let effective_us = us + seek_secs * 1_000_000.0;
                 if duration_us > 0.0 {
-                    let pct = ((us / duration_us) * 100.0) as usize;
+                    let pct = ((effective_us / duration_us) * 100.0) as usize;
                     last_pct = pct.clamp(last_pct, 99);
                     // Refine the display total from actual muxed bytes:
-                    // bytes_done so far covers `us` of media time, so the
-                    // whole episode is bytes × duration / us. Keep it
-                    // monotonic and never below what's already downloaded.
-                    let done = last_bytes.get();
-                    if done > 0 && us > 0.0 {
-                        let extrapolated = (done as f64 * duration_us / us) as u64;
+                    // bytes_done so far covers `effective_us` of media
+                    // time, so the whole episode is bytes × duration /
+                    // effective_us. Keep it monotonic and never below
+                    // what's already downloaded.
+                    let done = base_bytes + last_bytes.get();
+                    if done > 0 && effective_us > 0.0 {
+                        let extrapolated = (done as f64 * duration_us / effective_us) as u64;
                         if extrapolated > est_total {
                             est_total = extrapolated;
                         }
@@ -838,12 +851,136 @@ fn run_episode_ffmpeg(ffmpeg: &Path, video: &crate::source::VideoEntry, out: &Pa
         return Err(anyhow!("cancelled"));
     }
     prog.done.store(100, AO::SeqCst);
-    prog.bytes_done.store(last_bytes.get(), AO::SeqCst);
-    prog.bytes_total.store(last_bytes.get(), AO::SeqCst);
+    prog.bytes_done.store(base_bytes + last_bytes.get(), AO::SeqCst);
+    prog.bytes_total.store(base_bytes + last_bytes.get(), AO::SeqCst);
     // The banner duration, when ffmpeg reported one: the caller stamps
     // it as the episode's runtime so the series page can show it
     // without opening the episode first.
     Ok(if duration_us > 0.0 { Some(duration_us / 1_000_000.0) } else { None })
+}
+
+/// How much media time (seconds) a partial episode file already covers,
+/// measured by demuxing it to null (packets only, no decode) and reading
+/// ffmpeg's final progress timestamp. 0 = unknown/unreadable partial.
+/// The container header of a killed mux carries no Duration, so the
+/// banner probe (`probe_duration`) cannot answer this for partials.
+fn probe_muxed_secs(ffmpeg: &Path, file: &Path) -> f64 {
+    let null_out = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let mut cmd = std::process::Command::new(ffmpeg);
+    cmd.arg("-nostdin").arg("-progress").arg("pipe:2").arg("-i").arg(file).args(["-c", "copy", "-f", "null", null_out]);
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let Ok(mut child) = cmd.spawn() else { return 0.0 };
+    // Stream the progress dump line by line, keeping only the last
+    // out_time_ms — buffering a whole demux's stderr could be tens of
+    // MB for a large partial.
+    let mut last_ms = 0.0f64;
+    if let Some(stderr) = child.stderr.take() {
+        let reader = std::io::BufReader::new(stderr);
+        for line in reader.lines() {
+            let Ok(line) = line else { break };
+            if let Some(v) = line.strip_prefix("out_time_ms=") {
+                if let Ok(ms) = v.trim().parse::<f64>() {
+                    last_ms = ms;
+                }
+            }
+        }
+    }
+    let _ = child.wait();
+    last_ms / 1_000_000.0
+}
+
+/// Merges the partial (`episode.mkv`) and the resumed remainder
+/// (`episode.part2.mkv`) in `tmp` with the concat demuxer (stream copy,
+/// no re-encode). Both parts were produced by the same ffmpeg invocation
+/// shape, so their streams line up; the caller verifies the merged
+/// duration before trusting the result.
+fn run_ffmpeg_concat(ffmpeg: &Path, list: &Path, out: &Path) -> Result<()> {
+    let mut cmd = std::process::Command::new(ffmpeg);
+    cmd.args(["-y", "-f", "concat", "-safe", "0", "-i"]).arg(list).args(["-c", "copy"]).arg(out);
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn()?;
+    let status = child.wait()?;
+    if !status.success() {
+        return Err(anyhow!("concat failed (exit {status})"));
+    }
+    Ok(())
+}
+
+/// Resume attempt for a paused/cancelled episode download: input-seek
+/// the source to the end of the partial already on disk, fetch only the
+/// remainder (stream copy) into `episode.part2.mkv`, concat the parts
+/// into `episode.mkv`, and verify the merged duration matches the full
+/// episode duration. Returns Some(runtime) on verified success (the
+/// partial has been replaced by the merged file); None on any failure,
+/// with all scratch parts cleaned up so the caller can fall back to a
+/// full download. The partial is NEVER promoted on its own — a truncated
+/// file must not pose as a complete episode.
+fn resume_episode(ffmpeg: &Path, video: &crate::source::VideoEntry, tmp: &Path, out: &Path, covered_secs: f64, base_bytes: u64, prog: &Progress) -> Option<Option<f64>> {
+    let part2 = tmp.join("episode.part2.mkv");
+    let merged = tmp.join("episode.merged.mkv");
+    let list = tmp.join("concat.txt");
+    let cleanup = |paths: &[&Path]| {
+        for p in paths {
+            let _ = std::fs::remove_file(p);
+        }
+    };
+    cleanup(&[&part2, &merged, &list]);
+    let run = run_episode_ffmpeg(ffmpeg, video, &part2, prog, EpisodeCodecMode::Copy, covered_secs, base_bytes);
+    let dur = match run {
+        Ok(d) => d,
+        Err(_) => {
+            cleanup(&[&part2, &list]);
+            return None;
+        }
+    };
+    if prog.cancel.load(AO::SeqCst) {
+        cleanup(&[&part2, &list]);
+        return None;
+    }
+    if std::fs::write(&list, "file 'episode.mkv'\nfile 'episode.part2.mkv'\n").is_err() {
+        cleanup(&[&part2, &list]);
+        return None;
+    }
+    if run_ffmpeg_concat(ffmpeg, &list, &merged).is_err() {
+        cleanup(&[&part2, &merged, &list]);
+        return None;
+    }
+    let merged_dur = probe_duration(ffmpeg, &merged);
+    // Verify against the FULL episode duration (the part-2 run's banner
+    // duration), not just the partial's span — otherwise a concat that
+    // silently dropped part 2 would pass. Keyframe-seek overlap can
+    // make the merged file slightly LONGER than the banner duration,
+    // so only the lower bound is checked. Without a banner duration,
+    // require the merged file to have actually grown past the partial.
+    let merged_len = std::fs::metadata(&merged).map(|m| m.len()).unwrap_or(0);
+    let verified = match (merged_dur, dur) {
+        (Some(m), Some(full)) => m >= full * 0.95,
+        (Some(m), None) => m > covered_secs && merged_len > base_bytes,
+        _ => false,
+    };
+    cleanup(&[&part2, &list]);
+    if !verified {
+        cleanup(&[&merged]);
+        return None;
+    }
+    let _ = std::fs::remove_file(out);
+    match std::fs::rename(&merged, out) {
+        Ok(()) => Some(dur.or(merged_dur)),
+        Err(_) => {
+            cleanup(&[&merged]);
+            None
+        }
+    }
 }
 
 pub fn download_episode(ffmpeg: &Path, video: &crate::source::VideoEntry, mdir: &Path, dirname: &str, prog: &Progress) -> Result<Option<f64>> {
@@ -859,35 +996,51 @@ pub fn download_episode(ffmpeg: &Path, video: &crate::source::VideoEntry, mdir: 
     let tmp = mdir.join(format!("{dirname}{TMP_SUFFIX}"));
     std::fs::create_dir_all(&tmp)?;
     let out = tmp.join("episode.mkv");
-    // A leftover partial from a FAILED attempt must never be treated as a
-    // finished download: the old "resume" shortcut renamed any non-empty
-    // episode.mkv into place, so a truncated file (e.g. ffmpeg died halfway
-    // on a bad audio packet) posed as a complete episode. Always re-download
-    // from scratch; -y overwrites. (Subtitle sidecars from the failed pass
-    // stay in the folder and are refreshed below on success.)
-    let _ = std::fs::remove_file(&out);
+    // Resume first when a usable partial is on disk: measure how much
+    // media it covers, fetch only the remainder, and concat (see
+    // resume_episode — every step verified, any failure falls back to
+    // the full ladder below). A leftover partial is never promoted on
+    // its own: the old shortcut renamed any non-empty episode.mkv into
+    // place, so a truncated file (e.g. ffmpeg died halfway on a bad
+    // audio packet) posed as a complete episode. (Subtitle sidecars
+    // from a failed pass stay in the folder and are refreshed below on
+    // success.)
+    let mut ok = false;
+    let mut found_duration: Option<f64> = None;
+    if let Ok(md) = std::fs::metadata(&out) {
+        if md.len() > 0 && !prog.cancel.load(AO::SeqCst) {
+            let covered = probe_muxed_secs(ffmpeg, &out);
+            if covered > 5.0 && !prog.cancel.load(AO::SeqCst) {
+                if let Some(dur) = resume_episode(ffmpeg, video, &tmp, &out, covered, md.len(), prog) {
+                    ok = true;
+                    found_duration = dur;
+                }
+            }
+        }
+    }
     // Attempt ladder: stream copy (fast, lossless) → audio re-encode
     // (survives corrupt AAC packets from bad proxy segments) → full
     // re-encode (survives corrupt video packets too). Each attempt's error
     // is kept and reported — discarding a retry's error (the old behaviour)
     // hid exactly the evidence needed to tell "bad segment" from "dead URL".
     let mut errors: Vec<String> = Vec::new();
-    let mut ok = false;
-    let mut found_duration: Option<f64> = None;
-    for mode in [EpisodeCodecMode::Copy, EpisodeCodecMode::AudioReencode, EpisodeCodecMode::FullReencode] {
-        if prog.cancel.load(AO::SeqCst) {
-            return Err(anyhow!("cancelled"));
-        }
-        prog.done.store(0, AO::SeqCst);
-        prog.reset_bytes();
+    if !ok {
         let _ = std::fs::remove_file(&out);
-        match run_episode_ffmpeg(ffmpeg, video, &out, prog, mode) {
-            Ok(dur) => {
-                ok = true;
-                found_duration = dur;
-                break;
+        for mode in [EpisodeCodecMode::Copy, EpisodeCodecMode::AudioReencode, EpisodeCodecMode::FullReencode] {
+            if prog.cancel.load(AO::SeqCst) {
+                return Err(anyhow!("cancelled"));
             }
-            Err(e) => errors.push(format!("[{}] {e}", mode.label())),
+            prog.done.store(0, AO::SeqCst);
+            prog.reset_bytes();
+            let _ = std::fs::remove_file(&out);
+            match run_episode_ffmpeg(ffmpeg, video, &out, prog, mode, 0.0, 0) {
+                Ok(dur) => {
+                    ok = true;
+                    found_duration = dur;
+                    break;
+                }
+                Err(e) => errors.push(format!("[{}] {e}", mode.label())),
+            }
         }
     }
     if !ok {
@@ -1108,6 +1261,14 @@ fn image_ext(bytes: &[u8]) -> &'static str {
 fn fetch(url: &str, prog: Option<&Progress>) -> Result<Vec<u8>> {
     let mut last = anyhow!("no attempt");
     for try_idx in 0..3 {
+        // A cancelled/paused job must stop promptly, not burn its whole
+        // retry ladder (3 attempts + sleeps) while the queue slot — and
+        // the user's next click — waits on it.
+        if let Some(p) = prog {
+            if p.cancel.load(AO::SeqCst) {
+                return Err(anyhow!("cancelled"));
+            }
+        }
         let attempt: Result<Vec<u8>> = (|| {
             let mut resp = client().get(url).send()?.error_for_status()?;
             if let (Some(p), Some(len)) = (prog, resp.content_length()) {
@@ -1122,6 +1283,9 @@ fn fetch(url: &str, prog: Option<&Progress>) -> Result<Vec<u8>> {
                 }
                 if let Some(p) = prog {
                     p.bytes_done.fetch_add(n as u64, AO::SeqCst);
+                    if p.cancel.load(AO::SeqCst) {
+                        return Err(anyhow!("cancelled"));
+                    }
                 }
                 buf.extend_from_slice(&chunk[..n]);
             }
@@ -1130,7 +1294,14 @@ fn fetch(url: &str, prog: Option<&Progress>) -> Result<Vec<u8>> {
         match attempt {
             Ok(b) if !b.is_empty() => return Ok(b),
             Ok(_) => last = anyhow!("empty image"),
-            Err(e) => last = e,
+            Err(e) => {
+                if let Some(p) = prog {
+                    if p.cancel.load(AO::SeqCst) {
+                        return Err(anyhow!("cancelled"));
+                    }
+                }
+                last = e;
+            }
         }
         if try_idx < 2 {
             std::thread::sleep(std::time::Duration::from_millis(600));
@@ -1180,6 +1351,22 @@ pub fn download_chapter(src: &dyn Source, mkey: &str, ckey: &str, mdir: &Path, d
     let tmp = mdir.join(format!("{dirname}{TMP_SUFFIX}"));
     std::fs::create_dir_all(&tmp)?;
     let resumed = resumed_pages(&tmp);
+    // Seed the counters from the pages already in the _tmp folder BEFORE
+    // the workers start, so a resumed job opens at its true progress
+    // instead of flashing 0/total while the workers re-add the resumed
+    // pages one by one (which read as "resume restarted the download").
+    {
+        let (mut seed_done, mut seed_bytes) = (0usize, 0u64);
+        for (n, len) in &resumed {
+            if *n >= 1 && *n <= pages.len() {
+                seed_done += 1;
+                seed_bytes += *len;
+            }
+        }
+        prog.done.store(seed_done, AO::SeqCst);
+        prog.bytes_done.store(seed_bytes, AO::SeqCst);
+        prog.bytes_total.store(seed_bytes, AO::SeqCst);
+    }
 
     let next = AtomicUsize::new(0);
     let err: Mutex<Option<String>> = Mutex::new(None);
@@ -1193,15 +1380,17 @@ pub fn download_chapter(src: &dyn Source, mkey: &str, ckey: &str, mdir: &Path, d
                 if i >= pages.len() {
                     break;
                 }
-                if let Some(len) = resumed.get(&(i + 1)) {
-                    // Resumed page: count its on-disk bytes so the MB
-                    // counter reflects what this job already has.
-                    prog.bytes_done.fetch_add(*len, AO::SeqCst);
-                    prog.bytes_total.fetch_add(*len, AO::SeqCst);
-                    prog.done.fetch_add(1, AO::SeqCst);
+                if resumed.contains_key(&(i + 1)) {
+                    // Already counted in the upfront seed above.
                     continue;
                 }
                 let res = fetch(&pages[i], Some(prog)).and_then(|b| {
+                    // Re-check right before writing: a job cancelled (and
+                    // possibly re-queued) while this page was in flight
+                    // must not leave a stale page behind for the new run.
+                    if prog.cancel.load(AO::SeqCst) {
+                        return Err(anyhow!("cancelled"));
+                    }
                     let name = format!("{:03}.{}", i + 1, image_ext(&b));
                     let part = tmp.join(format!("{name}.part"));
                     std::fs::write(&part, &b)?;

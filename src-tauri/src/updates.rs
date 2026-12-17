@@ -237,15 +237,18 @@ pub fn download_and_install(app: &tauri::AppHandle) -> Result<String> {
 #[cfg(target_os = "windows")]
 fn launch_installer(app: &tauri::AppHandle, path: &Path, rel: &ReleaseInfo) -> Result<String> {
     // Per-user Inno install (PrivilegesRequired=lowest, no UAC). Silent +
-    // /NORESTART: Inno closes the running app via Restart Manager while
-    // replacing files; exit_soon covers the race where it hasn't yet.
+    // /NORESTART (no system reboot): Inno closes the running app via
+    // Restart Manager while replacing files; exit_soon covers the race
+    // where it hasn't yet. The setup's [Run] postinstall entry (no
+    // skipifsilent flag) launches the new build when the installer
+    // finishes, so the update restarts TachiPi on its own.
     std::process::Command::new(path)
         .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])
         .spawn()
         .context("launching the installer")?;
     exit_soon(app, 2000);
     Ok(format!(
-        "Installing TachiPi {}… TachiPi will close now — reopen it once the installer finishes.",
+        "Installing TachiPi {}… TachiPi will close and relaunch on the new version.",
         rel.version
     ))
 }

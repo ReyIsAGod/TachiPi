@@ -171,12 +171,13 @@ pub struct PlayerManager {
     /// so the popup cutout must be recomputed against these whenever
     /// the host moves/resizes.
     last_bounds: Arc<Mutex<(i32, i32, i32, i32)>>,
-    /// Popup cutout rect (parent client coords, physical px) clipped out
-    /// of the embedded video windows' regions while a Thumbfast preview
-    /// / player-settings popup is open, so the HTML popup paints over
-    /// playback (its CSS z-index is above the video) without the video
-    /// window moving or resizing. None = no cutout.
-    overlay_cutout: Arc<Mutex<Option<(i32, i32, i32, i32)>>>,
+    /// Popup cutout rects (parent client coords, physical px) clipped
+    /// out of the embedded video windows' regions while HTML surfaces
+    /// (Thumbfast preview, player-settings popup, menus, toasts, the
+    /// fullscreen bar) paint over playback without the video window
+    /// moving or resizing. Empty = no cutout. Multiple disjoint rects
+    /// are punched individually — never unioned into one giant hole.
+    overlay_cutout: Arc<Mutex<Vec<(i32, i32, i32, i32)>>>,
     /// IPC write lock (no persistent connection held here anymore).
     ///
     /// DESIGN (proven by probe against the real mpv binary, Todo round 7):
@@ -238,7 +239,7 @@ impl PlayerManager {
             stop_requested: Arc::new(AtomicBool::new(false)),
             video_hwnd: Arc::new(Mutex::new(0)),
             last_bounds: Arc::new(Mutex::new((0, 0, 0, 0))),
-            overlay_cutout: Arc::new(Mutex::new(None)),
+            overlay_cutout: Arc::new(Mutex::new(Vec::new())),
             ipc_writer: Arc::new(Mutex::new(None)),
             session: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             last_standalone: Arc::new(Mutex::new(None)),
@@ -628,13 +629,13 @@ impl PlayerManager {
         }
     }
 
-    /// Clip a popup-shaped hole out of the embedded video windows'
-    /// regions (parent client coords, physical px) so the HTML popup
-    /// paints over playback at that spot — playback itself never moves
-    /// or resizes. `None` restores the full video surface.
+    /// Clip popup-shaped holes out of the embedded video windows'
+    /// regions (parent client coords, physical px) so the HTML
+    /// surfaces paint over playback at those spots - playback itself
+    /// never moves or resizes. An empty vec restores the full surface.
     #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
-    pub fn set_overlay_cutout(&self, parent_hwnd: isize, rect: Option<(i32, i32, i32, i32)>) {
-        *self.overlay_cutout.lock().unwrap() = rect;
+    pub fn set_overlay_cutout(&self, parent_hwnd: isize, rects: Vec<(i32, i32, i32, i32)>) {
+        *self.overlay_cutout.lock().unwrap() = rects;
         self.apply_overlay_cutout(parent_hwnd);
     }
 
@@ -646,7 +647,7 @@ impl PlayerManager {
     }
 
     fn destroy_video_host(&self) {
-        *self.overlay_cutout.lock().unwrap() = None;
+        *self.overlay_cutout.lock().unwrap() = Vec::new();
         *self.last_bounds.lock().unwrap() = (0, 0, 0, 0);
         #[cfg(windows)]
         destroy_video_host_impl(&self.video_hwnd);
@@ -1455,10 +1456,9 @@ impl PlayerManager {
         Ok(())
     }
 
-    /// (Removed: commands no longer share the observer's connection —
-    /// see ipc_writer docs. Kept the lock field serialising fresh
-    /// per-command connections.)
-
+    // (Removed: commands no longer share the observer's connection -
+    // see ipc_writer docs. Kept the lock field serialising fresh
+    // per-command connections.)
     pub fn pause_toggle(&self) -> Result<()> {
         self.command(&[serde_json::json!("cycle"), serde_json::json!("pause")])
     }
@@ -2461,7 +2461,7 @@ fn layout_video_host_impl(slot: &Arc<Mutex<isize>>, parent_hwnd: isize, bounds: 
 fn apply_overlay_cutout_impl(
     slot: &Arc<Mutex<isize>>,
     last_bounds: &Arc<Mutex<(i32, i32, i32, i32)>>,
-    cutout: &Arc<Mutex<Option<(i32, i32, i32, i32)>>>,
+    cutout: &Arc<Mutex<Vec<(i32, i32, i32, i32)>>>,
 ) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::{
@@ -2476,7 +2476,7 @@ fn apply_overlay_cutout_impl(
     }
     let host = HWND(host_val as *mut core::ffi::c_void);
     let (hx, hy, hw, hh) = *last_bounds.lock().unwrap();
-    let cut = *cutout.lock().unwrap();
+    let cuts: Vec<(i32, i32, i32, i32)> = cutout.lock().unwrap().iter().filter(|c| c.2 > 0 && c.3 > 0).cloned().collect();
     if hw <= 0 || hh <= 0 {
         return;
     }
@@ -2518,19 +2518,21 @@ fn apply_overlay_cutout_impl(
             } else {
                 (hx + (wr.left - host_rect.left), hy + (wr.top - host_rect.top))
             };
-            let full = CreateRectRgn(0, 0, ww, wh);
-            let region = match cut {
-                Some((cx, cy, cw, ch)) if cw > 0 && ch > 0 => {
-                    let lx = cx - base_x;
-                    let ly = cy - base_y;
-                    let hole = CreateRectRgn(lx, ly, lx + cw, ly + ch);
-                    let comb = CreateRectRgn(0, 0, 0, 0);
-                    let _ = CombineRgn(Some(comb), Some(full), Some(hole), RGN_DIFF);
-                    let _ = DeleteObject(hole.into());
-                    comb
-                }
-                _ => full,
-            };
+            // Subtract every hole rect from the full region (disjoint
+            // holes stay disjoint — no giant union rectangle). Each
+            // intermediate region is deleted after combining; only the
+            // final one is handed to SetWindowRgn (which takes ownership).
+            let mut region = CreateRectRgn(0, 0, ww, wh);
+            for (cx, cy, cw, ch) in &cuts {
+                let lx = cx - base_x;
+                let ly = cy - base_y;
+                let hole = CreateRectRgn(lx, ly, lx + cw, ly + ch);
+                let comb = CreateRectRgn(0, 0, 0, 0);
+                let _ = CombineRgn(Some(comb), Some(region), Some(hole), RGN_DIFF);
+                let _ = DeleteObject(hole.into());
+                let _ = DeleteObject(region.into());
+                region = comb;
+            }
             let hr = if IsWindow(Some(win)).as_bool() { SetWindowRgn(win, Some(region), true) } else { 0 };
             if hr == 0 {
                 let _ = DeleteObject(region.into());
@@ -2587,30 +2589,41 @@ fn destroy_video_host_impl(slot: &Arc<Mutex<isize>>) {
 /// the (clamped) hole — the same decomposition a window-region cutout
 /// produces on Windows.
 #[cfg(any(target_os = "linux", test))]
-fn cutout_visible_rects(w: i32, h: i32, cut: Option<(i32, i32, i32, i32)>) -> Vec<(i32, i32, i32, i32)> {
+fn cutout_visible_rects(w: i32, h: i32, cuts: &[(i32, i32, i32, i32)]) -> Vec<(i32, i32, i32, i32)> {
     if w <= 0 || h <= 0 {
         return Vec::new();
     }
-    let full = vec![(0, 0, w, h)];
-    let Some((cx, cy, cw, ch)) = cut else { return full };
-    if cw <= 0 || ch <= 0 {
-        return full;
-    }
-    let x0 = cx.max(0);
-    let y0 = cy.max(0);
-    let x1 = (cx + cw).min(w);
-    let y1 = (cy + ch).min(h);
-    if x1 <= x0 || y1 <= y0 {
-        return full;
-    }
-    // (A hole covering the whole host legitimately leaves `out` empty.)
-    let mut out = Vec::new();
-    for r in [(0, 0, x0, h), (x1, 0, w - x1, h), (x0, 0, x1 - x0, y0), (x0, y1, x1 - x0, h - y1)] {
-        if r.2 > 0 && r.3 > 0 {
-            out.push(r);
+    // Subtract each hole in turn: every current rect is split into up
+    // to four pieces around its intersection with the hole (a hole
+    // covering everything legitimately leaves the result empty).
+    let mut rects = vec![(0, 0, w, h)];
+    for &(cx, cy, cw, ch) in cuts {
+        if cw <= 0 || ch <= 0 {
+            continue;
+        }
+        let mut next = Vec::new();
+        for r in rects {
+            let (rx, ry, rw, rh) = r;
+            let x0 = cx.max(rx);
+            let y0 = cy.max(ry);
+            let x1 = (cx + cw).min(rx + rw);
+            let y1 = (cy + ch).min(ry + rh);
+            if x1 <= x0 || y1 <= y0 {
+                next.push(r);
+                continue;
+            }
+            for piece in [(rx, ry, x0 - rx, rh), (x1, ry, rx + rw - x1, rh), (x0, ry, x1 - x0, y0 - ry), (x0, y1, x1 - x0, ry + rh - y1)] {
+                if piece.2 > 0 && piece.3 > 0 {
+                    next.push(piece);
+                }
+            }
+        }
+        rects = next;
+        if rects.is_empty() {
+            break;
         }
     }
-    out
+    rects
 }
 
 #[cfg(target_os = "linux")]
@@ -2908,7 +2921,7 @@ fn x11_layout_video_host(slot: &Arc<Mutex<isize>>, bounds: (i32, i32, i32, i32))
 }
 
 #[cfg(target_os = "linux")]
-fn x11_apply_overlay_cutout(slot: &Arc<Mutex<isize>>, last_bounds: &Arc<Mutex<(i32, i32, i32, i32)>>, cutout: &Arc<Mutex<Option<(i32, i32, i32, i32)>>>) {
+fn x11_apply_overlay_cutout(slot: &Arc<Mutex<isize>>, last_bounds: &Arc<Mutex<(i32, i32, i32, i32)>>, cutout: &Arc<Mutex<Vec<(i32, i32, i32, i32)>>>) {
     let host_val = *slot.lock().unwrap();
     if host_val == 0 {
         return;
@@ -2918,8 +2931,8 @@ fn x11_apply_overlay_cutout(slot: &Arc<Mutex<isize>>, last_bounds: &Arc<Mutex<(i
         return;
     }
     // Cutout rects arrive in parent-client coords; shapes are host-local.
-    let cut = cutout.lock().unwrap().filter(|c| c.2 > 0 && c.3 > 0).map(|(cx, cy, cw, ch)| (cx - hx, cy - hy, cw, ch));
-    let rects = cutout_visible_rects(hw, hh, cut);
+    let cuts: Vec<(i32, i32, i32, i32)> = cutout.lock().unwrap().iter().filter(|c| c.2 > 0 && c.3 > 0).map(|(cx, cy, cw, ch)| (cx - hx, cy - hy, *cw, *ch)).collect();
+    let rects = cutout_visible_rects(hw, hh, &cuts);
     let host = host_val as XWindow;
     let _ = with_x11_conn(|c| unsafe {
         x11_shape_window(c, host, 0, 0, hw as u32, hh as u32, &rects);
@@ -3040,20 +3053,29 @@ mod tests {
     #[test]
     fn cutout_visible_rects_leave_the_popup_hole() {
         // No cutout: full host visible.
-        assert_eq!(cutout_visible_rects(100, 80, None), vec![(0, 0, 100, 80)]);
+        assert_eq!(cutout_visible_rects(100, 80, &[]), vec![(0, 0, 100, 80)]);
         // Interior hole: four rects around it, hole excluded.
-        let v = cutout_visible_rects(100, 80, Some((10, 20, 30, 40)));
+        let v = cutout_visible_rects(100, 80, &[(10, 20, 30, 40)]);
         assert_eq!(v, vec![(0, 0, 10, 80), (40, 0, 60, 80), (10, 0, 30, 20), (10, 60, 30, 20)]);
         // Hole hanging off the top-left corner is clamped to the host.
-        let v = cutout_visible_rects(100, 80, Some((-10, -20, 30, 40)));
+        let v = cutout_visible_rects(100, 80, &[(-10, -20, 30, 40)]);
         assert_eq!(v, vec![(20, 0, 80, 80), (0, 20, 20, 60)]);
         // Hole fully outside or degenerate: full host visible.
-        assert_eq!(cutout_visible_rects(100, 80, Some((200, 200, 10, 10))), vec![(0, 0, 100, 80)]);
-        assert_eq!(cutout_visible_rects(100, 80, Some((10, 10, 0, 10))), vec![(0, 0, 100, 80)]);
+        assert_eq!(cutout_visible_rects(100, 80, &[(200, 200, 10, 10)]), vec![(0, 0, 100, 80)]);
+        assert_eq!(cutout_visible_rects(100, 80, &[(10, 10, 0, 10)]), vec![(0, 0, 100, 80)]);
         // Hole covering everything: nothing visible.
-        assert!(cutout_visible_rects(100, 80, Some((0, 0, 100, 80))).is_empty());
+        assert!(cutout_visible_rects(100, 80, &[(0, 0, 100, 80)]).is_empty());
         // Degenerate host.
-        assert!(cutout_visible_rects(0, 80, None).is_empty());
+        assert!(cutout_visible_rects(0, 80, &[]).is_empty());
+        // Two disjoint holes (e.g. seekbar thumb + fullscreen bar):
+        // both excluded, everything else visible, no giant union hole.
+        let v = cutout_visible_rects(200, 100, &[(10, 70, 60, 20), (120, 5, 50, 30)]);
+        let area: i32 = v.iter().map(|r| r.2 * r.3).sum();
+        assert_eq!(area, 200 * 100 - 60 * 20 - 50 * 30);
+        for (x, y, w, h) in &v {
+            let overlaps = |hx: i32, hy: i32, hw: i32, hh: i32| x < &(hx + hw) && hx < &(x + w) && y < &(hy + hh) && hy < &(y + h);
+            assert!(!overlaps(10, 70, 60, 20) && !overlaps(120, 5, 50, 30), "rect {x},{y},{w},{h} intersects a hole");
+        }
     }
 
     #[test]
