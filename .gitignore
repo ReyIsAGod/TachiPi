@@ -48,6 +48,9 @@ desktop.ini
 # Local color-scheme reference (documentation only, not used by the app)
 /colors.md
 
+# Local design-language reference (documentation only, not used by the app)
+/design-language.md
+
 # ln-host deps (fetched at install time)
 ln-host/node_modules/
 tools/.edge-smoke-profile/

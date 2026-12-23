@@ -1147,7 +1147,7 @@ let proc = null;
       calls.push(cmd);
       if (cmd === 'mark_chapter_read') { const c = DB.chapters.find(x => x.id === args.chapterId); if (c) c.read = args.read; return null; }
       if (cmd === 'set_chapter_bookmark') { const c = DB.chapters.find(x => x.id === args.chapterId); if (c) c.bookmark = args.bookmark; return null; }
-      if (cmd === 'mark_previous') { let n = 0; DB.chapters.slice(args.chapterIndex + 1).forEach(c => { c.read = args.read; n++; }); return n; }
+      if (cmd === 'mark_previous') { const idx = DB.chapters.findIndex(x => x.id === args.chapterId); let n = 0; if (idx >= 0) DB.chapters.slice(idx + 1).forEach(c => { c.read = args.read; n++; }); return n; }
       if (cmd === 'get_manga') return { manga: { id: 1, title: 'T', favorite: true, categoryId: 0, genres: [] }, chapters: DB.chapters.map(c => ({ ...c })), defaults: { mode: 'paged', rtl: false, dual: true }, novelDefaults: {} };
       if (cmd === 'get_chapters') return DB.chapters.map(c => ({ ...c }));
       return orig(cmd, args).catch(() => null);
@@ -1169,11 +1169,21 @@ let proc = null;
     await new Promise(r => setTimeout(r, 150));
     [...document.querySelectorAll('#ctx-menu .item')].find(b => b.textContent.includes('Mark previous as read'))?.click();
     await new Promise(r => setTimeout(r, 350));
-    const prevWorked = calls.includes('mark_previous');
+    const prevWorked = calls.includes('mark_previous') && DB.chapters[1].read === true && DB.chapters[2].read === true;
+    // Anime wording: the same per-episode menu says watched/unwatched.
+    S.manga = { ...S.manga, kind: 'anime', source: 'anime:1' };
+    S.chapters = DB.chapters.map(c => ({ ...c, read: false }));
+    showView('manga'); renderManga();
+    await new Promise(r => setTimeout(r, 150));
+    document.querySelector('[data-more="0"]')?.click();
+    await new Promise(r => setTimeout(r, 150));
+    const animeLabels = [...document.querySelectorAll('#ctx-menu .item')].map(b => b.textContent.trim());
+    const animeWording = animeLabels.includes('Mark previous as watched') && animeLabels.includes('Mark previous as unwatched');
     eval('invoke = orig');
-    return { allHaveHandlers, bookmarkWorked, prevWorked };
+    return { allHaveHandlers, bookmarkWorked, prevWorked, animeWording };
   })()`);
   check("chapter menu: separator does not destroy item handlers (bookmark + mark-previous fire)", chMenu.allHaveHandlers === true && chMenu.bookmarkWorked === true && chMenu.prevWorked === true, JSON.stringify(chMenu));
+  check("chapter menu (anime): mark-previous says watched/unwatched", chMenu.animeWording === true, JSON.stringify(chMenu));
   // Command bar is a bare text box: no dropdown/list exists at all;
   // Enter resolves the typed text to the best-matching command.
   const cmdFilter = await evaluate(cdp, `(async () => {

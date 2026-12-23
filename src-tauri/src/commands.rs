@@ -844,11 +844,15 @@ pub async fn mark_chapter_read(state: State<'_, Arc<S>>, chapter_id: i64, read: 
 }
 
 #[tauri::command]
-pub async fn mark_previous(state: State<'_, Arc<S>>, manga_id: i64, chapter_index: usize, read: bool) -> CmdResult<usize> {
+pub async fn mark_previous(state: State<'_, Arc<S>>, manga_id: i64, chapter_id: i64, read: bool) -> CmdResult<usize> {
     let st = state.inner().clone();
     run_blocking(move || {
+        // Resolve by ID, not list index: the frontend's rendered index
+        // can lag a background refresh, and an off-by-one there marked
+        // the wrong range (or nothing).
         let chs = st.db().chapters(manga_id);
-        let ids = logic::previous_ids(&chs, chapter_index);
+        let idx = chs.iter().position(|c| c.id == chapter_id).ok_or_else(|| anyhow::anyhow!("chapter not found"))?;
+        let ids = logic::previous_ids(&chs, idx);
         let n = ids.len();
         st.db().mark_ids(&ids, read);
         Ok(n)

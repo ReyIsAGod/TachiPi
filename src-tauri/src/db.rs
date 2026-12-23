@@ -581,6 +581,14 @@ impl Db {
             db.heal_duplicate_chapters();
             db.set_setting("heals_done_v1", "1");
         }
+        // Legacy anime rows saved oldest-first (before the source sorted
+        // episodes newest-first) break every newest-first assumption —
+        // resume-episode picks the LAST episode, and mark-previous marks
+        // NEWER episodes instead of earlier ones. One-time repair.
+        if db.setting("anime_order_repaired_v1").as_deref() != Some("1") {
+            db.repair_ascending_anime_order();
+            db.set_setting("anime_order_repaired_v1", "1");
+        }
         Ok(db)
     }
 
@@ -1243,6 +1251,67 @@ impl Db {
                        AND c3.key NOT GLOB '*[^0-9]*')",
             [],
         );
+    }
+
+    /// One-time repair for anime series whose episodes were saved
+    /// OLDEST-first (ord ascending with episode number). The whole app
+    /// treats the stored list as newest-first (ord ASC): the series
+    /// page, resume-episode ("oldest unwatched" = last unread row),
+    /// reader next/previous, and mark-previous (everything after the
+    /// clicked row). On an ascending-stored series those all invert —
+    /// e.g. "mark previous as watched" on Episode 5 marked episodes
+    /// 6+ instead. Current sources sort newest-first, so ascending
+    /// numbered rows are legacy; flip their ord. ANIME ONLY: manga
+    /// ord is the source's own listing order and stays untouched.
+    /// Idempotent (after the flip the numbers descend). Mixed or
+    /// unnumbered series are left alone.
+    pub fn repair_ascending_anime_order(&self) {
+        let anime_ids: Vec<i64> = {
+            let mut st = match self.0.prepare("SELECT id FROM manga WHERE source LIKE 'anime:%'") {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            let rows = st.query_map([], |r| r.get::<_, i64>(0));
+            match rows {
+                Ok(it) => it.filter_map(|r| r.ok()).collect(),
+                Err(_) => return,
+            }
+        };
+        for manga_id in anime_ids {
+            // (id, number, ord) in stored order.
+            let rows: Vec<(i64, f64, i64)> = {
+                let mut st = match self.0.prepare("SELECT id,number,ord FROM chapter WHERE manga_id=? ORDER BY ord ASC, id ASC") {
+                    Ok(s) => s,
+                    Err(_) => continue,
+                };
+                let mapped = st.query_map([manga_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?, r.get::<_, i64>(2)?)));
+                let collected = match mapped {
+                    Ok(it) => it.filter_map(|r| r.ok()).collect::<Vec<(i64, f64, i64)>>(),
+                    Err(_) => continue,
+                };
+                collected
+            };
+            let numbered: Vec<f64> = rows.iter().map(|r| r.1).filter(|n| *n > 0.0).collect();
+            let ascending = numbered.len() >= 2
+                && numbered.first() < numbered.last()
+                && numbered.windows(2).all(|w| w[0] <= w[1]);
+            if !ascending {
+                continue;
+            }
+            let max_ord = rows.iter().map(|r| r.2).max().unwrap_or(0);
+            if let Ok(tx) = self.0.unchecked_transaction() {
+                let mut ok = true;
+                for (id, _, ord) in &rows {
+                    if tx.execute("UPDATE chapter SET ord=? WHERE id=?", params![max_ord - ord, id]).is_err() {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    let _ = tx.commit();
+                }
+            }
+        }
     }
 
     /// Startup heal for duplicate chapter rows of ANY kind (Todo.md:
@@ -3383,6 +3452,36 @@ mod tests {
         // library() joins chapter counts, so this minimal schema needs the chapter table
         db.0.execute_batch("CREATE TABLE chapter(id INTEGER PRIMARY KEY, manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE, key TEXT NOT NULL, name TEXT NOT NULL, number REAL DEFAULT -1, scanlator TEXT DEFAULT '', date INTEGER DEFAULT 0, ord INTEGER DEFAULT 0, read INTEGER DEFAULT 0, last_page INTEGER DEFAULT 0, read_at INTEGER DEFAULT 0, bookmark INTEGER DEFAULT 0, UNIQUE(manga_id,key));").unwrap();
         assert_eq!(db.library().len(), 1); // only the favourite shows in the library
+    }
+
+    /// Legacy anime rows saved oldest-first invert newest-first
+    /// assumptions (mark-previous marked NEWER episodes). The repair
+    /// flips ord so chapters() returns newest-first; manga rows and
+    /// already-descending anime series are untouched.
+    #[test]
+    fn repair_ascending_anime_order_flips_to_newest_first() {
+        let db = test_db();
+        let a = db.upsert_manga("anime:4383278740715532790", &MangaEntry { key: "24".into(), title: "Slime S4".into(), ..Default::default() }).unwrap();
+        // Saved ascending (Ep1..Ep3 at ord 0..2), as legacy builds did.
+        db.save_chapters(a, &[
+            ChapterEntry { key: "1".into(), name: "Episode 1".into(), number: 1.0, ..Default::default() },
+            ChapterEntry { key: "2".into(), name: "Episode 2".into(), number: 2.0, ..Default::default() },
+            ChapterEntry { key: "3".into(), name: "Episode 3".into(), number: 3.0, ..Default::default() },
+        ]).unwrap();
+        assert_eq!(db.chapters(a).iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["Episode 1", "Episode 2", "Episode 3"]);
+        db.repair_ascending_anime_order();
+        assert_eq!(db.chapters(a).iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["Episode 3", "Episode 2", "Episode 1"]);
+        // Idempotent: a second pass leaves the descending order alone.
+        db.repair_ascending_anime_order();
+        assert_eq!(db.chapters(a).iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["Episode 3", "Episode 2", "Episode 1"]);
+        // Manga rows keep source order even when ascending by number.
+        let m = db.upsert_manga("mangadex", &MangaEntry { key: "k".into(), title: "Some Manga".into(), ..Default::default() }).unwrap();
+        db.save_chapters(m, &[
+            ChapterEntry { key: "a".into(), name: "Ch. 1".into(), number: 1.0, ..Default::default() },
+            ChapterEntry { key: "b".into(), name: "Ch. 2".into(), number: 2.0, ..Default::default() },
+        ]).unwrap();
+        db.repair_ascending_anime_order();
+        assert_eq!(db.chapters(m).iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["Ch. 1", "Ch. 2"]);
     }
 
     /// Todo.md #1: older builds saved anime chapter rows keyed by the episode

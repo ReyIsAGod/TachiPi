@@ -33,17 +33,32 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Pinned Windows mpv build (official `git-release` rolling tag). macOS
-/// and Linux no longer download mpv: they play through the system media
-/// engines (AVPlayer / GStreamer) — see `backend_for_os`.
-const MPV_SHA_WIN64: &str = "14db374263824eb7dd3a3e475750d70cb715f7b91c1f9005a882b6246fae3305";
-/// Pinned ffmpeg (BtbN `latest` tag build; rolling — SHA verified at install).
-pub const FFMPEG_SHA_WIN64: &str = "57a5e49acc6388a2316baeef5ff964c9145e917c71cdc652802b2dec0038f5f0";
+/// Release on ReyIsAGod/mpv (our fork) that hosts the pinned player
+/// binaries verbatim. Rehosting matters: the previous pins pointed at
+/// upstream ROLLING tags (mpv's `git-release`, BtbN's `latest`), whose
+/// assets are replaced in place — the pinned mpv asset name 404'd and
+/// the pinned ffmpeg SHAs went stale, so a fresh install could never
+/// complete. A release on our own repo is static: the files (and their
+/// SHA-256s) stay exactly as pinned for every future install.
+pub const PLAYER_RELEASE_TAG: &str = "tachipi-pinned-v1";
+
+fn pinned_release_url(asset: &str) -> String {
+    format!("https://github.com/ReyIsAGod/mpv/releases/download/{PLAYER_RELEASE_TAG}/{asset}")
+}
+
+/// Pinned Windows mpv build: the official mpv v0.42.0 x86_64 MSVC zip,
+/// rehosted on the fork release above. macOS and Linux no longer
+/// download mpv: they play through the system media engines
+/// (AVPlayer / GStreamer) — see `backend_for_os`.
+const MPV_SHA_WIN64: &str = "8dd69cbab079086765fa5d873c09513b2834b85d146c1301718a757e8c0595ef";
+/// Pinned ffmpeg: a BtbN `latest` win64-gpl build snapshotted onto the
+/// fork release (SHA verified at install).
+pub const FFMPEG_SHA_WIN64: &str = "00e0405e03ee2f5381711cfa878706bb3554032f0376550a1eb8ab1e7c9248e9";
 pub const FFMPEG_ASSET_WIN64: &str = "ffmpeg-master-latest-win64-gpl.zip";
-/// Pinned Linux ffmpeg (same BtbN `latest` builds as Windows, .tar.xz).
-const FFMPEG_SHA_LINUX64: &str = "14aaf1af7309e7bd7bef6147c626941d981077507f9e3b2fc92a79ba83ffe8d2";
+/// Pinned Linux ffmpeg (same BtbN snapshot as Windows, .tar.xz).
+const FFMPEG_SHA_LINUX64: &str = "48ec470ed1a7f9aa0f3ee357656fd3d8e9b52a9744c708dd613532f0528d7aa2";
 const FFMPEG_ASSET_LINUX64: &str = "ffmpeg-master-latest-linux64-gpl.tar.xz";
-const FFMPEG_SHA_LINUX_ARM64: &str = "aee77d2ebb397f2f0d6ef482cb7c282170140c29e64f71467292c2ede326b1ae";
+const FFMPEG_SHA_LINUX_ARM64: &str = "bfb216de61b7a648d0267b688bb2a245e4a1fa9807ad1f32ad40c69826056914";
 const FFMPEG_ASSET_LINUX_ARM64: &str = "ffmpeg-master-latest-linuxarm64-gpl.tar.xz";
 /// Pinned macOS ffmpeg (eugeneware/ffmpeg-static versioned release; BtbN
 /// ships no macOS build). The .gz assets decompress to a bare Mach-O.
@@ -63,11 +78,14 @@ enum FfmpegKind {
 /// `mpv_asset_for`: the in-app Install button downloads mpv + ffmpeg on
 /// every supported platform. Pure so the table is testable anywhere.
 fn ffmpeg_asset_for(os: &str, arch: &str) -> Option<(String, &'static str, FfmpegKind)> {
-    let btbn = |asset: &str| format!("https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/{asset}");
+    // Windows/Linux ffmpeg: the BtbN snapshot rehosted on our fork
+    // release (see PLAYER_RELEASE_TAG). macOS keeps eugeneware below —
+    // a versioned release whose assets (and SHA) are stable upstream.
+    let pinned = |asset: &str| pinned_release_url(asset);
     match (os, arch) {
-        ("windows", "x86_64") => Some((btbn(FFMPEG_ASSET_WIN64), FFMPEG_SHA_WIN64, FfmpegKind::Zip)),
-        ("linux", "x86_64") => Some((btbn(FFMPEG_ASSET_LINUX64), FFMPEG_SHA_LINUX64, FfmpegKind::TarXz)),
-        ("linux", "aarch64") => Some((btbn(FFMPEG_ASSET_LINUX_ARM64), FFMPEG_SHA_LINUX_ARM64, FfmpegKind::TarXz)),
+        ("windows", "x86_64") => Some((pinned(FFMPEG_ASSET_WIN64), FFMPEG_SHA_WIN64, FfmpegKind::Zip)),
+        ("linux", "x86_64") => Some((pinned(FFMPEG_ASSET_LINUX64), FFMPEG_SHA_LINUX64, FfmpegKind::TarXz)),
+        ("linux", "aarch64") => Some((pinned(FFMPEG_ASSET_LINUX_ARM64), FFMPEG_SHA_LINUX_ARM64, FfmpegKind::TarXz)),
         ("macos", "aarch64") => Some((
             format!("https://github.com/eugeneware/ffmpeg-static/releases/download/{FFMPEG_MACOS_TAG}/ffmpeg-darwin-arm64.gz"),
             FFMPEG_SHA_MACOS_ARM,
@@ -681,7 +699,7 @@ pub fn backend_for_os(os: &str) -> &'static str {
 fn mpv_asset_for(os: &str, arch: &str) -> Result<(&'static str, &'static str)> {
     match (os, arch) {
         ("windows", "x86_64") => Ok((
-            "mpv-v0.42.0-dev-g97f1d5071-47133079861-x86_64-pc-windows-msvc.zip",
+            "mpv-v0.42.0-x86_64-pc-windows-msvc.zip",
             MPV_SHA_WIN64,
         )),
         (o, a) => Err(anyhow!("there is no pinned mpv build for {o}/{a}")),
@@ -692,10 +710,11 @@ fn mpv_asset() -> Result<(&'static str, &'static str)> {
     mpv_asset_for(std::env::consts::OS, std::env::consts::ARCH)
 }
 
-/// Download URL for a pinned mpv asset (mpv's official `git-release` CI
-/// assets). `TACHIPI_MPV_URL` overrides it.
+/// Download URL for a pinned mpv asset: the official mpv build
+/// rehosted on our fork's pinned release (see `PLAYER_RELEASE_TAG`).
+/// `TACHIPI_MPV_URL` overrides it.
 fn mpv_download_url_for(_os: &str, file: &str) -> String {
-    format!("https://github.com/mpv-player/mpv/releases/download/git-release/{file}")
+    pinned_release_url(file)
 }
 
 /// Does this OS/arch triplet have a pinned downloadable mpv? Windows
@@ -990,9 +1009,10 @@ fn do_install_mpv(root: &Path, status: &Arc<Mutex<Status>>) -> Result<()> {
 /// no override = nothing to do (callers fall back to a system ffmpeg).
 /// `lo`/`hi` map the download onto the installer's progress fraction.
 fn install_ffmpeg_package(install: &Path, tmp: &Path, status: &Arc<Mutex<Status>>, lo: f32, hi: f32) -> Result<()> {
-    // ffmpeg: pinned download on every platform (BtbN on Windows/Linux,
-    // eugeneware static on macOS — BtbN ships no macOS build), SHA-256
-    // verified exactly like the bundle's other half.
+    // ffmpeg: pinned download on every platform (the fork-release
+    // snapshot on Windows/Linux, eugeneware static on macOS — BtbN
+    // ships no macOS build), SHA-256 verified exactly like the
+    // bundle's other half.
     let ffmpeg_override = std::env::var("TACHIPI_FFMPEG_URL").ok();
     let ffmpeg_pinned = ffmpeg_asset_for(std::env::consts::OS, std::env::consts::ARCH);
     if ffmpeg_override.is_none() && ffmpeg_pinned.is_none() {
@@ -1102,7 +1122,7 @@ fn stage_player_scripts(install: &Path) {
     let _ = fs::write(scripts.join("thumbfast.lua"), body);
 }
 
-/// Linux: unpack the pinned BtbN ffmpeg .tar.xz (bundled static liblzma
+/// Linux: unpack the pinned ffmpeg .tar.xz (bundled static liblzma
 /// via the target-gated xz2 dep — no system xz/liblzma needed).
 #[cfg(target_os = "linux")]
 fn unpack_tar_xz(archive: &Path, tmp: &Path) -> Result<()> {
@@ -3029,12 +3049,21 @@ mod tests {
     }
 
     #[test]
-    fn windows_mpv_uses_the_official_ci_release() {
+    fn windows_mpv_uses_the_pinned_fork_release() {
         let win = mpv_download_url_for("windows", "x.zip");
         assert_eq!(
             win,
-            "https://github.com/mpv-player/mpv/releases/download/git-release/x.zip"
+            format!("https://github.com/ReyIsAGod/mpv/releases/download/{PLAYER_RELEASE_TAG}/x.zip")
         );
+        // ffmpeg comes from the same static release on Windows/Linux
+        // (rolling upstream tags broke fresh installs: GC'd mpv asset,
+        // stale ffmpeg SHAs), while macOS keeps its versioned upstream.
+        for (os, arch) in [("windows", "x86_64"), ("linux", "x86_64"), ("linux", "aarch64")] {
+            let (url, _, _) = ffmpeg_asset_for(os, arch).unwrap();
+            assert!(url.starts_with(&format!("https://github.com/ReyIsAGod/mpv/releases/download/{PLAYER_RELEASE_TAG}/")), "{os}/{arch}: {url}");
+        }
+        let (mac_url, _, _) = ffmpeg_asset_for("macos", "aarch64").unwrap();
+        assert!(mac_url.contains("eugeneware/ffmpeg-static"), "macos: {mac_url}");
     }
 
     #[test]

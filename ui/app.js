@@ -3739,17 +3739,17 @@ function renderChapterList() {
             catch (err) { c.bookmark = was; renderChapterList(); toast(String(err), { err: true }); return; }
             refreshChapters(true);
           } },
-        { label: "Mark previous as read", icon: "checkCircle", onClick: () => markPrevious(i, true) },
-        { label: "Mark previous as unread", icon: "radioUnchecked", onClick: () => markPrevious(i, false) },
+        { label: `Mark previous as ${readWord}`, icon: "checkCircle", onClick: () => markPrevious(c.id, true) },
+        { label: `Mark previous as un${readWord}`, icon: "radioUnchecked", onClick: () => markPrevious(c.id, false) },
       ];
       if (c.downloaded) {
         items.push({ sep: true });
         items.push({ label: "Delete download", icon: "delete", danger: true, onClick: async () => { await invoke("delete_chapter_download", { mangaId: S.manga.id, chapterId: c.id }); toast("Download deleted"); refreshChapters(); } });
       }
       openMenu(more, items);
-      async function markPrevious(idx, read) {
-        const n = await invoke("mark_previous", { mangaId: S.manga.id, chapterIndex: idx, read });
-        toast(`Marked ${n} previous chapter(s) as ${read ? "read" : "unread"}`);
+      async function markPrevious(chapterId, read) {
+        const n = await invoke("mark_previous", { mangaId: S.manga.id, chapterId, read });
+        toast(`Marked ${n} previous ${unitWord} as ${read ? readWord : `un${readWord}`}`);
         refreshChapters(true);
       }
       return;
