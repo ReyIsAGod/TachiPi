@@ -11,6 +11,11 @@ name: Release
 # Every leg builds and smokes the Tauri binary on its native runner before
 # packaging; publish only runs after those checks pass.
 #
+# Both macOS binaries come from ONE leg on a single arm64 runner: that leg
+# natively builds/tests aarch64-apple-darwin and cross-builds x86_64. A
+# separate macOS arm64 leg needs a second scarce macOS runner and repeatedly
+# died at queueing ("job was not acquired by Runner"), blocking publish.
+#
 #   3. Actions -> "Release" -> Run workflow with platforms=macos and
 #      target_tag=vX.Y.Z to rebuild ONLY the macOS assets of an existing
 #      release (no version bump; the tag's other assets are left untouched).
@@ -140,7 +145,8 @@ jobs:
             @{ label = 'Windows x64'; runner = 'windows-latest'; target = 'x86_64-pc-windows-msvc'; test_target = 'x86_64-pc-windows-msvc'; archive_name = 'windows-x64.zip'; binary_name = 'tachipi.exe'; shell = 'pwsh' },
             @{ label = 'Linux x64'; runner = 'ubuntu-latest'; target = 'x86_64-unknown-linux-gnu'; test_target = 'x86_64-unknown-linux-gnu'; archive_name = 'linux-x64.tar.gz'; binary_name = 'tachipi'; shell = 'bash' },
             @{ label = 'Linux ARM64'; runner = 'ubuntu-24.04-arm'; target = 'aarch64-unknown-linux-gnu'; test_target = 'aarch64-unknown-linux-gnu'; archive_name = 'linux-arm64.tar.gz'; binary_name = 'tachipi'; shell = 'bash' },
-            @{ label = 'macOS arm64'; runner = 'macos-latest'; target = 'aarch64-apple-darwin'; test_target = 'aarch64-apple-darwin'; archive_name = 'macos-arm64.tar.gz'; binary_name = 'tachipi'; shell = 'bash' },
+            # One macOS leg builds BOTH arches (see header note): native
+            # aarch64 build+tests plus the cross-built x86_64 binary below.
             @{ label = 'macOS x64'; runner = 'macos-latest'; target = 'x86_64-apple-darwin'; test_target = 'aarch64-apple-darwin'; archive_name = 'macos-x64.tar.gz'; binary_name = 'tachipi'; shell = 'bash' }
           )
           if ($env:PLATFORMS -eq 'macos') { $sel = @($all | Where-Object { $_.label -like 'macOS*' }) } else { $sel = $all }
@@ -165,6 +171,13 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+
+      # The single macOS leg also builds aarch64-apple-darwin natively, so
+      # make sure that target is installed alongside the matrix target.
+      - name: Install Rust macOS arm64 target (same-runner second arch)
+        if: matrix.label == 'macOS x64'
+        shell: bash
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
       - name: Resolve and verify release version (Windows)
         if: matrix.shell == 'pwsh'
@@ -229,6 +242,15 @@ jobs:
         working-directory: src-tauri
         shell: bash
         run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Build macOS arm64 binary (same runner, native)
+        if: matrix.label == 'macOS x64'
+        working-directory: src-tauri
+        shell: bash
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          test -x target/aarch64-apple-darwin/release/tachipi
+          file target/aarch64-apple-darwin/release/tachipi || true
 
       - name: Verify built binary exists (Windows)
         if: matrix.shell == 'pwsh'
@@ -380,12 +402,55 @@ jobs:
           tar -czf "TachiPi-$version-$ARCHIVE_NAME" -C dist "TachiPi-$version-$arch_label"
           shasum -a 256 "TachiPi-$version-$ARCHIVE_NAME" "TachiPi-$version-macos-$arch_label.dmg"
 
+      # Same packaging as the x64 bundle above, for the arm64 binary built
+      # on this same runner (keeps the macOS arm64 assets without needing a
+      # second macOS runner).
+      - name: Package macOS arm64 app bundle (signed DMG + tarball, same runner)
+        if: matrix.label == 'macOS x64'
+        shell: bash
+        env:
+          ARCHIVE_NAME: macos-arm64.tar.gz
+          BINARY_NAME: ${{ matrix.binary_name }}
+          TARGET_TRIPLE: aarch64-apple-darwin
+        run: |
+          set -euo pipefail
+          version="$VERSION"
+          arch_label="${ARCHIVE_NAME%.tar.gz}"
+          arch_label="${arch_label#macos-}"
+          bin="src-tauri/target/$TARGET_TRIPLE/release/$BINARY_NAME"
+          test -x "$bin"
+          bundle_root="dist/TachiPi-$version-$arch_label"
+          app="$bundle_root/TachiPi.app"
+          rm -rf "$bundle_root"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp "$bin" "$app/Contents/MacOS/TachiPi"
+          chmod +x "$app/Contents/MacOS/TachiPi"
+          cp src-tauri/icons/icon.icns "$app/Contents/Resources/icon.icns"
+          cp README.md "$bundle_root/README.md"
+          sed "s/__VERSION__/$version/g" packaging/macos/Info.plist.tmpl > "$app/Contents/Info.plist"
+          SIGN_IDENTITY="${MACOS_SIGN_IDENTITY:-}"
+          if [ -n "$SIGN_IDENTITY" ]; then
+            codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$app"
+          else
+            codesign --force --sign - "$app"
+          fi
+          codesign --verify --deep --strict --verbose=2 "$app"
+          dmg_stage="dist/dmg-stage-$arch_label"
+          rm -rf "$dmg_stage"
+          mkdir -p "$dmg_stage"
+          cp -R "$app" "$dmg_stage/TachiPi.app"
+          ln -s /Applications "$dmg_stage/Applications"
+          hdiutil create -volname "TachiPi" -srcfolder "$dmg_stage" -ov -format UDZO "TachiPi-$version-macos-$arch_label.dmg"
+          tar -czf "TachiPi-$version-$ARCHIVE_NAME" -C dist "TachiPi-$version-$arch_label"
+          shasum -a 256 "TachiPi-$version-$ARCHIVE_NAME" "TachiPi-$version-macos-$arch_label.dmg"
+
       - name: Upload platform archive
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.label }}
           path: |
             TachiPi-*-${{ matrix.archive_name }}
+            TachiPi-*-macos-arm64.tar.gz
             TachiPi-*-windows-x64-setup.exe
             TachiPi-*-linux-*.deb
             TachiPi-*-macos-*.dmg
