@@ -147,7 +147,11 @@ jobs:
             @{ label = 'Linux ARM64'; runner = 'ubuntu-24.04-arm'; target = 'aarch64-unknown-linux-gnu'; test_target = 'aarch64-unknown-linux-gnu'; archive_name = 'linux-arm64.tar.gz'; binary_name = 'tachipi'; shell = 'bash' },
             # One macOS leg builds BOTH arches (see header note): native
             # aarch64 build+tests plus the cross-built x86_64 binary below.
-            @{ label = 'macOS x64'; runner = 'macos-latest'; target = 'x86_64-apple-darwin'; test_target = 'aarch64-apple-darwin'; archive_name = 'macos-x64.tar.gz'; binary_name = 'tachipi'; shell = 'bash' }
+            # Runner is pinned to macos-15 (arm64), NOT macos-latest: the
+            # macos-latest (macOS 26 arm64) pool repeatedly failed to acquire
+            # a runner at all for v3.14.18 ("job was not acquired by Runner"),
+            # while the macos-15 arm64 pool is a separate, available image.
+            @{ label = 'macOS x64'; runner = 'macos-15'; target = 'x86_64-apple-darwin'; test_target = 'aarch64-apple-darwin'; archive_name = 'macos-x64.tar.gz'; binary_name = 'tachipi'; shell = 'bash' }
           )
           if ($env:PLATFORMS -eq 'macos') { $sel = @($all | Where-Object { $_.label -like 'macOS*' }) } else { $sel = $all }
           $json = @{ include = $sel } | ConvertTo-Json -Compress -Depth 5
