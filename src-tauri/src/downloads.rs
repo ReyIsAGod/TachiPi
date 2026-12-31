@@ -648,6 +648,17 @@ fn episode_log(msg: &str) {
 /// partial file already held — both only affect the progress accounting
 /// (percent/bytes continue from the partial instead of restarting at 0).
 fn run_episode_ffmpeg(ffmpeg: &Path, video: &crate::source::VideoEntry, out: &Path, prog: &Progress, mode: EpisodeCodecMode, seek_secs: f64, base_bytes: u64) -> Result<Option<f64>> {
+    // FFmpeg refuses an input ("Option not found") when given HLS options it
+    // can't use, as with MP4 or DASH. The URL doesn't reliably say which it
+    // is, so try with them and drop them only on that error.
+    match run_episode_ffmpeg_once(ffmpeg, video, out, prog, mode, seek_secs, base_bytes, true) {
+        Err(e) if e.to_string().contains("Option not found") => run_episode_ffmpeg_once(ffmpeg, video, out, prog, mode, seek_secs, base_bytes, false),
+        r => r,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_episode_ffmpeg_once(ffmpeg: &Path, video: &crate::source::VideoEntry, out: &Path, prog: &Progress, mode: EpisodeCodecMode, seek_secs: f64, base_bytes: u64, hls_opts: bool) -> Result<Option<f64>> {
     let mut cmd = std::process::Command::new(ffmpeg);
     cmd.arg("-y");
     // Input options MUST precede `-i`: `-headers` (and stream-read args) placed
@@ -662,16 +673,18 @@ fn run_episode_ffmpeg(ffmpeg: &Path, video: &crate::source::VideoEntry, out: &Pa
     // data found when processing input", while mpv plays them fine. Relaxing
     // the pickiness (read-only local download; URLs come from the already-
     // trusted extension resolution) makes ffmpeg accept what mpv accepts.
-    cmd.arg("-extension_picky").arg("0");
-    cmd.arg("-allowed_segment_extensions")
-        .arg("3gp,aac,avi,ac3,eac3,flac,mkv,m3u8,m4a,m4s,m4v,mpg,mov,mp2,mp3,mp4,mpeg,mpegts,ogg,ogv,oga,ts,vob,vtt,wav,webvtt,cmfv,cmfa,ec3,fmp4,html,jpeg,jpg,png,webp,mpd,m4p,264,265");
-    cmd.arg("-allowed_extensions")
-        .arg("3gp,aac,avi,ac3,eac3,flac,mkv,m3u8,m4a,m4s,m4v,mpg,mov,mp2,mp3,mp4,mpeg,mpegts,ogg,ogv,oga,ts,vob,vtt,wav,webvtt,cmfv,cmfa,ec3,fmp4,jpeg,jpg,png,webp,mpd,m4p,264,265");
-    // Segment-level resilience: a 404/corrupt segment (ad slots in AniWave
-    // playlists are image URLs, and CDN segments occasionally 404) retried
-    // a few times covers transient blips; the demuxer then skips the hole
-    // instead of aborting the whole episode with "Invalid data".
-    cmd.arg("-seg_max_retry").arg("5");
+    if hls_opts {
+        cmd.arg("-extension_picky").arg("0");
+        cmd.arg("-allowed_segment_extensions")
+            .arg("3gp,aac,avi,ac3,eac3,flac,mkv,m3u8,m4a,m4s,m4v,mpg,mov,mp2,mp3,mp4,mpeg,mpegts,ogg,ogv,oga,ts,vob,vtt,wav,webvtt,cmfv,cmfa,ec3,fmp4,html,jpeg,jpg,png,webp,mpd,m4p,264,265");
+        cmd.arg("-allowed_extensions")
+            .arg("3gp,aac,avi,ac3,eac3,flac,mkv,m3u8,m4a,m4s,m4v,mpg,mov,mp2,mp3,mp4,mpeg,mpegts,ogg,ogv,oga,ts,vob,vtt,wav,webvtt,cmfv,cmfa,ec3,fmp4,jpeg,jpg,png,webp,mpd,m4p,264,265,key");
+        // Segment-level resilience: a 404/corrupt segment (ad slots in AniWave
+        // playlists are image URLs, and CDN segments occasionally 404) retried
+        // a few times covers transient blips; the demuxer then skips the hole
+        // instead of aborting the whole episode with "Invalid data".
+        cmd.arg("-seg_max_retry").arg("5");
+    }
     // All headers in ONE `-headers` argument. ffmpeg's string options are
     // last-one-wins: passing `-headers` per header silently dropped every
     // header except the last (Anikage sends Referer + User-Agent; only the
@@ -1007,8 +1020,37 @@ pub fn download_episode(ffmpeg: &Path, video: &crate::source::VideoEntry, mdir: 
     // success.)
     let mut ok = false;
     let mut found_duration: Option<f64> = None;
+    // HLS: fetch all segments in parallel, then mux them from disk. Anything
+    // else, or any failure, continues to the direct ffmpeg path below.
+    let segments = tmp.join("segments");
+    let counters = crate::hls::Counters { cancel: &prog.cancel, bytes_done: &prog.bytes_done, bytes_total: &prog.bytes_total, percent: &prog.done };
+    match crate::hls::prefetch(&video.url, &video.headers, &segments, &counters) {
+        Ok(Some(playlist)) => {
+            // HTTP headers and extension input args don't apply to local files.
+            let local = crate::source::VideoEntry { url: playlist.to_string_lossy().into_owned(), ..Default::default() };
+            for mode in [EpisodeCodecMode::Copy, EpisodeCodecMode::AudioReencode, EpisodeCodecMode::FullReencode] {
+                if prog.cancel.load(AO::SeqCst) {
+                    return Err(anyhow!("cancelled"));
+                }
+                if let Ok(dur) = run_episode_ffmpeg(ffmpeg, &local, &out, prog, mode, 0.0, 0) {
+                    ok = true;
+                    found_duration = dur;
+                    break;
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(e) => episode_log(&format!("parallel download failed, using ffmpeg: {e}")),
+    }
+    if prog.cancel.load(AO::SeqCst) {
+        return Err(anyhow!("cancelled"));
+    }
+    if !ok {
+        prog.done.store(0, AO::SeqCst);
+        prog.reset_bytes();
+    }
     if let Ok(md) = std::fs::metadata(&out) {
-        if md.len() > 0 && !prog.cancel.load(AO::SeqCst) {
+        if !ok && md.len() > 0 && !prog.cancel.load(AO::SeqCst) {
             let covered = probe_muxed_secs(ffmpeg, &out);
             if covered > 5.0 && !prog.cancel.load(AO::SeqCst) {
                 if let Some(dur) = resume_episode(ffmpeg, video, &tmp, &out, covered, md.len(), prog) {
@@ -1051,6 +1093,7 @@ pub fn download_episode(ffmpeg: &Path, video: &crate::source::VideoEntry, mdir: 
     // the video's headers + retries — header-less fetches 403 on gated CDNs
     // and previously left every download subtitle-less.
     let _ = download_subtitle_sidecars(video, &tmp);
+    let _ = std::fs::remove_dir_all(&segments);
     let dest = mdir.join(dirname);
     replace_dir(&tmp, &dest)?;
     Ok(found_duration)
@@ -1254,6 +1297,9 @@ fn image_ext(bytes: &[u8]) -> &'static str {
     }
 }
 
+/// Page images fetched in parallel per chapter.
+const PAGE_WORKERS: usize = 6;
+
 /// Fetches one page image. When `prog` is given, the response's
 /// Content-Length is added to the job's byte total up front (so the MB
 /// display can show "done / total") and bytes are counted as they stream
@@ -1269,8 +1315,15 @@ fn fetch(url: &str, prog: Option<&Progress>) -> Result<Vec<u8>> {
                 return Err(anyhow!("cancelled"));
             }
         }
+        // Raised when the server says it is being hit too fast.
+        let mut wait_ms = 600u64;
         let attempt: Result<Vec<u8>> = (|| {
-            let mut resp = client().get(url).send()?.error_for_status()?;
+            let resp = client().get(url).send()?;
+            if matches!(resp.status().as_u16(), 429 | 503) {
+                let secs = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()).unwrap_or(3);
+                wait_ms = secs.clamp(1, 15) * 1000;
+            }
+            let mut resp = resp.error_for_status()?;
             if let (Some(p), Some(len)) = (prog, resp.content_length()) {
                 p.bytes_total.fetch_add(len, AO::SeqCst);
             }
@@ -1304,7 +1357,7 @@ fn fetch(url: &str, prog: Option<&Progress>) -> Result<Vec<u8>> {
             }
         }
         if try_idx < 2 {
-            std::thread::sleep(std::time::Duration::from_millis(600));
+            std::thread::sleep(std::time::Duration::from_millis(wait_ms));
         }
     }
     Err(last)
@@ -1371,7 +1424,7 @@ pub fn download_chapter(src: &dyn Source, mkey: &str, ckey: &str, mdir: &Path, d
     let next = AtomicUsize::new(0);
     let err: Mutex<Option<String>> = Mutex::new(None);
     std::thread::scope(|s| {
-        for _ in 0..3 {
+        for _ in 0..PAGE_WORKERS {
             s.spawn(|| loop {
                 if prog.cancel.load(AO::SeqCst) || err.lock().unwrap().is_some() {
                     break;

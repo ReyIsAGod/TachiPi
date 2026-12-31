@@ -12,6 +12,7 @@ mod commands;
 mod covers;
 mod db;
 mod downloads;
+mod hls;
 mod lnserver;
 mod logic;
 mod models;

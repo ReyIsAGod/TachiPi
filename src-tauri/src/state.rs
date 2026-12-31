@@ -1024,21 +1024,22 @@ fn ensure_dl_ticker(state: Arc<AppState>) {
     });
 }
 
+/// Jobs allowed to run at once. Unlimited starts made a bulk download open
+/// hundreds of connections, which sources answer with throttling/errors.
+const MAX_RUNNING_DOWNLOADS: usize = 4;
+
 pub fn pump_downloads(state: Arc<AppState>) {
     let global_paused = state.dl_paused.load(AO::SeqCst);
-    // Start EVERY eligible queued job, not one per pump call. The pump
-    // used to start a single job and rely on each queue call pumping
-    // once more — so individual download clicks ran concurrently (one
-    // pump per click) while a bulk "download all" (one pump for the
-    // whole batch) ran strictly one chapter/episode at a time, and
-    // mixed batches ran one-per-batch. Starting all eligible jobs
-    // here makes bulk queues behave like repeated individual clicks.
-    // A job explicitly resumed while the global pause is on
-    // (override_pause) may run despite it; everything else waits.
+    // Fill every free slot; finish_download pumps again as jobs end.
     let jobs: Vec<DlJobRun> = {
         let mut q = state.dl_queue.lock().unwrap();
         let mut v = Vec::new();
+        let running = q.iter().filter(|j| j.state == "running").count();
+        let free = MAX_RUNNING_DOWNLOADS.saturating_sub(running);
         for j in q.iter_mut() {
+            if v.len() >= free {
+                break;
+            }
             if j.state == "queued" && !j.user_paused && (!global_paused || j.override_pause) {
                 j.state = "running".into();
                 v.push((j.id, j.src.clone(), j.mkey.clone(), j.ckey.clone(), j.mdir.clone(), j.dirname.clone(), j.cbz, j.prog.clone(), j.chapter_id, j.hidden, j.gen));
