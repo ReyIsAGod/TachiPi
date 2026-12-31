@@ -365,40 +365,40 @@ select option { background: var(--bg-2); color: var(--text); }
 /* progress */
 .progress { height: 8px; border-radius: 5px; background: var(--panel-2); overflow: hidden; min-width: 120px; }
 .progress > div { height: 100%; background: var(--accent); border-radius: 5px; transition: width .3s; }
-/* Loading spinner: dots travelling between two invisible concentric
-   guide circles — A (radius R) and B (radius 2R) — both rings rotating
-   clockwise with a 2s period while the dots pulse radially over the
-   same 2s (out and back), so the loop is seamless. Large (.lg, 35px):
-   A's dots sit at 0/90/180/270° and pulse outward to B's circumference
-   while B's dots (45/135/225/315°) pulse inward to A's. Small (21px):
-   ring A only, dots pulse inward to just before neighbours would touch.
-   Dot diameter = 2/3R (4.67px) in both versions. Dots use the select
-   chevron's theme colour (--muted, via currentColor). The
-   dots are background layers on the rotating ring pseudos, so each dot
-   keeps its size while only its radial position animates. Dot diameter
-   is 2/3R (4.67px); background positions below are offset by half the
-   size reduction so dot CENTERS stay exactly on the guide circles. */
-.spinner { position: relative; display: inline-block; flex: 0 0 auto; width: 21px; height: 21px; color: var(--muted);
+/* Loading spinner: hollow (outline-only) dots orbiting the centre.
+   Matches the orbital prototype: every ring rotates clockwise (2s period)
+   while the dots breathe radially on a separate 2.2s sine-eased cycle, so
+   the two motions drift in and out of phase instead of repeating rigidly.
+   Large (.lg, 35px): two rings of 4 dots, 45deg apart. Ring A (::before)
+   expands from 4.5px to 15px radius while ring B (::after) contracts from
+   15px to 4.5px, so they trade places. Small (21px): ring A only, breathing
+   between 4px and 8px. Dots are 4.5px with a ~1px outline in currentColor
+   (the theme's --muted). Each dot is a background layer on the rotating
+   ring pseudo, so it keeps its size while only its radial position
+   animates; background positions are dot centre minus half the dot size
+   (2.25px). Layer order is always [top, right, bottom, left] for ring A and
+   [top-right, bottom-right, bottom-left, top-left] for ring B. */
+.spinner { --dot: radial-gradient(circle closest-side, transparent 0 1.15px, currentColor 1.3px 2.15px, transparent 2.25px);
+  position: relative; display: inline-block; flex: 0 0 auto; width: 21px; height: 21px; color: var(--muted);
   filter: drop-shadow(0 0 1px rgba(0,0,0,.55)); }
 .spinner::before, .spinner::after { content: ""; position: absolute; inset: 0; border-radius: 50%;
-  background-repeat: no-repeat; background-size: 4.67px 4.67px;
-  background-image: radial-gradient(circle closest-side, currentColor 98%, transparent 100%), radial-gradient(circle closest-side, currentColor 98%, transparent 100%), radial-gradient(circle closest-side, currentColor 98%, transparent 100%), radial-gradient(circle closest-side, currentColor 98%, transparent 100%); }
-.spinner::before { animation: spin 2s linear infinite, pulse-a-sm 2s ease-in-out infinite; }
+  background-repeat: no-repeat; background-size: 4.5px 4.5px;
+  background-image: var(--dot), var(--dot), var(--dot), var(--dot); }
+.spinner::before { animation: spin 2s linear infinite, pulse-a-sm 2.2s cubic-bezier(.37, 0, .63, 1) infinite; }
 .spinner::after { display: none; }
 .spinner.lg { width: 35px; height: 35px; }
-.spinner.lg::before { animation: spin 2s linear infinite, pulse-a-lg 2s ease-in-out infinite; }
-.spinner.lg::after { display: block; animation: spin 2s linear infinite, pulse-b-lg 2s ease-in-out infinite; }
+.spinner.lg::before { animation: spin 2s linear infinite, pulse-a-lg 2.2s cubic-bezier(.37, 0, .63, 1) infinite; }
+.spinner.lg::after { display: block; animation: spin 2s linear infinite, pulse-b-lg 2.2s cubic-bezier(.37, 0, .63, 1) infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
-/* Layer order is always [top, right, bottom, left] (clockwise from top). */
 @keyframes pulse-a-sm {
-  0%, 100% { background-position: 8.17px 1.17px, 15.17px 8.17px, 8.17px 15.17px, 1.17px 8.17px; }
-  50% { background-position: 8.17px 2.92px, 13.42px 8.17px, 8.17px 13.42px, 2.92px 8.17px; } }
+  0%, 100% { background-position: 8.25px 4.25px, 12.25px 8.25px, 8.25px 12.25px, 4.25px 8.25px; }
+  50% { background-position: 8.25px 0.25px, 16.25px 8.25px, 8.25px 16.25px, 0.25px 8.25px; } }
 @keyframes pulse-a-lg {
-  0%, 100% { background-position: 15.17px 8.17px, 22.17px 15.17px, 15.17px 22.17px, 8.17px 15.17px; }
-  50% { background-position: 15.17px 1.17px, 29.17px 15.17px, 15.17px 29.17px, 1.17px 15.17px; } }
+  0%, 100% { background-position: 15.25px 10.75px, 19.75px 15.25px, 15.25px 19.75px, 10.75px 15.25px; }
+  50% { background-position: 15.25px 0.25px, 30.25px 15.25px, 15.25px 30.25px, 0.25px 15.25px; } }
 @keyframes pulse-b-lg {
-  0%, 100% { background-position: 25.07px 5.27px, 25.07px 25.07px, 5.27px 25.07px, 5.27px 5.27px; }
-  50% { background-position: 20.12px 10.22px, 20.12px 20.12px, 10.22px 20.12px, 10.22px 10.22px; } }
+  0%, 100% { background-position: 25.86px 4.64px, 25.86px 25.86px, 4.64px 25.86px, 4.64px 4.64px; }
+  50% { background-position: 18.43px 12.07px, 18.43px 18.43px, 12.07px 18.43px, 12.07px 12.07px; } }
 /* Full-view loading block: the spinner only (the one loading UI). */
 .loading-block { display: flex; flex-direction: column; align-items: center; gap: 16px; padding: 60px 20px; color: var(--muted); }
 
@@ -854,8 +854,11 @@ body.player-fullscreen #view-reader.player-fullscreen { inset: 0; padding: 0; }
 .cmd-search:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--panel-2); }
 .cmd-search input[type="search"] { flex: 1; min-width: 0; border: none; background: transparent; border-radius: 0; padding: 11px 0; font-size: 15px; }
 .cmd-search input[type="search"]:focus { border-color: transparent; box-shadow: none; }
-/* No suggestion dropdown: the command bar is a bare text box; Enter
-   runs the best match for the typed text. */
+/* Command list ("c" / "commands"): a small dropdown under the box. */
+.menu.cmd-list { position: static; margin-top: 8px; max-height: min(320px, 50vh); overflow-y: auto; }
+.menu.cmd-list[hidden] { display: none; }
+.menu.cmd-list .item .ic { width: 16px; height: 16px; flex: 0 0 auto; }
+.cmd-alias { margin-left: auto; color: var(--faint); font-size: 12px; }
 .lock-icon { font-size: 56px; margin-bottom: 16px; }
 .spin-row { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 13px; }
 @media (prefers-reduced-motion: reduce) { * { animation-duration: .01ms !important; transition-duration: .01ms !important; } }

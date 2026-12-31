@@ -1786,17 +1786,24 @@ pub async fn clear_hidden_pin(state: State<'_, Arc<S>>, current_pin: String) -> 
 // ---- library-wide updates ----
 
 #[tauri::command]
-pub async fn update_library(state: State<'_, Arc<S>>, hidden_scope: Option<bool>) -> CmdResult<String> {
+pub async fn update_library(state: State<'_, Arc<S>>, hidden_scope: Option<bool>, kind: Option<String>) -> CmdResult<String> {
     let st = state.inner().clone();
     let hidden = scope_of(hidden_scope);
     run_blocking(move || {
         guard_scope(&st, hidden)?;
-        let before = recents_since(&st.db(), hidden);
+        let base = recents_since(&st.db(), hidden);
+        let stamp_key = if hidden { "last_library_update_hidden" } else { "last_library_update" };
+        // Each kind keeps its own "last updated" stamp (falls back to the
+        // shared baseline), so updating one never skips another's new items.
+        let stamp_of = |k: &str| {
+            st.db().setting(&format!("{stamp_key}_{k}")).and_then(|s| s.parse::<i64>().ok()).unwrap_or(base)
+        };
         let mut updated = 0usize;
         let mut queued = 0usize;
         // Partition-scoped: the main app's Update never touches Hidden
         // series (not even their chapter fetches), and vice versa.
-        let lib: Vec<_> = st.db().library().into_iter().filter(|m| m.hidden == hidden).collect();
+        let all: Vec<_> = st.db().library().into_iter().filter(|m| m.hidden == hidden).collect();
+        let lib: Vec<_> = all.iter().filter(|m| kind.as_deref().map_or(true, |k| m.kind == k)).collect();
         // Snapshot fetch tasks (brief DB reads), scrape ALL series'
         // chapter lists concurrently (bounded), then save sequentially.
         let mut tasks: Vec<(i64, Arc<dyn Source>, String)> = vec![];
@@ -1813,9 +1820,18 @@ pub async fn update_library(state: State<'_, Arc<S>>, hidden_scope: Option<bool>
             }
         }
         for m in &lib {
-            queued += state::queue_auto_downloads(&st, m.id, before);
+            queued += state::queue_auto_downloads(&st, m.id, stamp_of(&m.kind));
         }
-        st.db().set_setting(if hidden { "last_library_update_hidden" } else { "last_library_update" }, &db::now().to_string());
+        let now = db::now();
+        for k in ["manga", "novel", "anime"] {
+            if kind.as_deref().map_or(true, |x| x == k) {
+                st.db().set_setting(&format!("{stamp_key}_{k}"), &now.to_string());
+            }
+        }
+        // Recents' "new since" baseline: the oldest stamp among the kinds
+        // actually in the library.
+        let oldest = all.iter().map(|m| stamp_of(&m.kind)).min().unwrap_or(now);
+        st.db().set_setting(stamp_key, &oldest.to_string());
         if queued > 0 {
             state::pump_downloads(st.clone());
         }

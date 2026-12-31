@@ -304,7 +304,8 @@ function commandBarCommands() {
       run: async () => {
         if (S.updating) return;
         S.updating = true;
-        try { toast(await invoke("update_library", { hiddenScope: !!S.hiddenMode })); } catch (e) { toast(String(e), { err: true }); }
+        const kind = S.tab === "library" && !S.manga ? S.libKind : null;
+        try { toast(await invoke("update_library", { hiddenScope: !!S.hiddenMode, kind })); } catch (e) { toast(String(e), { err: true }); }
         S.updating = false;
         if (S.tab === "library" && !S.manga) renderLibrary();
       },
@@ -317,7 +318,8 @@ function commandBarCommands() {
         S.importing = false; updateImportProgressUi();
       },
     },
-    { id: "close-app", label: "Close app", hint: "Quit TachiPi", keywords: "quit exit window", aliases: ["c", "close"], iconHtml: icon("close"), run: () => $("#win-close")?.click() },
+    { id: "close-app", label: "Close app", hint: "Quit TachiPi", keywords: "quit exit window", aliases: ["close"], iconHtml: icon("close"), run: () => $("#win-close")?.click() },
+    { id: "show-commands", label: "Show commands", hint: "List every command", keywords: "help list all", aliases: ["c", "commands"], iconHtml: icon("search"), keepOpen: true },
   ];
   // The sidebar foot only carries the theme toggle in the built-in
   // Default scheme, so the command follows the same rule.
@@ -344,23 +346,37 @@ function commandBarCommands() {
 function openCommandBar() {
   if (!powerUserFeaturesEnabled()) return;
   const cmds = commandBarCommands();
-  // Just a text box: no suggestions dropdown, nothing to select or
-  // navigate. Enter runs the best match for what was typed.
+  // A text box: Enter runs the best match for what was typed. "c" or
+  // "commands" drops a small list of every command under it.
   const back = openModal(null, `
     <div class="cmd-bar">
       <label class="search-box cmd-search">${icon("search")}<input type="search" id="cmd-q" placeholder="Type a command." aria-label="Command"></label>
+      <div class="menu cmd-list" id="cmd-list" hidden></div>
     </div>`, []);
   const input = $("#cmd-q", back);
   function runCommand(cmd) {
     if (!cmd) return;
+    if (cmd.keepOpen) { showCommands(); return; }
     closeModal();
     Promise.resolve().then(() => cmd.run()).catch(() => {});
   }
+  const list = $("#cmd-list", back);
+  function showCommands() {
+    const shown = cmds.filter((c) => !c.keepOpen);
+    list.innerHTML = shown.map((c, i) => `<button type="button" class="item" data-i="${i}">${c.iconHtml || ""}<span>${esc(c.label)}</span>${c.aliases?.length ? `<span class="cmd-alias">${esc(c.aliases.map((a) => `/${a}`).join(" "))}</span>` : ""}</button>`).join("");
+    list.hidden = false;
+    list.onclick = (e) => {
+      const row = e.target.closest("[data-i]");
+      if (row) runCommand(shown[+row.dataset.i]);
+    };
+    input.value = "";
+  }
+  input.addEventListener("input", () => { if (input.value) list.hidden = true; });
   // Resolve the typed text to the single best command: an exact alias
   // ("u", "h", "c", "update", ...) wins outright; otherwise every token
   // must word-prefix-match the command, scored by label hits first.
   function resolveCommand() {
-    const raw = input.value.trim().toLowerCase();
+    const raw = input.value.trim().toLowerCase().replace(/^\/+/, "");
     if (!raw) return null;
     const exact = cmds.find((c) => (c.aliases || []).includes(raw));
     if (exact) return exact;
@@ -1508,7 +1524,7 @@ function cardHtml(m, opts = {}) {
     ${m.unread > 0 ? `<span class="badge unread">${m.unread}</span>` : ""}
     <div class="cover-wrap">${coverImg(m.cover, m.title)}
       ${opts.inLibrary ? `<span class="badge lib">${icon("checkCircle")} In library</span>` : ""}
-      ${opts.continueReading && m.unread > 0 ? `<button class="continue-btn" type="button" data-continue="${id}" title="Continue reading - opens the oldest unread chapter" aria-label="Continue reading ${esc(m.title)}">${icon("menuBook")}</button>` : ""}
+      ${opts.continueReading && m.unread > 0 ? `<button class="continue-btn" type="button" data-continue="${id}" title="${libKindOf(m) === "anime" ? "Continue watching - plays the oldest unwatched episode" : "Continue reading - opens the oldest unread chapter"}" aria-label="Continue ${libKindOf(m) === "anime" ? "watching" : "reading"} ${esc(m.title)}">${icon(libKindOf(m) === "anime" ? "play" : "menuBook")}</button>` : ""}
       ${opts.dismissWhen != null ? `<button type="button" class="card-dismiss" data-dismiss="${id}" data-dismiss-when="${opts.dismissWhen}" title="Remove from Recents" aria-label="Remove ${esc(m.title)} from Recents">${icon("close")}</button>` : ""}
     </div>
     <div class="card-title">${esc(m.title)}</div>
@@ -1855,8 +1871,9 @@ async function renderLibrary() {
   bindSelectBtn($("#lib-shelf", root), (v) => { S.libCat = +v; renderLibraryBodyOnly(); });
   bindSelectBtn($("#lib-q-field", root), (v) => { S.libSearchField = v; renderLibrary(); });
   $("#lib-update", root).onclick = async () => {
+    const kind = S.libKind;
     S.updating = true; renderLibrary();
-    try { toast(await invoke("update_library", { hiddenScope: !!S.hiddenMode })); } catch (e) { toast(String(e), { err: true }); }
+    try { toast(await invoke("update_library", { hiddenScope: !!S.hiddenMode, kind })); } catch (e) { toast(String(e), { err: true }); }
     S.updating = false; await renderLibrary();
   };
   bindLibraryBody(items, manual);
