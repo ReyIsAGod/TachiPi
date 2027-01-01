@@ -26,6 +26,7 @@ mod sync;
 mod syncdoc;
 mod trackers;
 mod updates;
+mod webview;
 
 use state::AppState;
 use tauri::http::{header, Response};
@@ -80,6 +81,12 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            // A per-source WebView closing: capture its cookies into the
+            // shared store while the window still exists (off-thread —
+            // WebView2 cookie reads deadlock on the main thread).
+            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                crate::webview::on_close_requested(window.app_handle(), window.label());
+            }
             #[cfg(windows)]
             if let tauri::WindowEvent::Resized(_) = event {
                 // Keep wry's resize-border overlay hidden while maximized
@@ -235,6 +242,8 @@ pub fn run() {
             commands::check_for_updates,
             commands::download_and_install_update,
             commands::open_external,
+            commands::open_source_webview,
+            commands::set_source_webview_site,
         ])
         .run(tauri::generate_context!())
         .expect("error while running TachiPi");

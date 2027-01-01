@@ -13,6 +13,12 @@ const PORT = parseInt(process.env.LN_HOST_PORT || '4568', 10);
 const TOKEN = process.env.LN_HOST_TOKEN || '';
 const PLUGINS_DIR = process.env.LN_PLUGINS_DIR || path.join(__dirname, '..', 'lnplugins');
 const UA = process.env.LN_USER_AGENT || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36';
+// WebView support (TachiyomiJ2K-style): the app can open a source site
+// in a real browser window where the user logs in / passes Cloudflare;
+// the cookies captured there are shared via this JSON file (host ->
+// "a=b; c=d") and fetchViaWebview is bridged back into that window.
+const WEBVIEW_BRIDGE_URL = (process.env.LN_WEBVIEW_BRIDGE_URL || '').replace(/\/+$/, '');
+const WEBVIEW_COOKIES_FILE = process.env.LN_WEBVIEW_COOKIES || '';
 const MAX_BODY = 32 * 1024 * 1024;
 
 let cheerio, dayjs, htmlparser2, urlencode, protobufjs, nobleCiphers;
@@ -42,7 +48,7 @@ function isChallengeHtml(html) {
 }
 function assertNoChallenge(html) {
   if (isChallengeHtml(html)) {
-    const e = new PluginError('Site blocked by a Cloudflare/captcha challenge — this plugin needs a browser (fetchViaWebview), which ln-host cannot do.');
+    const e = new PluginError('Site blocked by a Cloudflare/captcha challenge — open the source with its WebView button (Browse → Sources), solve the check there, then retry.');
     e.code = 'WebViewUnavailable';
     throw e;
   }
@@ -79,8 +85,39 @@ function makeStorage(pluginId) {
   return { storage, localStorage: storage, sessionStorage: storage };
 }
 
+// Captured WebView cookies, re-read when the file changes (the app
+// rewrites it whenever a WebView window captures fresh cookies).
+let webviewCookies = {};
+let webviewCookiesMtime = 0;
+function loadWebviewCookies() {
+  if (!WEBVIEW_COOKIES_FILE) return webviewCookies;
+  try {
+    const st = fs.statSync(WEBVIEW_COOKIES_FILE);
+    if (st.mtimeMs !== webviewCookiesMtime) {
+      webviewCookiesMtime = st.mtimeMs;
+      webviewCookies = JSON.parse(fs.readFileSync(WEBVIEW_COOKIES_FILE, 'utf8')) || {};
+    }
+  } catch {}
+  return webviewCookies;
+}
+function cookieHeaderFor(url) {
+  let host = '';
+  try { host = new URL(String(url)).hostname.toLowerCase(); } catch { return ''; }
+  if (!host) return '';
+  const jar = loadWebviewCookies();
+  const hits = Object.keys(jar)
+    .filter((h) => jar[h] && (h === host || host.endsWith('.' + h)))
+    .sort((a, b) => b.length - a.length)
+    .map((h) => jar[h]);
+  return hits.join('; ');
+}
 async function fetchApi(url, init = {}) {
   const headers = Object.assign({ 'User-Agent': UA, 'Accept': '*/*', 'Accept-Language': '*' }, (init && init.headers) || {});
+  const callerHasCookie = Object.keys(headers).some((k) => k.toLowerCase() === 'cookie');
+  if (!callerHasCookie) {
+    const cookie = cookieHeaderFor(url);
+    if (cookie) headers['Cookie'] = cookie;
+  }
   return await fetch(url, Object.assign({}, init, { headers }));
 }
 async function fetchText(url, init = {}) {
@@ -90,10 +127,41 @@ async function fetchText(url, init = {}) {
     return await res.text();
   } catch { return ''; }
 }
-async function fetchViaWebview() {
-  const e = new PluginError('This plugin needs a real browser (fetchViaWebview) for Cloudflare/captcha pages, which ln-host cannot provide. Try another plugin, or open the site in your browser.');
-  e.code = 'WebViewUnavailable';
-  throw e;
+// Loads the URL in the app's real WebView window (the user can click
+// through a Cloudflare checkbox there), waits for the real page, and
+// returns its HTML — the LNReader Android behaviour. Extra headers
+// can't be applied to a rendered page load, so they're ignored.
+async function fetchViaWebview(url) {
+  if (!WEBVIEW_BRIDGE_URL) {
+    const e = new PluginError('This plugin needs a real browser (fetchViaWebview) for Cloudflare/captcha pages, but the app WebView bridge is unavailable. Try another plugin, or open the source with its WebView button (Browse → Sources).');
+    e.code = 'WebViewUnavailable';
+    throw e;
+  }
+  let resp;
+  try {
+    resp = await fetch(WEBVIEW_BRIDGE_URL + '/webview-fetch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + TOKEN },
+      body: JSON.stringify({ url: String(url) }),
+      signal: AbortSignal.timeout(110000),
+    });
+  } catch (e2) {
+    const err = new PluginError('The WebView fetch failed: ' + String((e2 && e2.message) || e2));
+    err.code = 'WebViewUnavailable';
+    throw err;
+  }
+  const body = await resp.json().catch(() => ({}));
+  if (body.error) {
+    const err = new PluginError(String(body.error.message || 'WebView fetch failed'));
+    err.code = (body.error && body.error.code) || 'WebViewUnavailable';
+    throw err;
+  }
+  if (typeof body.html !== 'string' || !body.html) {
+    const err = new PluginError('The WebView returned no page content for this URL.');
+    err.code = 'WebViewUnavailable';
+    throw err;
+  }
+  return body.html;
 }
 
 function makeRequire(pluginId) {
@@ -115,7 +183,9 @@ function makeRequire(pluginId) {
       // this module and awaits sleep(...) between paginated chapter fetches;
       // missing exports crashed popularNovels with "sleep is not a function".
       sleep: (ms) => new Promise((r) => setTimeout(r, Math.min(Number(ms) || 0, 60000))),
-      defaultUseWebView: false,
+      // fetchViaWebview is bridged to the app's real WebView window, so
+      // plugins that gate their WebView path on this flag take it.
+      defaultUseWebView: true,
     },
     '@libs/filterInputs': { FilterTypes },
     '@libs/isAbsoluteUrl': { isUrlAbsolute: (u) => typeof u === 'string' && /^[a-z][a-z0-9+.-]*:/i.test(u) },

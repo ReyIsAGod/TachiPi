@@ -48,7 +48,7 @@ impl LnReader {
             let code = err["code"].as_str().unwrap_or("");
             let msg = err["message"].as_str().unwrap_or("plugin error").lines().next().unwrap_or("plugin error");
             if code == "WebViewUnavailable" {
-                return Err(anyhow!("{msg} Open the site in your browser, or try another plugin."));
+                return Err(anyhow!("{msg} Tip: open this source's WebView window from Browse → Sources (globe button), solve the check / log in there, then retry."));
             }
             return Err(anyhow!("{msg}"));
         }

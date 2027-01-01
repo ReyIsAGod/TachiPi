@@ -251,6 +251,9 @@ pub struct SourceDto {
     pub ext_pkg: String,
     /// Anime only: installed, but the server has no anime host yet.
     pub needs_server: bool,
+    /// Source site base URL when known (drives the WebView button's
+    /// no-prompt path); "" = unknown, the UI asks once.
+    pub site_url: String,
     /// Partition: true when this source belongs to the Hidden section
     /// (filled by list_sources; false everywhere else).
     pub hidden: bool,
@@ -258,7 +261,7 @@ pub struct SourceDto {
 
 impl From<&SourceInfo> for SourceDto {
     fn from(s: &SourceInfo) -> Self {
-        Self { id: s.id.clone(), name: s.name.clone(), lang: s.lang.clone(), latest: s.latest, nsfw: s.nsfw, ext_pkg: s.ext_pkg.clone(), needs_server: s.needs_server, hidden: false }
+        Self { id: s.id.clone(), name: s.name.clone(), lang: s.lang.clone(), latest: s.latest, nsfw: s.nsfw, ext_pkg: s.ext_pkg.clone(), needs_server: s.needs_server, site_url: s.site_url.clone(), hidden: false }
     }
 }
 

@@ -290,14 +290,41 @@ const MANGA_FIELDS: &str = "id title thumbnailUrl description author artist genr
 const EXT_FIELDS: &str = "pkgName name lang versionName versionCodeLong apkUrl isInstalled hasUpdate isObsolete contentWarning";
 const EXT_REPO_FIELDS: &str = "storeIndexUrl extensionStore { name indexUrl }";
 
+/// A url-ish field on the server's Source type (baseUrl / siteUrl / …),
+/// when the build exposes one: it becomes the source's WebView site.
+/// Probed once via introspection like `ext_repo_fields_supported`;
+/// upstream builds expose none, and the UI then asks for the site URL
+/// once and remembers it.
+pub fn source_site_field(base: &str, type_name: &str, cache: &'static OnceLock<Option<String>>) -> Option<String> {
+    cache
+        .get_or_init(|| {
+            let d = gql(base, &format!("query {{ __type(name: \"{type_name}\") {{ fields {{ name }} }} }}"), json!({})).ok()?;
+            let fields: Vec<String> = d["__type"]["fields"]
+                .as_array()
+                .map(|fs| fs.iter().filter_map(|f| f["name"].as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
+            for cand in ["baseUrl", "siteUrl", "url", "homeUrl", "homepage", "website"] {
+                if fields.iter().any(|f| f == cand) {
+                    return Some(cand.to_string());
+                }
+            }
+            None
+        })
+        .clone()
+}
+
 pub fn list_sources(base: &str) -> Result<Vec<SourceInfo>> {
-    let d = gql(base, "{ sources { nodes { id name lang supportsLatest contentWarning } } }", json!({}))?;
+    static SITE_FIELD: OnceLock<Option<String>> = OnceLock::new();
+    let site_field = source_site_field(base, "SourceType", &SITE_FIELD);
+    let site_sel = site_field.as_deref().map(|f| format!(" {f}")).unwrap_or_default();
+    let d = gql(base, &format!("{{ sources {{ nodes {{ id name lang supportsLatest contentWarning{site_sel} }} }} }}"), json!({}))?;
     Ok(d["sources"]["nodes"]
         .as_array()
         .into_iter()
         .flatten()
         .map(|s| {
             let lang = jstr(&s["lang"]);
+            let site_url = site_field.as_deref().map(|f| jstr(&s[f])).unwrap_or_default();
             SourceInfo {
                 id: format!("tachidesk:{}", jstr(&s["id"])),
                 name: jstr(&s["name"]),
@@ -306,6 +333,7 @@ pub fn list_sources(base: &str) -> Result<Vec<SourceInfo>> {
                 nsfw: s["contentWarning"] == "NSFW",
                 ext_pkg: String::new(),
                 needs_server: false,
+                site_url,
             }
         })
         .collect())

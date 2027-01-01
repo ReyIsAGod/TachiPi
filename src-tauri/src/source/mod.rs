@@ -78,6 +78,11 @@ pub struct SourceInfo {
     /// Aniyomi APK pkg); "" for built-ins — drives the per-source uninstall
     /// button in Browse → Sources.
     pub ext_pkg: String,
+    /// The source site's base URL when known (LN plugin `site`, or a
+    /// url-ish field the extension server exposes for the source):
+    /// drives the per-source WebView window. "" when unknown — the UI
+    /// then asks for the site URL once and it is remembered.
+    pub site_url: String,
     /// Anime sources only: the extension server has no anime host, so this
     /// source is installed but cannot browse/play yet. The frontend shows
     /// installed anime sources with a "needs server" badge instead of
@@ -370,7 +375,11 @@ pub fn client() -> &'static reqwest::blocking::Client {
 }
 
 pub fn get_json(url: &str) -> Result<serde_json::Value> {
-    Ok(client().get(url).send()?.error_for_status()?.json()?)
+    let mut req = client().get(url);
+    if let Some(cookie) = crate::webview::cookies_for_url(url) {
+        req = req.header("Cookie", cookie);
+    }
+    Ok(req.send()?.error_for_status()?.json()?)
 }
 
 pub fn jstr(v: &serde_json::Value) -> String {

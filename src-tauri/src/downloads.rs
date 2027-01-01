@@ -1318,7 +1318,11 @@ fn fetch(url: &str, prog: Option<&Progress>) -> Result<Vec<u8>> {
         // Raised when the server says it is being hit too fast.
         let mut wait_ms = 600u64;
         let attempt: Result<Vec<u8>> = (|| {
-            let resp = client().get(url).send()?;
+            let mut req = client().get(url);
+            if let Some(cookie) = crate::webview::cookies_for_url(url) {
+                req = req.header("Cookie", cookie);
+            }
+            let resp = req.send()?;
             if matches!(resp.status().as_u16(), 429 | 503) {
                 let secs = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()).unwrap_or(3);
                 wait_ms = secs.clamp(1, 15) * 1000;

@@ -598,6 +598,16 @@ impl Db {
     pub fn set_setting(&self, k: &str, v: &str) {
         let _ = self.0.execute("INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", [k, v]);
     }
+    /// All settings whose key starts with `prefix` (per-host WebView
+    /// cookies are stored this way).
+    pub fn settings_with_prefix(&self, prefix: &str) -> Vec<(String, String)> {
+        let Ok(mut st) = self.0.prepare("SELECT k, v FROM settings WHERE k LIKE ?1 || '%')") else {
+            return vec![];
+        };
+        st.query_map([prefix], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map(|rows| rows.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
+    }
 
     // ---------- user-added extension repositories ----------
     // No repository is added by default: this table only ever holds

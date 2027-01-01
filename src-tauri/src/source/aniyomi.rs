@@ -56,6 +56,11 @@ pub struct Aniyomi {
     pub sid: String,
 }
 
+/// WebView site-field probes (module-level so `list_server_sources` can
+/// pass `&'static` caches to the shared suwayomi helper).
+static ANIME_SITE_FIELD: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+static ANIME_SITE_FIELD2: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
 const ANIME_FIELDS: &str = "id title thumbnailUrl backgroundUrl description author artist genre status seasonNumber";
 const EPISODE_FIELDS: &str = "id name episodeNumber filler scanlator uploadDate previewUrl";
 const VIDEO_FIELDS: &str = "videoUrl videoTitle resolution bitrate preferred headers subtitleTracks { url lang } audioTracks { url lang } timestamps { start end name type } mpvArgs ffmpegStreamArgs ffmpegVideoArgs";
@@ -270,13 +275,17 @@ impl Aniyomi {
     /// Anime sources a server with an anime host reports. Errors (upstream
     /// Suwayomi has no such query) just yield an empty list via the caller.
     pub fn list_server_sources(base: &str) -> Result<Vec<super::SourceInfo>> {
-        let d = super::suwayomi::gql(base, "{ animeSources { nodes { id name lang supportsLatest contentWarning pkgName } } }", json!({}))?;
+        let site_field = super::suwayomi::source_site_field(base, "AnimeSourceType", &ANIME_SITE_FIELD)
+            .or_else(|| super::suwayomi::source_site_field(base, "SourceType", &ANIME_SITE_FIELD2));
+        let site_sel = site_field.as_deref().map(|f| format!(" {f}")).unwrap_or_default();
+        let d = super::suwayomi::gql(base, &format!("{{ animeSources {{ nodes {{ id name lang supportsLatest contentWarning pkgName{site_sel} }} }} }}"), json!({}))?;
         Ok(d["animeSources"]["nodes"]
             .as_array()
             .into_iter()
             .flatten()
             .map(|s| {
                 let lang = jstr(&s["lang"]);
+                let site_url = site_field.as_deref().map(|f| jstr(&s[f])).unwrap_or_default();
                 super::SourceInfo {
                     id: format!("anime:{}", jstr(&s["id"])),
                     name: jstr(&s["name"]),
@@ -285,6 +294,7 @@ impl Aniyomi {
                     nsfw: s["contentWarning"] == "NSFW",
                     ext_pkg: jstr(&s["pkgName"]),
                     needs_server: false,
+                    site_url,
                 }
             })
             .collect())

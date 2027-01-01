@@ -39,6 +39,13 @@ fn get(client: &Client, url: &Url, headers: &[(String, String)]) -> reqwest::Res
             req = req.header(k.as_str(), v.as_str());
         }
     }
+    // Same WebView-captured cookies as the streaming proxy, for
+    // episode downloads of login/CF-gated anime hosts.
+    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie")) {
+        if let Some(cookie) = crate::webview::cookies_for_url(url.as_str()) {
+            req = req.header("Cookie", cookie);
+        }
+    }
     req.send()
 }
 

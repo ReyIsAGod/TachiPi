@@ -326,15 +326,31 @@ fn spawn_host(node: &Path, install: &Path, plugins_dir: &Path, log: &Path, token
     if let Some(p) = log.parent() {
         fs::create_dir_all(p)?;
     }
+    // Refresh the embedded host files on every spawn: installs written
+    // by an older build would otherwise keep the old server.js (no
+    // WebView bridge) until the user reinstalls the LN host.
+    let host_dir = install.join("host");
+    let _ = fs::create_dir_all(&host_dir);
+    let _ = fs::write(host_dir.join("server.js"), HOST_SERVER);
+    let _ = fs::write(host_dir.join("package.json"), HOST_PKG);
     let out = File::create(log)?;
     let err = out.try_clone()?;
-    let host_dir = install.join("host");
+    // WebView bridge (fetchViaWebview) + captured WebView cookies live
+    // in the app data dir next to this install dir (`<data>/TachiPi`).
+    let data_root = install.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let bridge_url = fs::read_to_string(data_root.join("webview-bridge.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v["url"].as_str().map(|s| s.to_string()))
+        .unwrap_or_default();
     let mut cmd = Command::new(node);
     cmd.current_dir(&host_dir)
         .arg(host_dir.join("server.js"))
         .env("LN_HOST_PORT", PORT.to_string())
         .env("LN_HOST_TOKEN", token)
         .env("LN_PLUGINS_DIR", plugins_dir.to_string_lossy().to_string())
+        .env("LN_WEBVIEW_BRIDGE_URL", bridge_url)
+        .env("LN_WEBVIEW_COOKIES", data_root.join("webview-cookies.json").to_string_lossy().to_string())
         .env("NODE_PATH", host_dir.join("node_modules").to_string_lossy().to_string());
     cmd.stdin(Stdio::null()).stdout(Stdio::from(out)).stderr(Stdio::from(err));
     #[cfg(windows)]

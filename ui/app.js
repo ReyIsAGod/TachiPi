@@ -243,7 +243,7 @@ function focusSearch() {
    user features). Commands are plain in-app actions; typing filters by
    label/hint/keywords, Up/Down + Enter (or a click) runs one. */
 function powerUserFeaturesEnabled() {
-  return !!(S.settings && S.settings.powerUserFeatures);
+  return !!(S.settings || S.meta)?.powerUserFeatures;
 }
 /* App-update command: check, then install immediately (no extra click).
    Shows progress while downloading; the backend relaunches/exits the app
@@ -754,7 +754,25 @@ function toast(msg, opts = {}) {
 
 /* ---- theme ---- */
 const DEFAULT_CUSTOM_COLORS = { primary: "#141414", secondary: "#a3a3a3", tertiary: "#d4af37", iconVariant: "light" };
-const CUSTOM_TOKEN_KEYS = ["--bg", "--bg-2", "--panel", "--panel-2", "--border", "--text", "--accent", "--muted", "--faint", "--accent-2", "--gold-1", "--gold-2", "--gold-3", "--gold-deep", "--gold", "--gold-text", "--gold-soft", "--gold-nav-border", "--gold-nav-bar", "--gold-border", "--on-tertiary"];
+const CUSTOM_TOKEN_KEYS = ["--bg", "--bg-2", "--panel", "--panel-2", "--border", "--text", "--accent", "--muted", "--faint", "--accent-2", "--gold-1", "--gold-2", "--gold-3", "--gold-deep", "--gold", "--gold-text", "--gold-soft", "--gold-nav-border", "--gold-nav-bar", "--gold-border", "--on-tertiary", "--good", "--warn", "--bad", "--shadow"];
+/* Power-user theme editor: [group, [token, label, unusedByStylesheet]]. */
+const THEME_TOKEN_GROUPS = [
+  ["Surfaces", [["--bg", "Background"], ["--bg-2", "Raised background"], ["--panel", "Panel"], ["--panel-2", "Panel, strong"], ["--border", "Border"], ["--shadow", "Shadow"]]],
+  ["Text", [["--text", "Text"], ["--muted", "Secondary text"], ["--faint", "Faint text"], ["--accent", "Accent"], ["--accent-2", "Accent, soft"]]],
+  ["Status", [["--good", "Success"], ["--warn", "Warning"], ["--bad", "Error"]]],
+  ["Highlight", [["--gold", "Highlight"], ["--gold-text", "Highlight text"], ["--gold-soft", "Highlight wash"], ["--gold-nav-border", "Nav border"], ["--gold-nav-bar", "Nav bar"]]],
+  ["Reserved (not used on screen yet)", [["--gold-1", "Highlight 1"], ["--gold-2", "Highlight 2"], ["--gold-3", "Highlight 3"], ["--gold-deep", "Highlight deep"], ["--gold-border", "Highlight border"], ["--on-tertiary", "Text on highlight"]]],
+];
+const THEME_TOKENS = THEME_TOKEN_GROUPS.flatMap(([, list]) => list.map(([k]) => k));
+/* Overrides are "#rrggbb" or "#rrggbbaa"; anything else is dropped. */
+function cleanOverrides(o) {
+  const out = {};
+  for (const k of THEME_TOKENS) {
+    const v = o?.[k];
+    if (typeof v === "string" && /^#[0-9a-f]{6}([0-9a-f]{2})?$/i.test(v)) out[k] = v.toLowerCase();
+  }
+  return out;
+}
 function customColors() {
   const c = S.customColors || {};
   return {
@@ -762,6 +780,7 @@ function customColors() {
     secondary: validHex(c.secondary) || DEFAULT_CUSTOM_COLORS.secondary,
     tertiary: validHex(c.tertiary) || DEFAULT_CUSTOM_COLORS.tertiary,
     iconVariant: c.iconVariant === "dark" ? "dark" : "light",
+    overrides: cleanOverrides(c.overrides),
   };
 }
 function validHex(v) {
@@ -889,9 +908,20 @@ function clearCustomTokens() {
   for (const k of CUSTOM_TOKEN_KEYS) st.removeProperty(k);
   document.documentElement.dataset.iconVariant = "";
 }
+/* Token overrides are a power-user feature: they stay saved while the
+   switch is off, but nothing applies them until it is back on. */
+function activeTokens(c) {
+  const over = powerUserFeaturesEnabled() ? c.overrides || {} : {};
+  const tokens = { ...buildCustomTokens(c), ...over };
+  if (over["--shadow"]) tokens["--shadow"] = `0 18px 50px ${over["--shadow"]}`;
+  return tokens;
+}
 function applyCustomScheme() {
-  const tokens = buildCustomTokens(customColors());
+  const c = customColors();
+  const tokens = activeTokens(c);
   const st = document.documentElement.style;
+  // Drop every inline token first so a cleared override falls back.
+  for (const k of CUSTOM_TOKEN_KEYS) st.removeProperty(k);
   for (const [k, v] of Object.entries(tokens)) st.setProperty(k, v);
   document.documentElement.dataset.iconVariant = customColors().iconVariant;
 }
@@ -954,6 +984,7 @@ function parseCustomColorsSetting(raw) {
       secondary: validHex(o.secondary) || DEFAULT_CUSTOM_COLORS.secondary,
       tertiary: validHex(o.tertiary) || DEFAULT_CUSTOM_COLORS.tertiary,
       iconVariant: o.iconVariant === "dark" ? "dark" : "light",
+      overrides: cleanOverrides(o.overrides),
     };
   } catch { return { ...DEFAULT_CUSTOM_COLORS }; }
 }
@@ -1001,9 +1032,9 @@ function rgbToHsv(r, g, b) {
   return [Math.round(h), Math.round(max === 0 ? 0 : (d / max) * 100), Math.round(max * 100)];
 }
 function closeColorPop() { $("#color-pop")?.remove(); }
-function openColorPop(anchor, role, label, commit) {
+function openColorPop(anchor, role, label, commit, initial) {
   closeColorPop();
-  const [h0, s0, v0] = rgbToHsv(...hexToRgb(customColors()[role]));
+  const [h0, s0, v0] = rgbToHsv(...hexToRgb(initial || customColors()[role]));
   const pop = document.createElement("div");
   pop.className = "color-pop";
   pop.id = "color-pop";
@@ -1109,7 +1140,7 @@ function bindColorPickers(root, commit) {
   group("r"); group("g"); group("b"); group("h"); group("s"); group("l");
 }
 function customSchemeSwatchesHtml(c) {
-  const t = buildCustomTokens(c);
+  const t = activeTokens(c);
   const sw = (label, val) => `<span class="scheme-swatch" title="${esc(label)}: ${esc(val)}"><span class="scheme-swatch-chip" style="background:${esc(val)}"></span>${esc(label)}</span>`;
   return `<div class="scheme-preview">${sw("Background", t["--bg"])}${sw("Panel", t["--panel"])}${sw("Border", t["--border"])}${sw("Text", t["--text"])}${sw("Primary action", t["--accent"])}${sw("Secondary text", t["--muted"])}${sw("Highlight", t["--gold"])}${sw("Highlight text", t["--gold-text"])}</div>`;
 }
@@ -1138,6 +1169,211 @@ function renderSchemePresets(root) {
       }).join("")}</div>`
     : "";
 }
+
+/* ---- theme screen (pop-up inside the app window) ---- */
+function themeScreenHtml() {
+  const theme = S.settings?.theme || "default";
+  return `
+      <div class="field"><label>Colour scheme</label>
+        <div class="seg" id="set-theme">
+          ${[["default", "Default"], ["custom", "New (custom)"]].map(([t, label]) => `<button class="${theme === t ? "active" : ""}" data-theme="${t}">${label}</button>`).join("")}
+        </div>
+        <span class="faint small">Default follows the light/dark toggle in the sidebar.</span></div>
+      <div id="custom-scheme" style="${theme === "custom" ? "" : "display:none"}">
+        <p class="hint">Flat colours only — no gradients in custom schemes. The app derives a full range of shades from your three colours (slightly shifted lightness values). Status colours (success / warning / error) stay as they are.</p>
+        ${colorPickerHtml("primary", "Primary", customColors().primary)}
+        ${colorPickerHtml("secondary", "Secondary", customColors().secondary)}
+        ${colorPickerHtml("tertiary", "Tertiary", customColors().tertiary)}
+        <div class="field"><label>Icons</label>
+          <div class="seg" id="set-icon-variant">
+            <button class="${customColors().iconVariant === "light" ? "active" : ""}" data-icon-variant="light">Light icons</button>
+            <button class="${customColors().iconVariant === "dark" ? "active" : ""}" data-icon-variant="dark">Dark icons</button>
+          </div>
+          <span class="faint small">Light = the icons as on the default dark scheme; Dark = as on the default light scheme.</span></div>
+        <div id="custom-scheme-preview">${customSchemeSwatchesHtml(customColors())}</div>
+        ${powerUserFeaturesEnabled() ? tokenEditorHtml() : ""}
+        <div class="field" style="margin-top:12px"><label>Preset</label>
+          <input type="text" id="scheme-preset-name" placeholder="Preset name" style="max-width:200px">
+          <button class="btn small" id="scheme-preset-save">Save preset</button>
+          <button class="btn small ghost" id="scheme-reset">Reset colours</button>
+          <span id="scheme-preset-msg" class="faint small"></span></div>
+        <div id="scheme-presets-host"></div>
+      </div>
+`;
+}
+function openThemeScreen() {
+  const root = openModal("Theme", themeScreenHtml(), [{ label: "Done", primary: true, onClick: closeModal }], icon("palette"));
+  root.querySelector(".modal").classList.add("modal-theme");
+  bindThemeScreen(root);
+}
+function bindThemeScreen(root) {
+  const set = (key, value) => invoke("set_setting", { key, value }).catch((e) => toast(String(e), { err: true }));
+  $("#set-theme", root)?.addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-theme]"); if (!b) return;
+    const v = b.dataset.theme;
+    await set("theme", v);
+    if (S.settings) S.settings.theme = v;
+    if (S.meta) S.meta.theme = v;
+    applyTheme(v);
+    renderSideFoot();
+    $$("#set-theme button", root).forEach((x) => x.classList.toggle("active", x === b));
+    const panel = $("#custom-scheme", root);
+    if (panel) panel.style.display = v === "custom" ? "" : "none";
+  });
+  // Custom scheme: reset to defaults, and save/load named presets.
+  const refreshSchemePanel = () => {
+    const c = customColors();
+    for (const role of ["primary", "secondary", "tertiary"]) syncColorPicker(role, c[role]);
+    $$("#set-icon-variant button", root).forEach((x) => x.classList.toggle("active", x.dataset.iconVariant === c.iconVariant));
+    syncTokenRows(root);
+    updateCustomSchemePreview();
+    renderSchemePresets(root);
+  };
+  $("#scheme-reset", root)?.addEventListener("click", async () => {
+    S.customColors = { ...DEFAULT_CUSTOM_COLORS };
+    await persistCustomColors();
+    refreshSchemePanel();
+    const m = $("#scheme-preset-msg", root); if (m) m.textContent = "Colours reset to defaults.";
+    toast("Custom colours reset");
+  });
+  $("#scheme-preset-save", root)?.addEventListener("click", async () => {
+    const nameEl = $("#scheme-preset-name", root);
+    const name = (nameEl?.value || "").trim();
+    const msg = $("#scheme-preset-msg", root);
+    if (!name) { if (msg) msg.textContent = "Give the preset a name first."; return; }
+    const presets = readSchemePresets();
+    presets[name] = customColors();
+    await set("custom_scheme_presets", JSON.stringify(presets));
+    if (S.settings) S.settings.customSchemePresets = presets;
+    if (nameEl) nameEl.value = "";
+    renderSchemePresets(root);
+    if (msg) msg.textContent = `Preset “${name}” saved.`;
+    toast(`Preset “${name}” saved`);
+  });
+  $("#scheme-presets-host", root)?.addEventListener("click", async (e) => {
+    const load = e.target.closest("[data-preset-load]");
+    const del = e.target.closest("[data-preset-del]");
+    const presets = readSchemePresets();
+    if (load) {
+      const p = presets[load.dataset.presetLoad];
+      if (!p) return;
+      S.customColors = parseCustomColorsSetting(p);
+      await persistCustomColors();
+      refreshSchemePanel();
+      toast(`Preset “${load.dataset.presetLoad}” applied`);
+    } else if (del) {
+      const name = del.dataset.presetDel;
+      delete presets[name];
+      await set("custom_scheme_presets", JSON.stringify(presets));
+      if (S.settings) S.settings.customSchemePresets = presets;
+      renderSchemePresets(root);
+      toast(`Preset “${name}” deleted`);
+    }
+  });
+  renderSchemePresets(root);
+  bindColorPickers(root, (role, hex) => {
+    const c = customColors();
+    c[role] = hex;
+    S.customColors = c;
+    persistCustomColorsSoon();
+    syncTokenRows(root);
+  });
+  $("#set-icon-variant", root)?.addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-icon-variant]"); if (!b) return;
+    const v = b.dataset.iconVariant === "dark" ? "dark" : "light";
+    const c = customColors(); c.iconVariant = v; S.customColors = c;
+    await persistCustomColors();
+    $$("#set-icon-variant button", root).forEach((x) => x.classList.toggle("active", x === b));
+  });
+  bindTokenEditor(root);
+}
+/* Current on-screen value of a token as { hex, alpha 0-100 }. */
+function tokenValue(key) {
+  const c = customColors();
+  const raw = String(c.overrides[key] || buildCustomTokens(c)[key] || getComputedStyle(document.documentElement).getPropertyValue(key)).trim();
+  const m8 = raw.match(/#([0-9a-f]{6})([0-9a-f]{2})\b/i);
+  if (m8) return { hex: `#${m8[1].toLowerCase()}`, alpha: Math.round(parseInt(m8[2], 16) / 2.55) };
+  const rgba = raw.match(/rgba\([^,]+,[^,]+,[^,]+,\s*([\d.]+)\s*\)/i);
+  const hex6 = raw.match(/#[0-9a-f]{6}\b|#[0-9a-f]{3}\b/i);
+  const hex = rgba ? parseColorValue(raw.slice(raw.indexOf("rgba"))) : validHex(hex6?.[0]);
+  return { hex: hex || "#000000", alpha: rgba ? Math.round(+rgba[1] * 100) : 100 };
+}
+function tokenEditorHtml() {
+  const row = ([key, label]) => `<div class="token-row" data-token="${key}">
+    <button type="button" class="token-swatch" aria-label="${esc(label)} colour picker"><span></span></button>
+    <span class="token-name">${esc(label)}<code>${key}</code></span>
+    <input type="text" class="color-hex" data-token-hex spellcheck="false" aria-label="${esc(label)} colour value">
+    <label class="token-alpha">Opacity <input type="range" min="0" max="100" data-token-alpha aria-label="${esc(label)} opacity"></label>
+    <button type="button" class="btn small ghost" data-token-reset>Auto</button>
+  </div>`;
+  return `<details class="token-editor" open><summary>Power user: every colour token</summary>
+    <p class="hint">A token you change stays fixed. The others keep following your three colours. “Auto” hands one back. If the app becomes unreadable, press Ctrl+Shift+Backspace to clear all token changes.</p>
+    <p class="token-warning" data-token-warning hidden>Text is very hard to read against the background.</p>
+    ${THEME_TOKEN_GROUPS.map(([name, list]) => `<h3>${esc(name)}</h3>${list.map(row).join("")}`).join("")}
+    <button type="button" class="btn small ghost" data-token-reset-all>Reset all tokens</button>
+  </details>`;
+}
+function syncTokenRows(root) {
+  const over = customColors().overrides;
+  root.querySelectorAll("[data-token]").forEach((row) => {
+    const key = row.dataset.token;
+    const { hex, alpha } = tokenValue(key);
+    const full = alpha >= 100 ? hex : hex + Math.round(alpha * 2.55).toString(16).padStart(2, "0");
+    row.querySelector(".token-swatch span").style.background = full;
+    const input = row.querySelector("[data-token-hex]");
+    if (document.activeElement !== input) input.value = hex;
+    row.querySelector("[data-token-alpha]").value = alpha;
+    row.querySelector("[data-token-reset]").disabled = !over[key];
+    row.classList.toggle("changed", !!over[key]);
+  });
+  const warn = root.querySelector("[data-token-warning]");
+  if (warn) {
+    const [a, b] = [luminanceOf(tokenValue("--text").hex), luminanceOf(tokenValue("--bg").hex)];
+    warn.hidden = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) >= 3;
+  }
+}
+function setTokenOverride(root, key, hex, alpha) {
+  const c = customColors();
+  if (hex === null) delete c.overrides[key];
+  else c.overrides[key] = alpha >= 100 ? hex : hex + Math.round(alpha * 2.55).toString(16).padStart(2, "0");
+  S.customColors = c;
+  persistCustomColorsSoon();
+  syncTokenRows(root);
+}
+function clearTokenOverrides() {
+  S.customColors = { ...customColors(), overrides: {} };
+  persistCustomColorsSoon();
+}
+function bindTokenEditor(root) {
+  root.querySelectorAll("[data-token]").forEach((row) => {
+    const key = row.dataset.token;
+    const label = row.querySelector(".token-name").firstChild.textContent;
+    const input = row.querySelector("[data-token-hex]");
+    row.querySelector(".token-swatch").addEventListener("click", (e) => {
+      e.stopPropagation();
+      if ($("#color-pop")?.dataset.role === key) { closeColorPop(); return; }
+      openColorPop(e.currentTarget, key, label, (_, hex) => setTokenOverride(root, key, hex, tokenValue(key).alpha), tokenValue(key).hex);
+    });
+    input.addEventListener("change", () => {
+      const hex = parseColorValue(input.value);
+      if (!hex) { input.value = tokenValue(key).hex; return; }
+      setTokenOverride(root, key, hex, tokenValue(key).alpha);
+    });
+    row.querySelector("[data-token-alpha]").addEventListener("input", (e) => setTokenOverride(root, key, tokenValue(key).hex, +e.target.value));
+    row.querySelector("[data-token-reset]").addEventListener("click", () => { closeColorPop(); setTokenOverride(root, key, null); });
+  });
+  root.querySelector("[data-token-reset-all]")?.addEventListener("click", () => { closeColorPop(); clearTokenOverrides(); syncTokenRows(root); });
+  syncTokenRows(root);
+}
+document.addEventListener("keydown", (e) => {
+  if (!(e.ctrlKey && e.shiftKey && e.key === "Backspace")) return;
+  if (!powerUserFeaturesEnabled() || (S.settings?.theme || "default") !== "custom") return;
+  e.preventDefault();
+  clearTokenOverrides();
+  const back = $("#modal-backdrop");
+  if (back?.querySelector("[data-token]")) syncTokenRows(back);
+  toast("Token changes cleared");
+});
 
 /* ---- sidebar ---- */
 function setCollapsed(c, persist = true) {
@@ -1360,7 +1596,7 @@ function openModal(title, bodyHtml, footButtons = [], titleIcon = "") {
   }
   return back;
 }
-function closeModal() { $("#modal-backdrop")?.remove(); refreshPlayerPopupCutout(); }
+function closeModal() { closeColorPop(); $("#modal-backdrop")?.remove(); refreshPlayerPopupCutout(); }
 let _menuAnchorEl = null;
 function openMenu(anchor, items, opts = {}) {
   // Re-clicking the anchor that opened this menu closes it (toggle).
@@ -2340,6 +2576,7 @@ function sourcesHtml(list, langs, allSources) {
         <span class="tag lang">${esc(s.lang.toUpperCase())}</span>
         <div class="row-main"><span class="row-title" data-src="${esc(s.id)}">${esc(s.name)}</span>
         ${s.nsfw ? ` <span class="tag nsfw">18+</span>` : ""}${s.needsServer ? ` <span class="tag warn" title="Installed, but the running server build has no anime host yet — update it in Settings → Extension server (see the note above)">needs server</span>` : ""}${pinned ? ` <span class="tag" style="color:var(--gold-text);border:1px solid rgba(212,175,55,.5)">Pinned</span>` : ""}</div>
+        <button class="btn small" data-webview-src="${esc(s.id)}" title="Open ${esc(s.name)} in the built-in WebView — log in or pass its Cloudflare check there; cookies captured there are shared with cover/page fetching and light-novel plugins">${icon("public", { outline: true })} WebView</button>
         <button class="btn small" data-move-src="${esc(s.id)}" title="${S.hiddenMode ? "Move this source back to the main app — every series from it (including downloads) moves with it" : "Move this source to the Hidden section — every series from it (including downloads) moves with it"}">${icon(S.hiddenMode ? "visibility" : "visibilityOff", { outline: true })} ${S.hiddenMode ? "Move to main" : "Move to Hidden"}</button>
         ${s.extPkg ? `<button class="btn small danger" data-uninstall-src="${esc(s.id)}" title="Uninstall this source's extension">Uninstall</button>` : ""}
         ${s.needsServer
@@ -2371,6 +2608,36 @@ function sourcesHtml(list, langs, allSources) {
       ? `<div class="banner warn"><div class="grow">No extensions installed yet — open the <strong>Extensions</strong> tab and install some.</div></div>` : ""}
     ${groupsHtml || (S.sourcesLoading ? loadingBlockHtml() : `<p class="faint" style="padding:14px">No sources match.</p>`)}`;
 }
+async function openSourceWebview(id) {
+  const src = (S.sources || []).find((x) => x.id === id)
+    || (S.curSource && S.curSource.id === id ? S.curSource : null);
+  try {
+    const r = await invoke("open_source_webview", { sourceId: id });
+    if (r?.needsUrl) { promptSourceSite(src || { id, name: id }); return; }
+    toast(r?.hasCookies
+      ? `WebView opened for ${src?.name || "source"} — its saved login/cookies are active.`
+      : `WebView opened for ${src?.name || "source"} — log in or pass any check there; closing the window saves its cookies.`);
+  } catch (e) { toast(String(e), { err: true }); }
+}
+function promptSourceSite(src) {
+  const back = openModal("Source website", `
+    <p style="margin-bottom:12px">TachiPi doesn't know where <strong>${esc(src?.name || "this source")}</strong> lives, so it can't open its WebView yet. Enter the site's address once — it's remembered for this source. You'll log in / pass any Cloudflare check in the WebView window; cookies captured there are shared with cover, page and light-novel fetching.</p>
+    <div class="field"><label>Site address</label><input type="url" id="wv-site-url" placeholder="https://example.com" style="flex:1"></div>`,
+    [{ label: "Cancel", onClick: closeModal }, { label: "Open WebView", primary: true, onClick: async () => {
+      const url = $("#wv-site-url")?.value?.trim() || "";
+      if (!url) return;
+      try {
+        await invoke("set_source_webview_site", { sourceId: src.id, url });
+        closeModal();
+        const r = await invoke("open_source_webview", { sourceId: src.id });
+        if (r?.needsUrl) throw new Error("could not open the WebView");
+        toast(`WebView opened for ${src.name} — log in / pass any check there; closing the window saves its cookies.`);
+      } catch (e) { toast(String(e), { err: true }); }
+    } }], icon("public"));
+  const input = back.querySelector("#wv-site-url");
+  input?.focus();
+  input?.addEventListener("keydown", (e) => { if (e.key === "Enter") back.querySelector(".modal-foot .btn.primary")?.click(); });
+}
 function bindSources(root) {
   $("#src-filter", root).oninput = debounce(async (e) => {
     S.sourceFilter = e.target.value;
@@ -2396,6 +2663,10 @@ function bindSources(root) {
   // user into a listing that will just error — explain in place instead.
   root.querySelectorAll("[data-needs-server]").forEach((el) =>
     el.addEventListener("click", () => toast("Installed anime extension — update the server in Settings → Extension server (data kept) to enable anime playback (see the note at the top of Sources).", { err: true })));
+  // Per-source WebView (TachiyomiJ2K-style): log in / pass Cloudflare in a
+  // real browser window; its cookies are captured into the shared store.
+  root.querySelectorAll("[data-webview-src]").forEach((el) =>
+    el.addEventListener("click", () => openSourceWebview(el.dataset.webviewSrc)));
   root.querySelectorAll("[data-pin-src]").forEach((el) =>
     el.addEventListener("click", () => {
       const id = el.dataset.pinSrc;
@@ -2495,8 +2766,11 @@ function renderListing() {
       <input type="search" id="listing-q" placeholder="Search…" value="${esc(S.browseQuery)}" style="width:220px">
       <button class="btn small" id="listing-go" aria-label="Search">${icon("search")}</button>
       ${S.browseLoading && S.browseResults.length ? `<span class="spinner"></span>` : ""}
+      <span class="spacer"></span>
+      <button class="btn small" id="listing-webview" title="${esc(info.name)} — open in the built-in WebView: log in or pass its Cloudflare check there; cookies captured there are shared with cover/page fetching and light-novel plugins">${icon("public", { outline: true })} WebView</button>
     </div>
     <div id="listing-body"></div>`;
+  $("#listing-webview", root).onclick = () => openSourceWebview(info.id);
   $("#listing-back", root).onclick = () => {
     S.curSource = null; S.browseResults = []; S.browsePage = 1;
     S.browseQuery = ""; S.sourceFilter = ""; S.extFilter = "";
@@ -5079,6 +5353,9 @@ function stopFsBar() {
   if (b) b.classList.add("fs-dim");
   refreshPlayerPopupCutout();
 }
+/* Windows plays through mpv with uosc, which draws its own fullscreen
+   controls; the HTML fullscreen bar would cover them. */
+function uoscActive() { return /Windows/.test(navigator.userAgent || ""); }
 function fsBarHtml(rd, ps, ch, pos, dur, pct) {
   // String concatenation, NOT a template literal: this is interpolated
   // inside renderPlayerReader's own nested template branch, where a
@@ -5190,7 +5467,7 @@ function renderPlayerReader(root, rd) {
                <button class="btn small" id="pl-fullscreen" title="Toggle fullscreen (F)">${icon(rd.fullscreen ? "fullscreenExit" : "fullscreen")} ${rd.fullscreen ? "Exit fullscreen" : "Fullscreen"}</button>
              </div>
              ${installing ? `<div class="reader-loading"><span class="spinner lg"></span><span>${esc(S.player.message || "Installing player…")}</span></div>` : ""}`}</div>
-    ${fsBarHtml(rd, ps, ch, pos, dur, pct)}`;
+    ${uoscActive() ? "" : fsBarHtml(rd, ps, ch, pos, dur, pct)}`;
   $("#rd-back", root).onclick = closeReader;
   $("#rd-prevch", root)?.addEventListener("click", () => gotoChapter(rd.idx + 1, false));
   $("#rd-nextch", root)?.addEventListener("click", () => gotoChapter(rd.idx - 1, false));
@@ -5669,30 +5946,8 @@ function settingsTailHtml(s) {
       <div class="field" style="margin-left:26px"><label class="chk chk-first"><input type="checkbox" id="set-autodl-unread" ${s.autoDlUnreadOnly ? "checked" : ""} ${s.autoDownload ? "" : "disabled"}> …unread only</label></div>
     </div>
     <div class="set-section" data-set-section="appearance" id="set-sec-appearance"><h2>${icon("palette")} Appearance</h2>
-      <div class="field"><label>Colour scheme</label>
-        <div class="seg" id="set-theme">
-          ${[["default", "Default"], ["custom", "New (custom)"]].map(([t, label]) => `<button class="${(s.theme || "default") === t ? "active" : ""}" data-theme="${t}">${label}</button>`).join("")}
-        </div>
-        <span class="faint small">Default follows the light/dark toggle in the sidebar.</span></div>
-      <div id="custom-scheme" style="${(s.theme || "default") === "custom" ? "" : "display:none"}">
-        <p class="hint">Flat colours only — no gradients in custom schemes. The app derives a full range of shades from your three colours (slightly shifted lightness values). Status colours (success / warning / error) stay as they are.</p>
-        ${colorPickerHtml("primary", "Primary", customColors().primary)}
-        ${colorPickerHtml("secondary", "Secondary", customColors().secondary)}
-        ${colorPickerHtml("tertiary", "Tertiary", customColors().tertiary)}
-        <div class="field"><label>Icons</label>
-          <div class="seg" id="set-icon-variant">
-            <button class="${customColors().iconVariant === "light" ? "active" : ""}" data-icon-variant="light">Light icons</button>
-            <button class="${customColors().iconVariant === "dark" ? "active" : ""}" data-icon-variant="dark">Dark icons</button>
-          </div>
-          <span class="faint small">Light = the icons as on the default dark scheme; Dark = as on the default light scheme.</span></div>
-        <div id="custom-scheme-preview">${customSchemeSwatchesHtml(customColors())}</div>
-        <div class="field" style="margin-top:12px"><label>Preset</label>
-          <input type="text" id="scheme-preset-name" placeholder="Preset name" style="max-width:200px">
-          <button class="btn small" id="scheme-preset-save">Save preset</button>
-          <button class="btn small ghost" id="scheme-reset">Reset colours</button>
-          <span id="scheme-preset-msg" class="faint small"></span></div>
-        <div id="scheme-presets-host"></div>
-      </div>
+      <div class="field"><label>Theme</label>
+        <button class="btn small" id="open-theme-screen">Choose theme…</button></div>
       <div class="field"><label>Auto-update library every</label>
         <div class="seg" id="set-schedule">
           ${[0, 1, 6, 12, 24].map((h) => `<button class="${(s.scheduleHours || 0) === h ? "active" : ""}" data-hours="${h}">${h === 0 ? "Off" : h + "h"}</button>`).join("")}
@@ -6686,80 +6941,7 @@ function bindSettingsTail(root, set) {
     catch (e) { toast(String(e), { err: true }); }
   });
   bindHiddenPinSettings(root);
-  $("#set-theme", root)?.addEventListener("click", async (e) => {
-    const b = e.target.closest("[data-theme]"); if (!b) return;
-    const v = b.dataset.theme;
-    await set("theme", v);
-    if (S.settings) S.settings.theme = v;
-    if (S.meta) S.meta.theme = v;
-    applyTheme(v);
-    renderSideFoot();
-    $$("#set-theme button", root).forEach((x) => x.classList.toggle("active", x === b));
-    const panel = $("#custom-scheme", root);
-    if (panel) panel.style.display = v === "custom" ? "" : "none";
-  });
-  // Custom scheme: reset to defaults, and save/load named presets.
-  const refreshSchemePanel = () => {
-    const c = customColors();
-    for (const role of ["primary", "secondary", "tertiary"]) syncColorPicker(role, c[role]);
-    updateCustomSchemePreview();
-    renderSchemePresets(root);
-  };
-  $("#scheme-reset", root)?.addEventListener("click", async () => {
-    S.customColors = { ...DEFAULT_CUSTOM_COLORS };
-    await persistCustomColors();
-    refreshSchemePanel();
-    const m = $("#scheme-preset-msg", root); if (m) m.textContent = "Colours reset to defaults.";
-    toast("Custom colours reset");
-  });
-  $("#scheme-preset-save", root)?.addEventListener("click", async () => {
-    const nameEl = $("#scheme-preset-name", root);
-    const name = (nameEl?.value || "").trim();
-    const msg = $("#scheme-preset-msg", root);
-    if (!name) { if (msg) msg.textContent = "Give the preset a name first."; return; }
-    const presets = readSchemePresets();
-    presets[name] = customColors();
-    await set("custom_scheme_presets", JSON.stringify(presets));
-    if (S.settings) S.settings.customSchemePresets = presets;
-    if (nameEl) nameEl.value = "";
-    renderSchemePresets(root);
-    if (msg) msg.textContent = `Preset “${name}” saved.`;
-    toast(`Preset “${name}” saved`);
-  });
-  $("#scheme-presets-host", root)?.addEventListener("click", async (e) => {
-    const load = e.target.closest("[data-preset-load]");
-    const del = e.target.closest("[data-preset-del]");
-    const presets = readSchemePresets();
-    if (load) {
-      const p = presets[load.dataset.presetLoad];
-      if (!p) return;
-      S.customColors = parseCustomColorsSetting(p);
-      await persistCustomColors();
-      refreshSchemePanel();
-      toast(`Preset “${load.dataset.presetLoad}” applied`);
-    } else if (del) {
-      const name = del.dataset.presetDel;
-      delete presets[name];
-      await set("custom_scheme_presets", JSON.stringify(presets));
-      if (S.settings) S.settings.customSchemePresets = presets;
-      renderSchemePresets(root);
-      toast(`Preset “${name}” deleted`);
-    }
-  });
-  renderSchemePresets(root);
-  bindColorPickers(root, (role, hex) => {
-    const c = customColors();
-    c[role] = hex;
-    S.customColors = c;
-    persistCustomColorsSoon();
-  });
-  $("#set-icon-variant", root)?.addEventListener("click", async (e) => {
-    const b = e.target.closest("[data-icon-variant]"); if (!b) return;
-    const v = b.dataset.iconVariant === "dark" ? "dark" : "light";
-    const c = customColors(); c.iconVariant = v; S.customColors = c;
-    await persistCustomColors();
-    $$("#set-icon-variant button", root).forEach((x) => x.classList.toggle("active", x === b));
-  });
+  $("#open-theme-screen", root)?.addEventListener("click", openThemeScreen);
   $("#set-schedule", root)?.addEventListener("click", async (e) => {
     const b = e.target.closest("[data-hours]"); if (!b) return;
     await set("schedule_hours", b.dataset.hours);
@@ -6807,6 +6989,8 @@ function bindSettingsTail(root, set) {
     const on = e.target.checked;
     await set("power_user_features", on ? "1" : "0");
     if (S.settings) S.settings.powerUserFeatures = on;
+    if (S.meta) S.meta.powerUserFeatures = on;
+    if ((S.settings?.theme || "default") === "custom") applyCustomScheme();
     toast(on ? "Power user features on - press / for the command bar" : "Power user features off");
     // Hidden is power-user-only: turning this off while inside Hidden
     // locks the section and exits to the regular view.
@@ -7091,6 +7275,14 @@ async function boot() {
   await listen("player-fs-click", () => {
     const rd = S.reader;
     if (rd && rd.kind === "anime") togglePlayerFullscreen(rd);
+  });
+  // uosc's previous/next episode buttons (Windows). Episodes are listed
+  // newest first, so "next" is the lower index.
+  await listen("player-step", (p) => {
+    const rd = S.reader;
+    if (!rd || rd.kind !== "anime") return;
+    const idx = p?.next ? rd.idx - 1 : rd.idx + 1;
+    if (idx >= 0 && idx < rd.chapters.length) gotoChapter(idx, false);
   });
   // Mouse near the bottom of the mpv window (forwarded by the bridge):
   // in fullscreen the native video window covers the webview, so DOM

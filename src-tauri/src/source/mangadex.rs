@@ -88,7 +88,11 @@ fn list(extra: &str, query: Option<&str>, page: u32) -> Result<Listing> {
     let url = format!(
         "{API}/manga?limit=20&offset={off}&includes[]=cover_art&hasAvailableChapters=true&availableTranslatedLanguage[]=en{RATING}{extra}"
     );
+    let cookie = crate::webview::cookies_for_url(&url);
     let mut req = client().get(url);
+    if let Some(cookie) = cookie {
+        req = req.header("Cookie", cookie);
+    }
     if let Some(q) = query {
         req = req.query(&[("title", q)]);
     }

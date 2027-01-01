@@ -129,6 +129,8 @@ pub fn default_downloads_dir() -> PathBuf {
 impl AppState {
     pub fn new(app: AppHandle) -> Arc<Self> {
         let db = Db::open().expect("open database");
+        // WebView-captured per-host cookies (shared with image/LN fetches).
+        crate::webview::init_from_db(&db);
         let server_url = db.setting("server").unwrap_or_else(|| "http://127.0.0.1:4567".into());
         let dl_dir = db.setting("dl_dir").unwrap_or_else(|| default_downloads_dir().to_string_lossy().to_string());
         let hidden_dl_dir = db
@@ -206,6 +208,7 @@ impl AppState {
         // level (Windows hidden attribute; Unix dot-folder name).
         let _ = downloads::ensure_hidden_root(&state.dl_root_for(true));
         state.spawn_image_server();
+        state.spawn_webview_bridge();
         // Very first launch ever (no setting recorded, no library yet, server
         // not installed): install Suwayomi by default. The existing banner
         // shows the download progress (the server status already carries
@@ -375,9 +378,9 @@ impl AppState {
         // Installed LN plugins become sources (`lnreader:<pluginId>`).
         if self.ln_ready() {
             let db = self.db();
-            for (id, name, _site, lang, _ver, _url, _icon, _repo) in db.ln_plugins() {
+            for (id, name, site, lang, _ver, _url, _icon, _repo) in db.ln_plugins() {
                 let lang = if lang.trim().is_empty() { "en".to_string() } else { lang };
-                v.push(SourceInfo { id: format!("lnreader:{id}"), name, lang, latest: true, nsfw: false, ext_pkg: id, needs_server: false });
+                v.push(SourceInfo { id: format!("lnreader:{id}"), name, lang, latest: true, nsfw: false, ext_pkg: id, needs_server: false, site_url: site });
             }
         }
         // Installed Aniyomi APK extensions become `anime:<sid>` sources. One
@@ -408,7 +411,7 @@ impl AppState {
                 let parsed: Vec<serde_json::Value> = serde_json::from_str(&sources_json).unwrap_or_default();
                 if parsed.is_empty() {
                     // No recorded sources (shouldn't happen): surface the APK itself.
-                    v.push(SourceInfo { id: format!("anime:{pkg}"), name: pkg.rsplit('.').next().unwrap_or(&pkg).to_string(), lang, latest: true, nsfw, ext_pkg: pkg.clone(), needs_server: !anime_host });
+                    v.push(SourceInfo { id: format!("anime:{pkg}"), name: pkg.rsplit('.').next().unwrap_or(&pkg).to_string(), lang, latest: true, nsfw, ext_pkg: pkg.clone(), needs_server: !anime_host, site_url: String::new() });
                 } else {
                     for s in &parsed {
                         let sid = s["id"].as_str().unwrap_or("").trim();
@@ -425,6 +428,7 @@ impl AppState {
                             nsfw,
                             ext_pkg: pkg.clone(),
                             needs_server: !anime_host,
+                            site_url: String::new(),
                         });
                     }
                 }
@@ -525,10 +529,10 @@ impl AppState {
             let guard = self.sources.lock().unwrap();
             guard.iter().find(|s| s.id == id).cloned()
         };
-        live.or_else(|| self.db().source_info(id).map(|(name, lang)| SourceInfo { id: id.into(), name, lang, latest: true, nsfw: false, ext_pkg: self.ext_pkg_for_source(id), needs_server: id.starts_with("anime:") }))
+        live.or_else(|| self.db().source_info(id).map(|(name, lang)| SourceInfo { id: id.into(), name, lang, latest: true, nsfw: false, ext_pkg: self.ext_pkg_for_source(id), needs_server: id.starts_with("anime:"), site_url: String::new() }))
             .or_else(|| {
                 if id == "mangadex" {
-                    Some(SourceInfo { id: id.into(), name: "MangaDex".into(), lang: "en".into(), latest: true, nsfw: false, ext_pkg: String::new(), needs_server: false })
+                    Some(SourceInfo { id: id.into(), name: "MangaDex".into(), lang: "en".into(), latest: true, nsfw: false, ext_pkg: String::new(), needs_server: false, site_url: "https://mangadex.org/".into() })
                 } else {
                     None
                 }

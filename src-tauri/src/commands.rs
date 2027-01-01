@@ -174,7 +174,7 @@ pub async fn app_meta(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Value> 
     // First-launch detection for the frontend banner/toast: true until the
     // backend stamps `first_launch_done` (set on the very first launch,
     // before the default Suwayomi install kicks off).
-    let (first_launch_done, theme, custom_colors, default_theme_mode, sidebar_collapsed, library_sort, library_sort_ascending, chapter_sorts) = {
+    let (first_launch_done, theme, custom_colors, default_theme_mode, sidebar_collapsed, library_sort, library_sort_ascending, chapter_sorts, power_user_features) = {
         let db = st.db();
         (
             db.setting("first_launch_done").as_deref() == Some("1") || db.has_any_manga(),
@@ -185,6 +185,7 @@ pub async fn app_meta(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Value> 
             db.setting("library_sort"),
             db.setting("library_sort_ascending").as_deref() != Some("0"),
             db.setting("chapter_sorts").unwrap_or_else(|| "{}".into()),
+            db.setting("power_user_features").as_deref() == Some("1"),
         )
     };
     // Built BEFORE the json! below for the same reason: SyncDto needs the
@@ -203,6 +204,7 @@ pub async fn app_meta(state: State<'_, Arc<S>>) -> CmdResult<serde_json::Value> 
         "firstTab": logic::first_visible_tab(&nav_order, &nav_hidden),
         "theme": theme,
         "customColors": custom_colors,
+        "powerUserFeatures": power_user_features,
         "defaultThemeMode": default_theme_mode,
         "sidebarCollapsed": sidebar_collapsed,
         "librarySort": library_sort,
@@ -3819,6 +3821,8 @@ pub async fn player_open(state: State<'_, Arc<S>>, manga_id: i64, chapter_id: i6
                     let _ = app2.emit("player-fs-click", serde_json::json!({}));
                 } else if name == "tachipi-esc" {
                     let _ = app2.emit("player-esc", serde_json::json!({}));
+                } else if name == "tachipi-prev" || name == "tachipi-next" {
+                    let _ = app2.emit("player-step", serde_json::json!({ "next": name == "tachipi-next" }));
                 } else if name == "tachipi-mouse-pos" {
                     // Distance from the mpv window's bottom edge (physical
                     // px) — the fullscreen-bar wake signal while the
@@ -4578,6 +4582,39 @@ pub async fn open_external(url: String) -> CmdResult<()> {
     open_url(&url).map_err(|e| e.to_string())
 }
 
+/// Opens the source's site in its own WebView window (persistent profile
+/// per site: logins and Cloudflare checks survive restarts, and cookies
+/// captured from it are shared with the app's own fetches). When no site
+/// is known for the source, returns `{ needsUrl: true }` so the UI asks
+/// for the site URL once (`set_source_webview_site` remembers it).
+#[tauri::command]
+pub async fn open_source_webview(state: State<'_, Arc<S>>, app: tauri::AppHandle, source_id: String) -> CmdResult<serde_json::Value> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        let Some(url) = crate::webview::site_url_for(&st, &source_id) else {
+            return Ok(serde_json::json!({ "needsUrl": true }));
+        };
+        let name = st.source_info(&source_id).map(|i| i.name).unwrap_or_default();
+        crate::webview::open_for_source(&app, &source_id, &url, &name).map_err(|e| anyhow::anyhow!(e))?;
+        let has_cookies = crate::webview::host_of(&url).is_some_and(|h| crate::webview::has_cookies_for_host(&h));
+        Ok(serde_json::json!({ "needsUrl": false, "url": url, "hasCookies": has_cookies }))
+    })
+    .await
+}
+
+/// Remembers a source's site URL (entered in the WebView prompt when the
+/// extension server doesn't expose one) and returns the normalized URL.
+#[tauri::command]
+pub async fn set_source_webview_site(state: State<'_, Arc<S>>, source_id: String, url: String) -> CmdResult<String> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        let db = st.db();
+        crate::webview::save_site_url(&db, &source_id, &url)
+            .ok_or_else(|| anyhow::anyhow!("That doesn't look like a website address — try e.g. https://example.com"))
+    })
+    .await
+}
+
 pub fn open_url(url: &str) -> std::io::Result<()> {
     #[cfg(target_os = "windows")]
     {
@@ -4639,8 +4676,13 @@ pub fn serve_image_path(encoded: &str, state: Option<&AppState>) -> Result<(Vec<
     } else if let Some(b) = covers::read(&url) {
         b
     } else {
-        let b = crate::source::client()
-            .get(&url)
+        let mut req = crate::source::client().get(&url);
+        // Cookies solved/logged in via the source's WebView window gate
+        // some cover/page CDNs just like they gate the site itself.
+        if let Some(cookie) = crate::webview::cookies_for_url(&url) {
+            req = req.header("Cookie", cookie);
+        }
+        let b = req
             .send()
             .map_err(|e| e.to_string())?
             .error_for_status()

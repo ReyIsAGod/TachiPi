@@ -111,12 +111,24 @@ fn ffmpeg_kind_for_url(url: &str) -> FfmpegKind {
         FfmpegKind::Zip
     }
 }
-// NOTE: uosc (the in-mpv proximity UI) was removed in round 13 — it
-// showed on pause but its mouse zones never received input over the
-// embedded child HWND, and it kept popping up as a nuisance in both
-// windowed and fullscreen. The app's own HTML chrome (windowed bar +
-// fullscreen bar) is now the only player UI; mpv is spawned --no-config
-// with --osc=no so no in-mpv UI can appear at all.
+/// uosc (tomasklaen/uosc, LGPL-2.1) — the in-player UI on Windows. Bundled
+/// (Windows ziggy binary only) and unpacked at spawn, so existing player
+/// installs get it without reinstalling.
+#[cfg(windows)]
+const UOSC_ZIP: &[u8] = include_bytes!("../resources/uosc.zip");
+#[cfg(windows)]
+const UOSC_VERSION: &str = "5.13.0";
+/// The app owns the title bar, fullscreen and the episode list, so those
+/// controls send script messages back to it.
+#[cfg(windows)]
+const UOSC_OPTS: &[&str] = &[
+    "controls=command:arrow_back:script-message tachipi-esc?Back,command:skip_previous:script-message tachipi-prev?Previous episode,play-pause,command:skip_next:script-message tachipi-next?Next episode,gap,subtitles,audio,gap,speed,space,command:fullscreen:script-message tachipi-fs?Fullscreen",
+    "top_bar=never",
+    "autoload=no",
+];
+
+// uosc was removed once because its mouse zones got no input over the
+// embedded child HWND; it is back on Windows and needs checking there.
 //
 // Thumbfast (po5/thumbfast, Todo.md) is loaded explicitly via --script
 // alongside tachipi-bridge.lua (clicks + header forwarding + thumbnail
@@ -343,6 +355,23 @@ impl PlayerManager {
         if d.exists() {
             let _ = fs::remove_dir_all(&d);
         }
+    }
+
+    /// Unpack the bundled uosc into `<player>/uosc` when missing or from
+    /// another version. The marker is written last, so a half-finished
+    /// unpack is retried on the next playback.
+    #[cfg(windows)]
+    fn ensure_uosc(&self) -> Result<PathBuf> {
+        let dir = self.install_dir().join("uosc");
+        let marker = dir.join(".version");
+        if fs::read_to_string(&marker).map(|v| v == UOSC_VERSION).unwrap_or(false) {
+            return Ok(dir);
+        }
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        zip::ZipArchive::new(std::io::Cursor::new(UOSC_ZIP))?.extract(&dir)?;
+        fs::write(&marker, UOSC_VERSION)?;
+        Ok(dir)
     }
 
     /// `<root>/player/scripts/` — where the bundled Thumbfast + bridge
@@ -1271,6 +1300,17 @@ impl PlayerManager {
                 cmd.arg("--script-opts=thumbfast:network=yes");
             }
         }
+        // uosc: the in-player controls on Windows. `--script-opts-append`,
+        // because each plain `--script-opts` replaces the whole list. A
+        // failed unpack just means playback without it.
+        #[cfg(windows)]
+        if let Ok(dir) = self.ensure_uosc() {
+            cmd.arg(format!("--script={}", dir.join("scripts").join("uosc").display()))
+                .arg(format!("--osd-fonts-dir={}", dir.join("fonts").display()));
+            for opt in UOSC_OPTS {
+                cmd.arg(format!("--script-opts-append=uosc-{opt}"));
+            }
+        }
         // Embedded playback: render into our child host window (--wid) on Windows.
         // macOS/Linux: mpv opens its own borderless window, kept on top and
         // positioned exactly over #player-host by `player_layout` (the
@@ -1888,6 +1928,14 @@ fn serve_remote_source(stream: &mut impl Write, source: &WebSource, range: Optio
     let mut req = web_client().get(&source.url);
     for (k, v) in &source.headers {
         req = req.header(k.as_str(), v.as_str());
+    }
+    // Anime hosters/CDNs behind a login or Cloudflare check solved in
+    // the source's WebView window: add the captured cookies unless the
+    // extension already sent its own Cookie header.
+    if !source.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie")) {
+        if let Some(cookie) = crate::webview::cookies_for_url(&source.url) {
+            req = req.header("Cookie", cookie);
+        }
     }
     if let Some(r) = range {
         req = req.header("Range", r);
