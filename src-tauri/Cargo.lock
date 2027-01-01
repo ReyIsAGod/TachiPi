@@ -4550,7 +4550,7 @@ dependencies = [
 
 [[package]]
 name = "tachipi"
-version = "3.14.20"
+version = "3.14.21"
 dependencies = [
  "anyhow",
  "cpal",
