@@ -2394,6 +2394,18 @@ unsafe extern "system" fn host_window_proc(hwnd: windows::Win32::Foundation::HWN
         let child = unsafe { GetWindow(hwnd, GW_CHILD) };
         if let Ok(child) = child {
             if child != WHWND::default() && child != hwnd {
+                // mpv disables its window when embedded (`--wid`), so real
+                // input lands here. A forwarded WM_MOUSEMOVE makes mpv call
+                // TrackMouseEvent on a window Windows does not consider
+                // hovered, which posts WM_MOUSELEAVE at once and hides uosc
+                // the moment it appears. Enable the child so it gets the
+                // mouse itself; checked each time because mpv may recreate it.
+                unsafe {
+                    use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
+                    if !IsWindowEnabled(child).as_bool() {
+                        let _ = EnableWindow(child, true);
+                    }
+                }
                 // Host and child share the same client origin when mpv
                 // fills the host; forward lparam unchanged.
                 unsafe {
