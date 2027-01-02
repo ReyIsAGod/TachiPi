@@ -2405,14 +2405,21 @@ async function renderStats() {
 async function loadSources(force = false) {
   if (S.sourcesLoading && !force) return;
   S.sourcesLoading = true;
+  // Remember the server state this list is fetched under, captured
+  // BEFORE the await: a list taken while the managed server was still
+  // starting lacks every server-backed (comics) source. Recording the
+  // state after the fetch would stamp that stale list as fetched under
+  // "running" (if the server came up meanwhile) and it would never be
+  // refetched.
+  const stateAtStart = S.server?.state || null;
   try { S.sources = (await invoke("list_sources", { hiddenScope: !!S.hiddenMode })) || []; }
   catch { S.sources = []; }
   S.sourcesLoading = false;
-  // Remember the server state this list was fetched under: a list taken
-  // while the managed server was still starting lacks every
-  // server-backed (comics) source, and must be refetched once it runs
-  // (see renderBrowse) instead of being cached forever.
-  S._sourcesLoadedServerState = S.server?.state || null;
+  S._sourcesLoadedServerState = stateAtStart;
+  // Server came up while we were fetching: this list is stale, refetch
+  // under "running" (renderBrowse's check stays as a backstop). The
+  // refetch starts under "running", so this terminates.
+  if (stateAtStart !== "running" && S.server?.state === "running") await loadSources(true);
 }
 function persistPinnedSources() {
   invoke("set_setting", { key: "pinned_sources", value: [...S.pinnedSources].join(",") }).catch(() => {});
