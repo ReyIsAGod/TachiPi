@@ -56,10 +56,9 @@ pub struct Aniyomi {
     pub sid: String,
 }
 
-/// WebView site-field probes (module-level so `list_server_sources` can
-/// pass `&'static` caches to the shared suwayomi helper).
+/// WebView site-field probe cache (module-level so `list_server_sources`
+/// can pass a `&'static` cache to the shared suwayomi helper).
 static ANIME_SITE_FIELD: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-static ANIME_SITE_FIELD2: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 
 const ANIME_FIELDS: &str = "id title thumbnailUrl backgroundUrl description author artist genre status seasonNumber";
 const EPISODE_FIELDS: &str = "id name episodeNumber filler scanlator uploadDate previewUrl";
@@ -275,10 +274,25 @@ impl Aniyomi {
     /// Anime sources a server with an anime host reports. Errors (upstream
     /// Suwayomi has no such query) just yield an empty list via the caller.
     pub fn list_server_sources(base: &str) -> Result<Vec<super::SourceInfo>> {
-        let site_field = super::suwayomi::source_site_field(base, "AnimeSourceType", &ANIME_SITE_FIELD)
-            .or_else(|| super::suwayomi::source_site_field(base, "SourceType", &ANIME_SITE_FIELD2));
-        let site_sel = site_field.as_deref().map(|f| format!(" {f}")).unwrap_or_default();
-        let d = super::suwayomi::gql(base, &format!("{{ animeSources {{ nodes {{ id name lang supportsLatest contentWarning pkgName{site_sel} }} }} }}"), json!({}))?;
+        // The site field must belong to the anime node type itself. The
+        // previous `SourceType` fallback probed the MANGA node type,
+        // found its `homeUrl`, and selected it on `AnimeSourceType` —
+        // which has no such field on the fork (it has no site field at
+        // all) — so this query failed GraphQL validation on every load,
+        // `anime_host` stayed false, and every installed anime source
+        // was flagged `needs_server` (the false "running server predates
+        // anime support" banner) while the fork answered `animeSources`
+        // fine without the field.
+        let site_field = super::suwayomi::source_site_field(base, "AnimeSourceType", &ANIME_SITE_FIELD);
+        let query = |sel: &str| format!("{{ animeSources {{ nodes {{ id name lang supportsLatest contentWarning pkgName{sel} }} }} }}");
+        let sel = site_field.as_deref().map(|f| format!(" {f}")).unwrap_or_default();
+        let d = match super::suwayomi::gql(base, &query(&sel), json!({})) {
+            Ok(d) => d,
+            // A probed field the node type rejects must not lose the
+            // whole list: retry without any site selection.
+            Err(_) if site_field.is_some() => super::suwayomi::gql(base, &query(""), json!({}))?,
+            Err(e) => return Err(e),
+        };
         Ok(d["animeSources"]["nodes"]
             .as_array()
             .into_iter()
