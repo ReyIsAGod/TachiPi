@@ -14,6 +14,7 @@ use crate::state::AppState;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
@@ -66,19 +67,25 @@ pub fn has_cookies_for_host(host: &str) -> bool {
     store().read().unwrap().get(host).is_some_and(|v| !v.trim().is_empty())
 }
 
-/// Persists one host's cookie header (empty clears it): memory + DB +
-/// the JSON file the LN host reads (`webview-cookies.json`).
-fn store_host_cookies(db: &Db, host: &str, header: &str) {
+/// Persists one host's cookie header (empty clears it) in memory + DB.
+/// Returns true when the stored value actually changed (the caller then
+/// rewrites the JSON file the LN host reads) — capture runs on a poll,
+/// and unchanged polls must not churn the DB/file every two seconds.
+fn store_host_cookies(db: &Db, host: &str, header: &str) -> bool {
     {
         let mut map = store().write().unwrap();
         if header.trim().is_empty() {
-            map.remove(host);
+            if map.remove(host).is_none() {
+                return false;
+            }
+        } else if map.get(host).map(|v| v.as_str()) == Some(header) {
+            return false;
         } else {
             map.insert(host.to_string(), header.to_string());
         }
     }
     db.set_setting(&format!("{COOKIE_KEY_PREFIX}{host}"), header);
-    write_ln_cookies_file();
+    true
 }
 
 fn write_ln_cookies_file() {
@@ -143,7 +150,22 @@ struct WinInfo {
     #[allow(dead_code)]
     source_id: String,
     site_url: String,
-    last_capture: Instant,
+    /// Creation generation: a window's cookie-poll thread stops when the
+    /// registry entry is replaced by a newer window under the same label.
+    generation: u64,
+}
+
+fn next_generation() -> u64 {
+    static N: AtomicU64 = AtomicU64::new(1);
+    N.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Serializes cookie reads: the delayed load-finish capture, the poll
+/// thread and the close-time capture can all fire for one window, and
+/// concurrent reads on the same WebView2 cookie manager are not safe.
+fn capture_lock() -> &'static Mutex<()> {
+    static L: OnceLock<Mutex<()>> = OnceLock::new();
+    L.get_or_init(|| Mutex::new(()))
 }
 
 fn registry() -> &'static Mutex<HashMap<String, WinInfo>> {
@@ -239,19 +261,28 @@ fn open_or_focus(app: &AppHandle, label: &str, source_id: &str, url: &str, title
         .data_directory(profile_dir_for_host(&host))
         .on_page_load(move |_window, payload| {
             // Keep the shared cookie store fresh as the user browses /
-            // logs in (throttled inside `note_and_capture`).
+            // logs in. The short delay lets the browser flush the cookie
+            // it just set (a solved Cloudflare check sets `cf_clearance`
+            // on the response that triggers this load) before we read
+            // the store. Never dropped: a fast solve must not be lost to
+            // throttling.
             if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
                 let app3 = app2.clone();
                 let label3 = label2.clone();
-                std::thread::spawn(move || note_and_capture(&app3, &label3));
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(400));
+                    capture(&app3, &label3);
+                });
             }
         })
         .build()
         .map_err(|e| e.to_string())?;
+    let generation = next_generation();
     registry().lock().unwrap().insert(
         label.to_string(),
-        WinInfo { source_id: source_id.to_string(), site_url: url.to_string(), last_capture: Instant::now() },
+        WinInfo { source_id: source_id.to_string(), site_url: url.to_string(), generation },
     );
+    spawn_cookie_poll(app.clone(), label.to_string(), generation);
     Ok(win)
 }
 
@@ -278,25 +309,39 @@ fn open_for_host(app: &AppHandle, url: &str) -> Result<WebviewWindow, String> {
     open_or_focus(app, &label, &format!("web:{host}"), url, &format!("{host} — WebView"))
 }
 
-fn note_and_capture(app: &AppHandle, label: &str) {
-    {
-        let mut reg = registry().lock().unwrap();
-        match reg.get_mut(label) {
-            Some(info) if info.last_capture.elapsed() >= Duration::from_secs(3) => {
-                info.last_capture = Instant::now();
-            }
-            Some(_) => return, // throttled
-            None => return,    // not one of ours (shouldn't happen)
+/// Polls one window's cookies until it closes (or a newer window takes
+/// its label). Page-load captures alone miss cookies set without a
+/// top-level navigation — a clicked Cloudflare/Turnstile checkbox, or
+/// an in-page login, can set `cf_clearance`/session cookies while the
+/// page stays put — and a capture attempted while the window is being
+/// destroyed (the close path) races the teardown. Polling bounds the
+/// loss to one interval either way.
+fn spawn_cookie_poll(app: AppHandle, label: String, generation: u64) {
+    std::thread::spawn(move || loop {
+        let alive = {
+            let reg = registry().lock().unwrap();
+            reg.get(&label).map(|i| i.generation) == Some(generation)
+        } && app.get_webview_window(&label).is_some();
+        if !alive {
+            return;
         }
-    }
-    capture(app, label);
+        capture(&app, &label);
+        std::thread::sleep(Duration::from_secs(2));
+    });
 }
 
-/// Reads the window's cookies for its current URL and persists them per
-/// cookie domain (falling back to the site host). Returns how many
-/// cookies were stored. Must run off the main thread (WebView2 cookie
-/// reads deadlock on it — Tauri docs).
+/// Reads the window's cookies and persists them per cookie domain
+/// (falling back to the site host). Returns how many cookies were
+/// stored. Must run off the main thread (WebView2 cookie reads deadlock
+/// on it — Tauri docs).
+///
+/// Reads the whole profile store (`cookies()`), not just the cookies
+/// for the current URL: after a Cloudflare solve the current page may
+/// be the interstitial, an external redirect, or `about:blank`, while
+/// the `cf_clearance` the user just earned sits under the site's
+/// domain — a current-URL read at the wrong moment misses it entirely.
 pub fn capture(app: &AppHandle, label: &str) -> usize {
+    let _guard = capture_lock().lock().unwrap();
     let Some(win) = app.get_webview_window(label) else { return 0 };
     let (site_url, _source_id) = {
         let reg = registry().lock().unwrap();
@@ -305,15 +350,26 @@ pub fn capture(app: &AppHandle, label: &str) -> usize {
             None => return 0,
         }
     };
-    let target = win.url().map(|u| u.to_string()).ok();
-    let target = target.as_deref().filter(|u| u.starts_with("http")).unwrap_or(&site_url);
-    let Ok(u) = Url::parse(target) else { return 0 };
-    let Ok(cookies) = win.cookies_for_url(u.clone()) else { return 0 };
+    let mut cookies = win.cookies().unwrap_or_default();
+    if cookies.is_empty() {
+        // Fall back to the current URL's cookies (some backends expose
+        // the full store only this way).
+        let target = win.url().map(|u| u.to_string()).ok();
+        let target = target.as_deref().filter(|u| u.starts_with("http")).unwrap_or(&site_url);
+        if let Ok(u) = Url::parse(target) {
+            if let Ok(c) = win.cookies_for_url(u) {
+                cookies = c;
+            }
+        }
+    }
     if cookies.is_empty() {
         return 0;
     }
     let site_host = host_of(&site_url).unwrap_or_default();
+    // Dedupe by (domain, name): the full store can hold the same name
+    // at several paths, and a Cookie header wants each name once.
     let mut by_domain: HashMap<String, Vec<String>> = HashMap::new();
+    let mut seen: Vec<(String, String)> = Vec::new();
     for c in &cookies {
         let domain = c
             .domain()
@@ -323,6 +379,11 @@ pub fn capture(app: &AppHandle, label: &str) -> usize {
         if domain.is_empty() {
             continue;
         }
+        let key = (domain.clone(), c.name().to_string());
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
         by_domain.entry(domain).or_default().push(format!("{}={}", c.name(), c.value()));
     }
     let count: usize = by_domain.values().map(|v| v.len()).sum();
@@ -337,8 +398,12 @@ pub fn capture(app: &AppHandle, label: &str) -> usize {
             Err(_) => return 0,
         }
     };
+    let mut changed = false;
     for (domain, pairs) in by_domain {
-        store_host_cookies(&db, &domain, &pairs.join("; "));
+        changed |= store_host_cookies(&db, &domain, &pairs.join("; "));
+    }
+    if changed {
+        write_ln_cookies_file();
     }
     count
 }
