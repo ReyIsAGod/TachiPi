@@ -661,68 +661,96 @@ fn run_episode_ffmpeg(ffmpeg: &Path, video: &crate::source::VideoEntry, out: &Pa
 fn run_episode_ffmpeg_once(ffmpeg: &Path, video: &crate::source::VideoEntry, out: &Path, prog: &Progress, mode: EpisodeCodecMode, seek_secs: f64, base_bytes: u64, hls_opts: bool) -> Result<Option<f64>> {
     let mut cmd = std::process::Command::new(ffmpeg);
     cmd.arg("-y");
-    // Input options MUST precede `-i`: `-headers` (and stream-read args) placed
-    // after `-i` are silently ignored by ffmpeg, so header-gated CDNs 403'd
-    // every download while playback (mpv) worked. Headers go first, then the
-    // filtered extension stream args, then the input.
-    //
-    // HLS segment-extension gate: many sources (bakayaro `/stream/<token>`,
-    // MissAV's local proxy `/segment?url=…video0.jpeg&…`) serve playlists
-    // whose segment URLs have no whitelisted extension. ffmpeg's HLS demuxer
-    // rejects those with "is not in allowed_segment_extensions" → "Invalid
-    // data found when processing input", while mpv plays them fine. Relaxing
-    // the pickiness (read-only local download; URLs come from the already-
-    // trusted extension resolution) makes ffmpeg accept what mpv accepts.
-    if hls_opts {
-        cmd.arg("-extension_picky").arg("0");
-        cmd.arg("-allowed_segment_extensions")
-            .arg("3gp,aac,avi,ac3,eac3,flac,mkv,m3u8,m4a,m4s,m4v,mpg,mov,mp2,mp3,mp4,mpeg,mpegts,ogg,ogv,oga,ts,vob,vtt,wav,webvtt,cmfv,cmfa,ec3,fmp4,html,jpeg,jpg,png,webp,mpd,m4p,264,265");
-        cmd.arg("-allowed_extensions")
-            .arg("3gp,aac,avi,ac3,eac3,flac,mkv,m3u8,m4a,m4s,m4v,mpg,mov,mp2,mp3,mp4,mpeg,mpegts,ogg,ogv,oga,ts,vob,vtt,wav,webvtt,cmfv,cmfa,ec3,fmp4,jpeg,jpg,png,webp,mpd,m4p,264,265,key");
-        // Segment-level resilience: a 404/corrupt segment (ad slots in AniWave
-        // playlists are image URLs, and CDN segments occasionally 404) retried
-        // a few times covers transient blips; the demuxer then skips the hole
-        // instead of aborting the whole episode with "Invalid data".
-        cmd.arg("-seg_max_retry").arg("5");
-    }
-    // All headers in ONE `-headers` argument. ffmpeg's string options are
-    // last-one-wins: passing `-headers` per header silently dropped every
-    // header except the last (Anikage sends Referer + User-Agent; only the
-    // UA reached bakayaro → 403 on every attempt while curl/mpv, which send
-    // both, worked). Verified live against og.bakayaro.live.
-    if !video.headers.is_empty() {
-        let joined: String = video.headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
-        cmd.arg("-headers").arg(joined);
-    }
-    // Bound any single read/write stall (proxy/CDN hang) so a wedged segment
-    // fails the attempt instead of sitting forever — the queue would
-    // otherwise never advance and the job looks "restarting"/frozen.
-    cmd.arg("-rw_timeout").arg("60000000");
-    // Extension-supplied ffmpeg args (Aniyomi `ffmpegStreamArgs`/`ffmpegVideoArgs`), filtered:
-    // never let them override the input/output path or inject filters. These are
-    // INPUT-side too — `-c:s srt` etc. belong before `-i` here; output-only flags
-    // a source passed are still harmless no-ops before the input in ffmpeg.
-    for (k, v) in crate::source::filter_ffmpeg_args(&video.ffmpeg_args) {
-        cmd.arg(&k);
-        if !v.is_empty() {
-            cmd.arg(&v);
+    // External audio tracks (Aniyomi `audioTracks`): some hosters (AniWave
+    // on certain episodes) serve a video-only stream with the audio as
+    // separate track URLs. Playback appends them to mpv
+    // (`--audio-files-append`), so downloads must mux them as extra inputs
+    // or the episode file is silent while playback has audio.
+    let audio_tracks: Vec<&crate::source::TrackEntry> = video.audio_tracks.iter().filter(|t| !t.url.trim().is_empty()).collect();
+    let mut inputs: Vec<&str> = vec![video.url.as_str()];
+    inputs.extend(audio_tracks.iter().map(|t| t.url.as_str()));
+    for (idx, input_url) in inputs.iter().enumerate() {
+        // Input options MUST precede `-i`: `-headers` (and stream-read args) placed
+        // after `-i` are silently ignored by ffmpeg, so header-gated CDNs 403'd
+        // every download while playback (mpv) worked. Headers go first, then the
+        // filtered extension stream args, then the input. These options are
+        // per-input, so they are repeated for every external audio input too.
+        //
+        // HLS segment-extension gate: many sources (bakayaro `/stream/<token>`,
+        // MissAV's local proxy `/segment?url=…video0.jpeg&…`) serve playlists
+        // whose segment URLs have no whitelisted extension. ffmpeg's HLS demuxer
+        // rejects those with "is not in allowed_segment_extensions" → "Invalid
+        // data found when processing input", while mpv plays them fine. Relaxing
+        // the pickiness (read-only local download; URLs come from the already-
+        // trusted extension resolution) makes ffmpeg accept what mpv accepts.
+        if hls_opts {
+            cmd.arg("-extension_picky").arg("0");
+            cmd.arg("-allowed_segment_extensions")
+                .arg("3gp,aac,avi,ac3,eac3,flac,mkv,m3u8,m4a,m4s,m4v,mpg,mov,mp2,mp3,mp4,mpeg,mpegts,ogg,ogv,oga,ts,vob,vtt,wav,webvtt,cmfv,cmfa,ec3,fmp4,html,jpeg,jpg,png,webp,mpd,m4p,264,265");
+            cmd.arg("-allowed_extensions")
+                .arg("3gp,aac,avi,ac3,eac3,flac,mkv,m3u8,m4a,m4s,m4v,mpg,mov,mp2,mp3,mp4,mpeg,mpegts,ogg,ogv,oga,ts,vob,vtt,wav,webvtt,cmfv,cmfa,ec3,fmp4,jpeg,jpg,png,webp,mpd,m4p,264,265,key");
+            // Segment-level resilience: a 404/corrupt segment (ad slots in AniWave
+            // playlists are image URLs, and CDN segments occasionally 404) retried
+            // a few times covers transient blips; the demuxer then skips the hole
+            // instead of aborting the whole episode with "Invalid data".
+            cmd.arg("-seg_max_retry").arg("5");
         }
+        // All headers in ONE `-headers` argument. ffmpeg's string options are
+        // last-one-wins: passing `-headers` per header silently dropped every
+        // header except the last (Anikage sends Referer + User-Agent; only the
+        // UA reached bakayaro → 403 on every attempt while curl/mpv, which send
+        // both, worked). Verified live against og.bakayaro.live.
+        if !video.headers.is_empty() {
+            let joined: String = video.headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+            cmd.arg("-headers").arg(joined);
+        }
+        // Bound any single read/write stall (proxy/CDN hang) so a wedged segment
+        // fails the attempt instead of sitting forever — the queue would
+        // otherwise never advance and the job looks "restarting"/frozen.
+        cmd.arg("-rw_timeout").arg("60000000");
+        if idx == 0 {
+            // Extension-supplied ffmpeg args (Aniyomi `ffmpegStreamArgs`/`ffmpegVideoArgs`), filtered:
+            // never let them override the input/output path or inject filters. These are
+            // INPUT-side too — `-c:s srt` etc. belong before `-i` here; output-only flags
+            // a source passed are still harmless no-ops before the input in ffmpeg.
+            // Main input only: they describe the video stream, not the audio tracks.
+            for (k, v) in crate::source::filter_ffmpeg_args(&video.ffmpeg_args) {
+                cmd.arg(&k);
+                if !v.is_empty() {
+                    cmd.arg(&v);
+                }
+            }
+        }
+        // Re-encode attempts also need input-side error tolerance: `+genpts`
+        // synthesizes timestamps across the demuxer's skipped-segment holes and
+        // `ignore_err` keeps corrupt frames from aborting decode. Verified live
+        // on MissAV 360p (full 2h10m file, exit 0) where plain audio-reencode
+        // died at the AAC decoder.
+        if mode != EpisodeCodecMode::Copy {
+            cmd.arg("-fflags").arg("+genpts");
+            cmd.arg("-err_detect").arg("ignore_err");
+        }
+        // Resume only: input-seek to the end of the partial already on disk.
+        // Must stay an INPUT option (before `-i`) alongside the headers, and
+        // applies to every input so resumed audio stays in sync with video.
+        if seek_secs > 0.5 {
+            cmd.arg("-ss").arg(format!("{seek_secs:.3}"));
+        }
+        cmd.arg("-i").arg(input_url);
     }
-    // Re-encode attempts also need input-side error tolerance: `+genpts`
-    // synthesizes timestamps across the demuxer's skipped-segment holes and
-    // `ignore_err` keeps corrupt frames from aborting decode. Verified live
-    // on MissAV 360p (full 2h10m file, exit 0) where plain audio-reencode
-    // died at the AAC decoder.
-    if mode != EpisodeCodecMode::Copy {
-        cmd.arg("-fflags").arg("+genpts");
-        cmd.arg("-err_detect").arg("ignore_err");
+    if !audio_tracks.is_empty() {
+        // Explicit maps: with extra inputs, ffmpeg's default stream
+        // selection doesn't reliably take the external audio. `?` keeps
+        // an input without that stream type from failing the attempt.
+        cmd.arg("-map").arg("0:v:0");
+        for (n, t) in audio_tracks.iter().enumerate() {
+            cmd.arg("-map").arg(format!("{}:a:0?", n + 1));
+            if !t.lang.trim().is_empty() {
+                cmd.arg(format!("-metadata:s:a:{n}")).arg(format!("language={}", t.lang.trim()));
+            }
+        }
+        cmd.arg("-map").arg("0:s?");
     }
-    // Resume only: input-seek to the end of the partial already on disk.
-    // Must stay an INPUT option (before `-i`) alongside the headers.
-    if seek_secs > 0.5 {
-        cmd.arg("-ss").arg(format!("{seek_secs:.3}"));
-    }
-    cmd.arg("-i").arg(&video.url);
     match mode {
         EpisodeCodecMode::Copy => {
             cmd.arg("-c").arg("copy");
@@ -1024,7 +1052,20 @@ pub fn download_episode(ffmpeg: &Path, video: &crate::source::VideoEntry, mdir: 
     // else, or any failure, continues to the direct ffmpeg path below.
     let segments = tmp.join("segments");
     let counters = crate::hls::Counters { cancel: &prog.cancel, bytes_done: &prog.bytes_done, bytes_total: &prog.bytes_total, percent: &prog.done };
-    match crate::hls::prefetch(&video.url, &video.headers, &segments, &counters) {
+    // The parallel segment fetch only downloads the video playlist; with
+    // external audio tracks it would produce a silent file (the audio
+    // URLs are separate inputs for ffmpeg, below). Skip it in that case
+    // and let the direct ffmpeg ladder mux everything.
+    let has_ext_audio = video.audio_tracks.iter().any(|t| !t.url.trim().is_empty());
+    if has_ext_audio {
+        episode_log("external audio tracks present; skipping parallel segment fetch so ffmpeg muxes them");
+    }
+    let prefetch_result = if has_ext_audio {
+        Ok::<Option<std::path::PathBuf>, anyhow::Error>(None)
+    } else {
+        crate::hls::prefetch(&video.url, &video.headers, &segments, &counters)
+    };
+    match prefetch_result {
         Ok(Some(playlist)) => {
             // HTTP headers and extension input args don't apply to local files.
             let local = crate::source::VideoEntry { url: playlist.to_string_lossy().into_owned(), ..Default::default() };
